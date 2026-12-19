@@ -52,10 +52,16 @@ jobs:
             ~/.cargo/registry
             ~/.xmake/packages
           key: desktop-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'native/bridge.lua', 'scripts/native.py') }}
+          restore-keys: desktop-${{ runner.os }}-${{ runner.arch }}-
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxkbcommon-dev libxdo-dev libxcb1-dev libsystemd-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential ninja-build nasm libxrandr-dev libxss-dev libxcursor-dev libxi-dev libxfixes-dev libxtst-dev libegl1-mesa-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxkbcommon-dev libxdo-dev libxcb1-dev libsystemd-dev libpipewire-0.3-dev libspa-0.2-dev libyuv-dev libdbus-1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential ninja-build nasm libxrandr-dev libxss-dev libxcursor-dev libxi-dev libxfixes-dev libxtst-dev libegl1-mesa-dev
+      - name: Check PipeWire frame layouts with sanitizers
+        if: runner.os == 'Linux'
+        run: |
+          c++ -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer $(pkg-config --cflags libspa-0.2) native/test_linux_pixels.cc -lyuv -o "$RUNNER_TEMP/test-pixels"
+          "$RUNNER_TEMP/test-pixels"
       - run: python -m pip install setuptools wheel meson
       - run: npm ci
       - run: npm ci --prefix web
