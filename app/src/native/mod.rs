@@ -16,7 +16,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    fn size(w: i32, h: i32) -> Option<usize> {
+    pub(crate) fn size(w: i32, h: i32) -> Option<usize> {
         if !(2..=16384).contains(&w)
             || !(2..=16384).contains(&h)
             || w % 2 != 0

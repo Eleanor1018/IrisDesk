@@ -40,16 +40,18 @@ impl Refresh {
         let sample = slot.as_ref()?;
         // Give a native-size frame a few refinement passes. A downscaled
         // decoder may still be waiting for MiniRTC's next upgrade window.
-        let seconds = match decoded {
-            Some(size) if size == (sample.frame.width, sample.frame.height) => 2,
-            Some(_) => 18,
-            None => 6,
+        let (seconds, interval_ms) = match decoded {
+            Some(size) if size == (sample.frame.width, sample.frame.height) => (2, 400),
+            // MiniRTC needs several samples per upgrade. Stop as soon as
+            // detail returns, even if the retry budget has not expired.
+            Some(_) => (24, 100),
+            None => (6, 400),
         };
         if !awaiting_ack && now.duration_since(sample.captured) >= Duration::from_secs(seconds) {
             *slot = None;
             return None;
         }
-        let interval = Duration::from_millis(if awaiting_ack { 140 } else { 400 });
+        let interval = Duration::from_millis(if awaiting_ack { 140 } else { interval_ms });
         let sample = slot.as_mut()?;
         if now.duration_since(sample.sent) < interval {
             return None;
@@ -224,7 +226,12 @@ impl Session {
                     let mut s = self.status.lock().unwrap();
                     s.fps = (self.frames as f32 / now.duration_since(stats_at).as_secs_f32())
                         .round() as u32;
-                    (s.width, s.height) = self.dimensions;
+                    // Show what arrived instead of the original monitor size.
+                    (s.width, s.height) = if self.options.host() {
+                        self.decoded.unwrap_or(self.dimensions)
+                    } else {
+                        self.dimensions
+                    };
                     self.frames = 0;
                     stats_at = now;
                 }
@@ -332,11 +339,12 @@ impl Session {
                 self.activate();
             }
             Message::Decoded(screen, w, h)
-                if host && self.step == Step::Active && screen == self.screen && w > 0 && h > 0 =>
+                if host
+                    && self.step == Step::Active
+                    && screen == self.screen
+                    && Frame::size(w, h).is_some() =>
             {
-                if self.options.text() {
-                    self.decoded = Some((w, h));
-                }
+                self.decoded = Some((w, h));
             }
             Message::Input(screen, action) if host && self.control && screen == self.screen => {
                 // Cursor packets can overtake the reliable first-presentation ACK.
@@ -419,7 +427,7 @@ impl Session {
             &mut self.refresh,
             now,
             self.step == Step::Granted,
-            self.decoded,
+            self.decoded.filter(|_| self.options.text()),
         ) {
             if Capture::view_only() {
                 capture.check()?;
@@ -469,7 +477,7 @@ mod tests {
     #[test]
     fn decoder_feedback_shortens_or_extends_the_bounded_retry_window() {
         let start = Instant::now();
-        for (size, limit) in [((4, 4), 2), ((2, 2), 18)] {
+        for (size, limit) in [((4, 4), 2), ((2, 2), 24)] {
             let mut sample = Some(Refresh {
                 frame: Frame {
                     width: 4,
@@ -479,6 +487,16 @@ mod tests {
                 captured: start,
                 sent: start,
             });
+            let delay = if size == (4, 4) { 400 } else { 100 };
+            let first = start + Duration::from_millis(delay);
+            assert!(Refresh::next(
+                &mut sample,
+                first - Duration::from_millis(1),
+                false,
+                Some(size)
+            )
+            .is_none());
+            assert!(Refresh::next(&mut sample, first, false, Some(size)).is_some());
             let end = start + Duration::from_secs(limit);
             assert!(
                 Refresh::next(&mut sample, end - Duration::from_secs(1), false, Some(size))
