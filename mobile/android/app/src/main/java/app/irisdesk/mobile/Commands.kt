@@ -48,7 +48,7 @@ internal object Commands {
                 commands += key(hid, true)
                 commands += key(hid, false)
             } else {
-                if (code == 0 || code in 0xd800..0xdfff) return null
+                if (Character.isISOControl(code) || code in 0xd800..0xdfff) return null
                 val bytes = when {
                     code < 0x80 -> 1
                     code < 0x800 -> 2

@@ -72,6 +72,9 @@ class DeskTest {
 
     @Test fun malformedOrOversizedInputCannotPartiallySend() {
         assertNull(Commands.committed("ABC\u0000"))
+        for (code in listOf(1, 7, 11, 12, 27, 31, 127, 128, 159)) {
+            assertNull(Commands.committed("雪" + code.toChar() + "雁"))
+        }
         assertNull(Commands.committed("中文\uD83D"))
         assertNull(Commands.committed("a".repeat(16_385)))
         assertNull(Commands.committed("\t".repeat(100)))

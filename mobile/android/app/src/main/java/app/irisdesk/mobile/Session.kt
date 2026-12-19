@@ -82,7 +82,10 @@ internal class Session(
                 }
             }
             motion.getAndSet(null)?.let { command ->
-                if (snapshot.control && !send(command)) return
+                // Motion is replaceable. A full cursor lane drops this sample.
+                if (snapshot.control && !stopped.get()) {
+                    Native.input(handle, command.encodeToByteArray())
+                }
             }
             if (target == 0L || targetGeneration != generation.get()) return
             val size = Native.render(handle, target)
@@ -144,14 +147,14 @@ internal class Session(
         io.execute {
             try {
                 if (!snapshot.control || stopped.get()) return@execute
-                for (command in commands) if (!send(command)) break
+                for (command in commands) if (!sendReliable(command)) break
             } finally {
                 queued.addAndGet(-commands.size)
             }
         }
     }
 
-    private fun send(command: String): Boolean {
+    private fun sendReliable(command: String): Boolean {
         if (stopped.get()) return false
         if (Native.input(handle, command.encodeToByteArray())) return true
         fail("远程操作已中止")
