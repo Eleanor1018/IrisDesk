@@ -168,6 +168,12 @@ class Wayland final : public Capture {
     if (stopping_ || !desktop.open("wayland") || !portal.select_monitor())
       return;
     Stream stream;
+    // Publish revocation before the stream and the portal start tearing down.
+    // The session may still have a previous frame queued for a detail refresh.
+    struct RevokeOnExit {
+      std::atomic<int> &status;
+      ~RevokeOnExit() { status.store(-1); }
+    } revoke{status_};
     if (!stream.open(portal, fps))
       return;
     auto next = Clock::now();

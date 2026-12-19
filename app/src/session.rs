@@ -388,6 +388,10 @@ impl Session {
             return Ok(());
         };
         if let Some(frame) = capture.take() {
+            // Wayland checks a worker-owned atomic, without a portal round trip.
+            if Capture::view_only() {
+                capture.check()?;
+            }
             let dims = (frame.width, frame.height);
             if self.step == Step::Starting {
                 self.dimensions = dims;
@@ -417,6 +421,9 @@ impl Session {
             self.step == Step::Granted,
             self.decoded,
         ) {
+            if Capture::view_only() {
+                capture.check()?;
+            }
             self.transport.peer.frame(&self.transport.remote, frame)?;
         }
         Ok(())
