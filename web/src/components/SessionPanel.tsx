@@ -4,12 +4,17 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clipboard,
   Copy,
   Eye,
   EyeOff,
+  Globe,
   Monitor,
+  MousePointer,
   Radio,
+  RefreshCw,
   Square,
+  Wifi,
 } from 'lucide-react';
 import type { Phase, Status } from '../api/backend';
 import { copyText, formatServerHost } from '../lib/storage';
@@ -26,7 +31,6 @@ const PHASE_LABELS: Record<Phase, string> = {
 
 interface SessionPanelProps {
   status: Status;
-  serverUrl: string;
   busy: boolean;
   onStop: () => void;
   onCopyError: (msg: string) => void;
@@ -34,7 +38,6 @@ interface SessionPanelProps {
 
 export function SessionPanel({
   status,
-  serverUrl,
   busy,
   onStop,
   onCopyError,
@@ -54,8 +57,17 @@ export function SessionPanel({
   }, []);
 
   const invite = status.invite.trim();
+  const sessionServer = status.server.trim();
+  const checkCode = status.checkCode.trim();
   const revealed = invite.length > 0 && revealState.invite === invite && revealState.shown;
   const isStreaming = status.phase === 'streaming';
+  const isReconnecting = status.reconnecting;
+  const showViewerCheckCode =
+    checkCode.length > 0 &&
+    status.role === 'viewer' &&
+    !isStreaming &&
+    status.phase !== 'idle' &&
+    status.phase !== 'error';
   const hasDiagnostics =
     Boolean(status.route.trim()) ||
     Boolean(status.hardware.trim()) ||
@@ -81,21 +93,53 @@ export function SessionPanel({
     <section className="session-card" aria-live="polite">
       <div className="session-head">
         <div className="session-state">
-          <span className={isStreaming ? 'status-orb is-live' : 'status-orb is-pulse'} />
-          <div>
-            <h2 className="session-title">{PHASE_LABELS[status.phase]}</h2>
+          <span
+            className={
+              isReconnecting
+                ? 'status-orb is-warn'
+                : isStreaming
+                  ? 'status-orb is-live'
+                  : 'status-orb is-pulse'
+            }
+          />
+          <div className="session-state-body">
+            <div className="session-title-row">
+              <h2 className="session-title">
+                {isReconnecting ? '正在重连' : PHASE_LABELS[status.phase]}
+              </h2>
+              {isReconnecting ? (
+                <RefreshCw size={16} className="reconnecting-icon" aria-hidden="true" />
+              ) : null}
+            </div>
             <div className="session-meta">
               <span className="meta-pill">
                 {status.role === 'host' ? <Radio size={13} /> : <Monitor size={13} />}
-                {status.role === 'host' ? '共享本机' : '远程连接'}
+                <span>{status.role === 'host' ? '共享本机' : '远程连接'}</span>
               </span>
-              <span className="meta-pill">{formatServerHost(serverUrl)}</span>
+              <span className="meta-pill" title={sessionServer || undefined}>
+                {sessionServer ? <Globe size={13} /> : <Wifi size={13} />}
+                <span>{formatServerHost(sessionServer)}</span>
+              </span>
+              {isStreaming ? (
+                <>
+                  <span className={status.controlGranted ? 'meta-pill is-accent' : 'meta-pill'}>
+                    {status.controlGranted ? <MousePointer size={13} /> : <Eye size={13} />}
+                    <span>{status.controlGranted ? '可控制' : '仅观看'}</span>
+                  </span>
+                  {status.clipboardGranted ? (
+                    <span className="meta-pill is-accent">
+                      <Clipboard size={13} />
+                      <span>剪贴板同步</span>
+                    </span>
+                  ) : null}
+                </>
+              ) : null}
             </div>
           </div>
         </div>
         <button
           type="button"
-          className="btn btn-danger"
+          className="btn btn-danger session-stop-btn"
           disabled={busy}
           onClick={onStop}
         >
@@ -108,6 +152,13 @@ export function SessionPanel({
         <div className="peer-strip">
           <span className="field-caption">对方设备</span>
           <strong className="peer-value">{status.peer}</strong>
+        </div>
+      ) : null}
+
+      {showViewerCheckCode ? (
+        <div className="check-code-box">
+          <span className="check-code-label">核对码</span>
+          <strong className="check-code-value">{checkCode}</strong>
         </div>
       ) : null}
 

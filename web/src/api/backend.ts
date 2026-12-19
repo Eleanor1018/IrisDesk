@@ -25,6 +25,11 @@ export interface Status {
   approvalId: string;
   clipboardRequested: boolean;
   role: Role;
+  server: string;
+  checkCode: string;
+  controlGranted: boolean;
+  clipboardGranted: boolean;
+  reconnecting: boolean;
   invite: string;
   peer: string;
   message: string;
@@ -55,6 +60,11 @@ export const INITIAL_IDLE_STATUS: Status = {
   approvalId: '',
   clipboardRequested: false,
   role: null,
+  server: '',
+  checkCode: '',
+  controlGranted: false,
+  clipboardGranted: false,
+  reconnecting: false,
   invite: '',
   peer: '',
   message: '',
@@ -121,6 +131,11 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     role,
     approvalId: typeof raw.approvalId === 'string' ? raw.approvalId : '',
     clipboardRequested: raw.clipboardRequested === true,
+    server: typeof raw.server === 'string' ? raw.server : '',
+    checkCode: typeof raw.checkCode === 'string' ? raw.checkCode : '',
+    controlGranted: raw.controlGranted === true,
+    clipboardGranted: raw.clipboardGranted === true,
+    reconnecting: raw.reconnecting === true,
     invite: typeof raw.invite === 'string' ? raw.invite : '',
     peer: typeof raw.peer === 'string' ? raw.peer : '',
     message: typeof raw.message === 'string' ? raw.message : '',

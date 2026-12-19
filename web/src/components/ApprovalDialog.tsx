@@ -2,9 +2,19 @@ import { useEffect, useRef } from 'react';
 import { AlertCircle, ShieldCheck } from 'lucide-react';
 import { Switch } from './UiParts';
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
+  );
+}
+
 interface ApprovalDialogProps {
   peer: string;
   approvalId: string;
+  checkCode: string;
   clipboardRequested: boolean;
   allowControl: boolean;
   allowClipboard: boolean;
@@ -20,6 +30,7 @@ interface ApprovalDialogProps {
 export function ApprovalDialog({
   peer,
   approvalId,
+  checkCode,
   clipboardRequested,
   allowControl,
   allowClipboard,
@@ -31,21 +42,92 @@ export function ApprovalDialog({
   stale,
   error,
 }: ApprovalDialogProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const rejectRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const previous =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+    const onFocusIn = (ev: FocusEvent) => {
+      const container = dialogRef.current;
+      if (!container) return;
+      const target = ev.target;
+      if (target instanceof Node && !container.contains(target)) {
+        const focusables = getFocusableElements(container);
+        (focusables[0] ?? container).focus();
+      }
+    };
+
+    document.addEventListener('focusin', onFocusIn);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      if (previous && previous.isConnected) {
+        previous.focus();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     rejectRef.current?.focus();
   }, [approvalId]);
 
-  const canApprove = !busy && !stale && approvalId.trim().length > 0;
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && !ev.repeat) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!busy) {
+          onReject();
+        }
+        return;
+      }
+
+      if (ev.key !== 'Tab') return;
+      const container = dialogRef.current;
+      if (!container) return;
+
+      const focusables = getFocusableElements(container);
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        container.focus();
+        return;
+      }
+
+      const first = focusables[0] ?? container;
+      const last = focusables[focusables.length - 1] ?? container;
+      const active =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const inside = active !== null && container.contains(active);
+
+      if (ev.shiftKey) {
+        if (!inside || active === first || active === container) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || active === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [busy, onReject]);
+
+  const trimmedCheckCode = checkCode.trim();
+  const canApprove =
+    !busy && !stale && approvalId.trim().length > 0 && trimmedCheckCode.length > 0;
 
   return (
     <div className="modal-scrim" role="presentation">
       <div
+        ref={dialogRef}
         className="modal-card"
         role="dialog"
         aria-modal="true"
         aria-labelledby="approval-dialog-title"
+        tabIndex={-1}
       >
         <div className="modal-head">
           <div className="icon-badge is-primary">
@@ -60,6 +142,13 @@ export function ApprovalDialog({
           <span className="field-caption">请求方</span>
           <strong className="peer-value">{peer.trim() || '未知设备'}</strong>
         </div>
+
+        {trimmedCheckCode ? (
+          <div className="check-code-box">
+            <span className="check-code-label">核对码</span>
+            <strong className="check-code-value">{trimmedCheckCode}</strong>
+          </div>
+        ) : null}
 
         <div className="modal-toggles">
           <div className="setting-row">

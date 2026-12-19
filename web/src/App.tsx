@@ -188,6 +188,9 @@ export function App() {
 
   useEffect(() => {
     setApprovalError('');
+    if (status.phase !== 'approval') {
+      setApprovalDraft({ id: '', control: false, clipboard: false });
+    }
   }, [status.approvalId, status.phase]);
 
   const handleStop = useCallback(async () => {
@@ -296,8 +299,13 @@ export function App() {
 
   async function handleApprove() {
     const expectedId = status.approvalId.trim();
+    const expectedCode = status.checkCode.trim();
     if (!expectedId || statusStale) {
       setApprovalError('连接状态已过期，请稍后重试。');
+      return;
+    }
+    if (!expectedCode) {
+      setApprovalError('核对码缺失，无法允许连接。');
       return;
     }
     const draftControl = approvalDraft.id === expectedId ? approvalDraft.control : false;
@@ -311,7 +319,8 @@ export function App() {
         !fresh ||
         fresh.phase !== 'approval' ||
         fresh.role !== 'host' ||
-        fresh.approvalId.trim() !== expectedId
+        fresh.approvalId.trim() !== expectedId ||
+        fresh.checkCode.trim() !== expectedCode
       ) {
         setApprovalError('请求已失效或变更，请重新确认。');
         return;
@@ -382,20 +391,35 @@ export function App() {
 
   const isSessionActive = status.phase !== 'idle' && status.phase !== 'error';
   const showApprovalModal = status.phase === 'approval' && status.role === 'host';
+  const activeApprovalId = status.approvalId.trim();
   const approvalControl =
-    approvalDraft.id === status.approvalId ? approvalDraft.control : false;
+    activeApprovalId.length > 0 && approvalDraft.id === activeApprovalId
+      ? approvalDraft.control
+      : false;
   const approvalClipboard =
-    approvalDraft.id === status.approvalId && status.clipboardRequested
+    activeApprovalId.length > 0 &&
+    approvalDraft.id === activeApprovalId &&
+    status.clipboardRequested
       ? approvalDraft.clipboard
       : false;
   const backendErrorText =
     status.phase === 'error' ? formatBackendError(status.message || '连接已中断。') : '';
   const bannerMessage = backendErrorText || actionError || pollError;
   const resolvedDark = resolveTheme(prefs.theme) === 'dark';
+  const compactPhaseLabel =
+    isSessionActive && status.reconnecting ? '重连中' : COMPACT_PHASE[status.phase];
+  const compactDotClass =
+    status.phase === 'error'
+      ? 'status-dot is-err'
+      : isSessionActive && status.reconnecting
+        ? 'status-dot is-warn'
+        : status.phase === 'streaming'
+          ? 'status-dot is-live'
+          : 'status-dot is-pulse';
 
   return (
     <>
-      <div className="app-shell">
+      <div className="app-shell" aria-hidden={showApprovalModal || undefined}>
         <header className="topbar">
           <div className="brand">
             <IrisMark size={30} />
@@ -437,16 +461,8 @@ export function App() {
                   className="live-chip-state"
                   onClick={() => setTab('connect')}
                 >
-                  <span
-                    className={
-                      status.phase === 'streaming'
-                        ? 'status-dot is-live'
-                        : status.phase === 'error'
-                          ? 'status-dot is-err'
-                          : 'status-dot is-pulse'
-                    }
-                  />
-                  <span>{COMPACT_PHASE[status.phase]}</span>
+                  <span className={compactDotClass} />
+                  <span>{compactPhaseLabel}</span>
                 </button>
                 <button
                   type="button"
@@ -507,7 +523,6 @@ export function App() {
               isSessionActive ? (
                 <SessionPanel
                   status={status}
-                  serverUrl={serverUrl}
                   busy={busy}
                   onStop={() => void handleStop()}
                   onCopyError={setActionError}
@@ -806,19 +821,20 @@ export function App() {
         <ApprovalDialog
           peer={status.peer}
           approvalId={status.approvalId}
+          checkCode={status.checkCode}
           clipboardRequested={status.clipboardRequested}
           allowControl={approvalControl}
           allowClipboard={approvalClipboard}
           onToggleControl={(control) =>
             setApprovalDraft({
-              id: status.approvalId,
+              id: activeApprovalId,
               control,
               clipboard: approvalClipboard,
             })
           }
           onToggleClipboard={(clipboard) =>
             setApprovalDraft({
-              id: status.approvalId,
+              id: activeApprovalId,
               control: approvalControl,
               clipboard,
             })
