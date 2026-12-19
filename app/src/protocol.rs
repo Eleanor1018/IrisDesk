@@ -21,6 +21,8 @@ pub enum Message {
     Request {
         mac: bool,
         clipboard: bool,
+        // A visual comparison only. The wire authenticates this entire request.
+        check: u32,
     },
     Grant {
         control: bool,

@@ -130,9 +130,12 @@ impl Session {
                     self.last_seen = now;
                     self.deadline = now + Duration::from_secs(120);
                     if !self.options.host() {
+                        let check = rand::random_range(0..1_000_000u32);
+                        self.status.lock().unwrap().show_check(check)?;
                         self.transport.send(Message::Request {
                             mac: cfg!(target_os = "macos"),
                             clipboard: self.options.clipboard,
+                            check,
                         })?;
                         self.step = Step::Requested;
                     }
@@ -224,11 +227,15 @@ impl Session {
         let host = self.options.host();
         match msg {
             Message::Alive => {}
-            Message::Request { mac, clipboard } if host && self.step == Step::Connecting => {
+            Message::Request {
+                mac,
+                clipboard,
+                check,
+            } if host && self.step == Step::Connecting => {
                 self.step = Step::Approving;
                 self.remote_mac = mac;
                 self.share_clipboard = clipboard;
-                self.status.lock().unwrap().request(clipboard);
+                self.status.lock().unwrap().request(clipboard, check)?;
             }
             Message::Grant {
                 control,
@@ -271,7 +278,8 @@ impl Session {
     }
     fn activate(&mut self) {
         self.step = Step::Active;
-        self.phase(
+        let mut status = self.status.lock().unwrap();
+        status.set(
             Phase::Streaming,
             match (self.options.host(), self.control) {
                 (true, true) => "正在共享主屏幕，对方可以使用键鼠",
@@ -280,6 +288,8 @@ impl Session {
                 (false, false) => "已连接，仅观看",
             },
         );
+        status.control_granted = self.control;
+        status.clipboard_granted = self.clipboard.is_some();
     }
     fn inject(&mut self, action: Action) -> Result<(), String> {
         let input = self.input.as_mut().ok_or(UNEXPECTED)?;
@@ -309,7 +319,7 @@ impl Session {
                     control: self.control,
                     clipboard: self.share_clipboard,
                 })?;
-                self.phase(Phase::Streaming, "正在共享主屏幕，等待对方显示首帧");
+                self.phase(Phase::Connecting, "正在共享主屏幕，等待对方显示首帧");
                 self.step = Step::Granted;
             }
             if self.dimensions != dims {

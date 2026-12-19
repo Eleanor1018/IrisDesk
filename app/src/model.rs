@@ -67,6 +67,11 @@ pub enum Phase {
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    pub server: String,
+    pub check_code: String,
+    pub control_granted: bool,
+    pub clipboard_granted: bool,
+    pub reconnecting: bool,
     pub approval_id: String,
     pub clipboard_requested: bool,
     pub phase: Phase,
@@ -85,19 +90,36 @@ pub struct Status {
 pub type Shared = Arc<Mutex<Status>>;
 
 impl Status {
-    pub fn request(&mut self, clipboard: bool) {
+    pub fn show_check(&mut self, check: u32) -> Result<(), String> {
+        if check >= 1_000_000 {
+            return Err("连接核对码无效".into());
+        }
+        self.check_code = format!("{check:06}");
+        Ok(())
+    }
+    pub fn request(&mut self, clipboard: bool, check: u32) -> Result<(), String> {
+        self.show_check(check)?;
         self.set(Phase::Approval, "请核对连接方后再授权");
         self.approval_id = format!("{:032x}", rand::random::<u128>());
         self.clipboard_requested = clipboard;
+        Ok(())
     }
     pub fn permit(&self, id: &str, clipboard: bool) -> bool {
         self.phase == Phase::Approval
+            && !self.check_code.is_empty()
             && !id.is_empty()
             && id == self.approval_id
             && (!clipboard || self.clipboard_requested)
     }
 
     pub fn set(&mut self, phase: Phase, message: &str) {
+        if phase != Phase::Approval {
+            self.check_code.clear();
+        }
+        if phase != Phase::Streaming {
+            self.control_granted = false;
+            self.clipboard_granted = false;
+        }
         if phase != Phase::Waiting {
             self.invite.clear();
         }
@@ -120,12 +142,16 @@ mod tests {
     #[test]
     fn no_stale_approval_or_unsolicited_clipboard() {
         let mut s = Status::default();
-        s.request(true);
+        assert!(s.request(false, 1_000_000).is_err());
+        assert!(s.approval_id.is_empty());
+        s.request(true, 123).unwrap();
+        assert_eq!(s.check_code, "000123");
         let id = s.approval_id.clone();
         assert!(s.permit(&id, true));
         s.set(Phase::Connecting, "");
+        assert!(s.check_code.is_empty());
         assert!(!s.permit(&id, false));
-        s.request(false);
+        s.request(false, 456).unwrap();
         assert!(!s.permit(&id, false));
         assert!(!s.permit(&s.approval_id, true));
         assert!(s.permit(&s.approval_id, false));

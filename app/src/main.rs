@@ -77,6 +77,7 @@ fn start(
     *status.lock().unwrap() = Status {
         phase: Phase::Starting,
         role: Some(options.role),
+        server: options.server.clone(),
         message: "正在准备连接".into(),
         ..Default::default()
     };

@@ -106,6 +106,9 @@ impl Transport {
             .flush(|bytes, fast| self.peer.send(&self.remote, bytes, fast))
     }
     fn login(&mut self, code: i32, id: &str) -> Result<(), String> {
+        if code == 1 {
+            self.status.lock().unwrap().reconnecting = false;
+        }
         match code {
             1 if self.login_id.is_none() => {
                 self.login_id = Some(id.to_owned());
@@ -124,7 +127,11 @@ impl Transport {
                 }
             }
             0 => {}
-            4 | 7 => self.status.lock().unwrap().message = "信令重连中，正在检查媒体连接".into(),
+            4 | 7 => {
+                let mut status = self.status.lock().unwrap();
+                status.reconnecting = true;
+                status.message = "信令重连中，正在检查媒体连接".into();
+            }
             6 => return Err("信令服务器证书验证失败".into()),
             _ => return Err("无法连接 WSS 信令服务器".into()),
         }
@@ -314,7 +321,9 @@ mod tests {
                 for msg in t.poll()? {
                     match msg {
                         Message::Request {
-                            clipboard: false, ..
+                            clipboard: false,
+                            check: 123456,
+                            ..
                         } => {
                             assert!(!authorized);
                             t.peer.text_quality(&t.remote)?;
@@ -379,6 +388,7 @@ mod tests {
                 t.send(Message::Request {
                     mac: true,
                     clipboard: false,
+                    check: 123456,
                 })?;
                 requested = true;
             }
