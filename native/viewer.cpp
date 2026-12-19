@@ -1,0 +1,1045 @@
+/*
+ * IrisDesk native C++17 SDL3 (3.2.20+) session viewer implementation.
+ *
+ * Upstream references:
+ *   - SDL3 Render / NV12 textures: <SDL3/SDL_render.h> (SDL_CreateTextureWithProperties,
+ *     SDL_UpdateNVTexture, SDL_SetTextureScaleMode, SDL_RenderCoordinatesFromWindow)
+ *   - SDL3 Keyboard / IME input:   <SDL3/SDL_keyboard.h> (SDL_StartTextInput,
+ *     SDL_StopTextInput, SDL_SetTextInputArea)
+ *   - SDL3 Events / Hints:         <SDL3/SDL_events.h>, <SDL3/SDL_hints.h>
+ *   - USB HID Usage Page 0x07:     <SDL3/SDL_scancode.h>
+ */
+
+#include "viewer.h"
+
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <new>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+static_assert(std::is_standard_layout<IrisEvent>::value, "IrisEvent must be standard-layout");
+static_assert(std::is_trivially_copyable<IrisEvent>::value, "IrisEvent must be trivially copyable");
+static_assert(sizeof(IrisEvent::text) == 256, "IrisEvent::text must be 256 bytes");
+
+namespace {
+
+constexpr std::uint64_t kViewerMagic = 0x4952495356494557ULL; // "IRISVIEW"
+constexpr int kMaxDimension = 16384;
+constexpr std::size_t kMaxPendingEvents = 1024;
+constexpr int kMaxPeepBatch = 64;
+constexpr int kMaxDrainIterations = 64; // Bounds single drain pass (<= 4096 SDL events).
+
+// Works seamlessly in both C++17 (u8"" -> const char*) and C++20+ (u8"" -> const char8_t*).
+inline const char* as_utf8(const char* s) noexcept { return s; }
+#if defined(__cpp_char8_t)
+inline const char* as_utf8(const char8_t* s) noexcept {
+    return reinterpret_cast<const char*>(s);
+}
+#endif
+
+struct RawWindowEvent {
+    SDL_Event event{};
+    std::string textCopy;
+};
+
+struct IrisViewer {
+    std::uint64_t magic = kViewerMagic;
+
+    SDL_Window* window = nullptr;
+    SDL_Renderer* renderer = nullptr;
+    SDL_Texture* texture = nullptr;
+    SDL_WindowID windowID = 0;
+
+    int maxTextureSize = kMaxDimension;
+    int textureWidth = 0;
+    int textureHeight = 0;
+    int frameWidth = 0;
+    int frameHeight = 0;
+    bool hasFrame = false;
+
+    int cachedOutW = 0;
+    int cachedOutH = 0;
+    SDL_FRect contentRect{0.0f, 0.0f, 0.0f, 0.0f};
+
+    bool pixelPerfect = false;
+    bool scaleModeSet = false;
+    SDL_ScaleMode scaleMode = SDL_SCALEMODE_LINEAR;
+
+    bool textMode = false;      // false = USB HID scancodes, true = Chinese IME / UTF-8 text.
+    bool imeComposing = false;  // Active pre-edit composition string in local IME.
+    bool hasFocus = false;
+    bool blurEmitted = false;
+    bool closeEmitted = false;
+
+    float lastMouseWinX = -1.0f;
+    float lastMouseWinY = -1.0f;
+    float scrollAccumX = 0.0f;
+    float scrollAccumY = 0.0f;
+
+    std::unordered_set<int> forwardedKeys;      // Scancodes with an active remote key-down.
+    std::unordered_set<int> localConsumedKeys;  // Local hotkeys consumed on key-down.
+    std::unordered_set<int> suppressedTextKeys; // Text-mode keys suppressed on key-down.
+
+    std::deque<IrisEvent> pendingEvents;
+};
+
+// Main-thread registries of live viewer instances for safe FFI handle validation and routing.
+std::unordered_set<IrisViewer*> g_live_viewers;
+std::unordered_map<SDL_WindowID, IrisViewer*> g_viewers_by_window_id;
+
+IrisViewer* validate_handle(void* handle) noexcept {
+    if (!handle) {
+        return nullptr;
+    }
+    auto* candidate = static_cast<IrisViewer*>(handle);
+    if (g_live_viewers.find(candidate) == g_live_viewers.end()) {
+        return nullptr;
+    }
+    if (candidate->magic != kViewerMagic || !candidate->window || !candidate->renderer) {
+        return nullptr;
+    }
+    return candidate;
+}
+
+const char* build_window_title(bool textMode, bool pixelPerfect) noexcept {
+    if (textMode) {
+        return pixelPerfect
+                   ? as_utf8(u8"IrisDesk 远程桌面 [中文输入 | 点对点] F8切换键码直通 F11全屏 F12断开")
+                   : as_utf8(u8"IrisDesk 远程桌面 [中文输入 | 适配缩放] F8切换键码直通 F11全屏 F12断开");
+    }
+    return pixelPerfect
+               ? as_utf8(u8"IrisDesk 远程桌面 [键码直通 | 点对点] F8切换中文输入 F11全屏 F12断开")
+               : as_utf8(u8"IrisDesk 远程桌面 [键码直通 | 适配缩放] F8切换中文输入 F11全屏 F12断开");
+}
+
+void update_window_title(IrisViewer& v) noexcept {
+    if (v.window) {
+        SDL_SetWindowTitle(v.window, build_window_title(v.textMode, v.pixelPerfect));
+    }
+}
+
+bool ensure_sdl_video_initialized() noexcept {
+    if ((SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) != 0) {
+        return true;
+    }
+    // Avoid interfering with the host Tauri application lifecycle or stealing Alt+F4.
+#ifdef SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
+#endif
+#ifdef SDL_HINT_NO_SIGNAL_HANDLERS
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#endif
+#ifdef SDL_HINT_WINDOWS_CLOSE_ON_ALT_F4
+    SDL_SetHint(SDL_HINT_WINDOWS_CLOSE_ON_ALT_F4, "0");
+#endif
+    return SDL_InitSubSystem(SDL_INIT_VIDEO);
+}
+
+SDL_Renderer* create_preferred_renderer(SDL_Window* window) noexcept {
+#if defined(__APPLE__)
+    if (SDL_Renderer* r = SDL_CreateRenderer(window, "metal")) {
+        return r;
+    }
+#elif defined(_WIN32)
+    if (SDL_Renderer* r = SDL_CreateRenderer(window, "direct3d11")) {
+        return r;
+    }
+#endif
+    return SDL_CreateRenderer(window, nullptr);
+}
+
+SDL_Texture* create_nv12_texture(SDL_Renderer* renderer, int width, int height) noexcept {
+    const SDL_Colorspace colorspace =
+        (width >= 1280 || height >= 720) ? SDL_COLORSPACE_BT709_LIMITED
+                                         : SDL_COLORSPACE_BT601_LIMITED;
+
+    if (SDL_PropertiesID props = SDL_CreateProperties()) {
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                              static_cast<Sint64>(colorspace));
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                              static_cast<Sint64>(SDL_PIXELFORMAT_NV12));
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+                              static_cast<Sint64>(SDL_TEXTUREACCESS_STREAMING));
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
+                              static_cast<Sint64>(width));
+        SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
+                              static_cast<Sint64>(height));
+        SDL_Texture* tex = SDL_CreateTextureWithProperties(renderer, props);
+        SDL_DestroyProperties(props);
+        if (tex) {
+            return tex;
+        }
+    }
+
+    return SDL_CreateTexture(renderer, SDL_PIXELFORMAT_NV12,
+                             SDL_TEXTUREACCESS_STREAMING, width, height);
+}
+
+void update_ime_candidate_area(IrisViewer& v) noexcept {
+    if (!v.window || !v.textMode) {
+        return;
+    }
+    int winW = 0;
+    int winH = 0;
+    if (!SDL_GetWindowSize(v.window, &winW, &winH) || winW <= 0 || winH <= 0) {
+        return;
+    }
+    const int x = (v.lastMouseWinX >= 0.0f)
+                      ? std::clamp(static_cast<int>(std::lround(v.lastMouseWinX)), 0, std::max(0, winW - 1))
+                      : (winW / 2);
+    const int y = (v.lastMouseWinY >= 0.0f)
+                      ? std::clamp(static_cast<int>(std::lround(v.lastMouseWinY)), 0, std::max(0, winH - 24))
+                      : std::max(0, winH - 40);
+    const SDL_Rect area{x, y, 1, 24};
+    SDL_SetTextInputArea(v.window, &area, 0);
+}
+
+// Computes exact integer-aligned physical render destination rect and optimal sharp scale mode.
+SDL_ScaleMode compute_layout(IrisViewer& v, int outW, int outH) noexcept {
+    v.cachedOutW = outW;
+    v.cachedOutH = outH;
+
+    if (outW <= 0 || outH <= 0) {
+        v.contentRect = SDL_FRect{0.0f, 0.0f, 0.0f, 0.0f};
+        return SDL_SCALEMODE_LINEAR;
+    }
+
+    const int srcW = (v.frameWidth > 0) ? v.frameWidth : outW;
+    const int srcH = (v.frameHeight > 0) ? v.frameHeight : outH;
+
+    int dstW = outW;
+    int dstH = outH;
+
+    if (v.pixelPerfect && outW >= srcW && outH >= srcH) {
+        // Exact integer pixel scale (1x, 2x, 3x, ...) centered on integer physical pixels.
+        const int factor = std::max(1, std::min(outW / srcW, outH / srcH));
+        dstW = srcW * factor;
+        dstH = srcH * factor;
+    } else {
+        // Aspect-preserving letterbox fit snapped to integer physical pixels to avoid half-pixel blur.
+        const double scale = std::min(static_cast<double>(outW) / static_cast<double>(srcW),
+                                      static_cast<double>(outH) / static_cast<double>(srcH));
+        dstW = std::clamp(static_cast<int>(std::lround(static_cast<double>(srcW) * scale)), 1, outW);
+        dstH = std::clamp(static_cast<int>(std::lround(static_cast<double>(srcH) * scale)), 1, outH);
+    }
+
+    const int dstX = (outW - dstW) / 2;
+    const int dstY = (outH - dstH) / 2;
+    v.contentRect = SDL_FRect{
+        static_cast<float>(dstX),
+        static_cast<float>(dstY),
+        static_cast<float>(dstW),
+        static_cast<float>(dstH)
+    };
+
+    // Nearest at exact 1:1 / integer multiples preserves razor-sharp glyphs; linear avoids aliasing when fractional.
+    const bool exactIntegerScale =
+        (dstW >= srcW && dstH >= srcH && (dstW % srcW) == 0 && (dstH % srcH) == 0);
+    return exactIntegerScale ? SDL_SCALEMODE_NEAREST : SDL_SCALEMODE_LINEAR;
+}
+
+bool refresh_layout(IrisViewer& v, SDL_ScaleMode* outScaleMode = nullptr) noexcept {
+    int outW = 0;
+    int outH = 0;
+    if (!SDL_GetCurrentRenderOutputSize(v.renderer, &outW, &outH)) {
+        return false;
+    }
+    const SDL_ScaleMode mode = compute_layout(v, outW, outH);
+    if (outScaleMode) {
+        *outScaleMode = mode;
+    }
+    return (outW > 0 && outH > 0);
+}
+
+bool render_current_frame(IrisViewer& v) noexcept {
+    if (!v.renderer) {
+        return false;
+    }
+    SDL_ScaleMode desiredScale = SDL_SCALEMODE_LINEAR;
+    if (!refresh_layout(v, &desiredScale)) {
+        // Minimized or zero-sized render target: skip draw without treating as fatal.
+        return true;
+    }
+
+    SDL_SetRenderDrawColor(v.renderer, 0, 0, 0, 255);
+    if (!SDL_RenderClear(v.renderer)) {
+        return false;
+    }
+
+    if (v.texture && v.hasFrame) {
+        if (!v.scaleModeSet || v.scaleMode != desiredScale) {
+            if (SDL_SetTextureScaleMode(v.texture, desiredScale)) {
+                v.scaleMode = desiredScale;
+                v.scaleModeSet = true;
+            }
+        }
+        if (!SDL_RenderTexture(v.renderer, v.texture, nullptr, &v.contentRect)) {
+            return false;
+        }
+    }
+
+    return SDL_RenderPresent(v.renderer);
+}
+
+void map_pointer_to_normalized(IrisViewer& v, float winX, float winY, int& normX, int& normY) noexcept {
+    int outW = 0;
+    int outH = 0;
+    if (SDL_GetCurrentRenderOutputSize(v.renderer, &outW, &outH) &&
+        (outW != v.cachedOutW || outH != v.cachedOutH || v.contentRect.w <= 0.0f || v.contentRect.h <= 0.0f)) {
+        compute_layout(v, outW, outH);
+    }
+
+    float rx = winX;
+    float ry = winY;
+    if (!SDL_RenderCoordinatesFromWindow(v.renderer, winX, winY, &rx, &ry)) {
+        int winW = 0;
+        int winH = 0;
+        if (SDL_GetWindowSize(v.window, &winW, &winH) && winW > 0 && winH > 0 && outW > 0 && outH > 0) {
+            rx = winX * (static_cast<float>(outW) / static_cast<float>(winW));
+            ry = winY * (static_cast<float>(outH) / static_cast<float>(winH));
+        }
+    }
+
+    const double cw = static_cast<double>(v.contentRect.w);
+    const double ch = static_cast<double>(v.contentRect.h);
+    const double u = (cw > 1.0)
+                         ? (static_cast<double>(rx) - static_cast<double>(v.contentRect.x)) / (cw - 1.0)
+                         : 0.0;
+    const double w = (ch > 1.0)
+                         ? (static_cast<double>(ry) - static_cast<double>(v.contentRect.y)) / (ch - 1.0)
+                         : 0.0;
+
+    normX = std::clamp(static_cast<int>(std::lround(std::clamp(u, 0.0, 1.0) * 65535.0)), 0, 65535);
+    normY = std::clamp(static_cast<int>(std::lround(std::clamp(w, 0.0, 1.0) * 65535.0)), 0, 65535);
+}
+
+void enqueue_event(IrisViewer& v, const IrisEvent& ev) {
+    if (ev.kind == IRIS_EVENT_MOTION && !v.pendingEvents.empty() &&
+        v.pendingEvents.back().kind == IRIS_EVENT_MOTION) {
+        v.pendingEvents.back() = ev;
+        return;
+    }
+
+    if (v.pendingEvents.size() >= kMaxPendingEvents) {
+        auto it = std::find_if(v.pendingEvents.begin(), v.pendingEvents.end(),
+                               [](const IrisEvent& e) { return e.kind == IRIS_EVENT_MOTION; });
+        if (it != v.pendingEvents.end()) {
+            v.pendingEvents.erase(it);
+        } else if (ev.kind == IRIS_EVENT_CLOSE || ev.kind == IRIS_EVENT_RELEASE_ALL) {
+            v.pendingEvents.pop_front();
+        } else {
+            return;
+        }
+    }
+    v.pendingEvents.push_back(ev);
+}
+
+void emit_close_once(IrisViewer& v) {
+    if (v.closeEmitted) {
+        return;
+    }
+    v.closeEmitted = true;
+    IrisEvent ev{};
+    ev.kind = IRIS_EVENT_CLOSE;
+    enqueue_event(v, ev);
+}
+
+void emit_release_all(IrisViewer& v, bool markBlurred) {
+    v.forwardedKeys.clear();
+    v.suppressedTextKeys.clear();
+    v.imeComposing = false;
+    v.scrollAccumX = 0.0f;
+    v.scrollAccumY = 0.0f;
+
+    if (markBlurred) {
+        v.hasFocus = false;
+        if (v.blurEmitted) {
+            return;
+        }
+        v.blurEmitted = true;
+    }
+
+    IrisEvent ev{};
+    ev.kind = IRIS_EVENT_RELEASE_ALL;
+    enqueue_event(v, ev);
+}
+
+bool has_printable_utf8(const std::string& text) noexcept {
+    for (unsigned char c : text) {
+        if (c >= 0x20 && c != 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void emit_utf8_text_chunks(IrisViewer& v, const std::string& text) {
+    if (text.empty() || !has_printable_utf8(text)) {
+        return;
+    }
+
+    constexpr std::size_t kMaxPayload = sizeof(IrisEvent::text) - 1;
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const std::size_t remaining = text.size() - offset;
+        std::size_t chunk = std::min(remaining, kMaxPayload);
+
+        // Avoid splitting multi-byte UTF-8 characters (e.g., CJK 3-byte / emoji 4-byte sequences).
+        if (offset + chunk < text.size()) {
+            std::size_t adjusted = chunk;
+            while (adjusted > 0 &&
+                   (static_cast<unsigned char>(text[offset + adjusted]) & 0xC0) == 0x80) {
+                --adjusted;
+            }
+            if (adjusted > 0) {
+                chunk = adjusted;
+            }
+        }
+
+        IrisEvent ev{};
+        ev.kind = IRIS_EVENT_TEXT;
+        std::memcpy(ev.text, text.data() + offset, chunk);
+        ev.text[chunk] = '\0';
+        enqueue_event(v, ev);
+
+        offset += chunk;
+    }
+}
+
+int map_mouse_button(Uint8 sdlButton) noexcept {
+    switch (sdlButton) {
+        case SDL_BUTTON_LEFT:   return IRIS_BUTTON_LEFT;
+        case SDL_BUTTON_RIGHT:  return IRIS_BUTTON_RIGHT;
+        case SDL_BUTTON_MIDDLE: return IRIS_BUTTON_MIDDLE;
+        default:                return 0;
+    }
+}
+
+bool is_local_hotkey(SDL_Scancode sc, SDL_Keymod mod) noexcept {
+    const SDL_Keymod primaryMods = static_cast<SDL_Keymod>(
+        SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT);
+    if ((mod & primaryMods) != 0) {
+        return false;
+    }
+    return sc == SDL_SCANCODE_F8 || sc == SDL_SCANCODE_F11 || sc == SDL_SCANCODE_F12;
+}
+
+// Keys forwarded as scancodes even in Text/IME mode (when no IME composition is active).
+bool is_text_mode_control_key(SDL_Scancode sc) noexcept {
+    if ((sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) ||
+        (sc >= SDL_SCANCODE_F13 && sc <= SDL_SCANCODE_F24)) {
+        return true;
+    }
+    switch (sc) {
+        case SDL_SCANCODE_RETURN:
+        case SDL_SCANCODE_KP_ENTER:
+        case SDL_SCANCODE_ESCAPE:
+        case SDL_SCANCODE_BACKSPACE:
+        case SDL_SCANCODE_TAB:
+        case SDL_SCANCODE_INSERT:
+        case SDL_SCANCODE_DELETE:
+        case SDL_SCANCODE_HOME:
+        case SDL_SCANCODE_END:
+        case SDL_SCANCODE_PAGEUP:
+        case SDL_SCANCODE_PAGEDOWN:
+        case SDL_SCANCODE_RIGHT:
+        case SDL_SCANCODE_LEFT:
+        case SDL_SCANCODE_DOWN:
+        case SDL_SCANCODE_UP:
+        case SDL_SCANCODE_LCTRL:
+        case SDL_SCANCODE_RCTRL:
+        case SDL_SCANCODE_LGUI:
+        case SDL_SCANCODE_RGUI:
+        case SDL_SCANCODE_LALT:
+        case SDL_SCANCODE_PRINTSCREEN:
+        case SDL_SCANCODE_PAUSE:
+        case SDL_SCANCODE_APPLICATION:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void toggle_input_mode(IrisViewer& v) {
+    if (!v.forwardedKeys.empty()) {
+        emit_release_all(v, false);
+    }
+    v.textMode = !v.textMode;
+    v.imeComposing = false;
+    if (v.textMode) {
+        SDL_StartTextInput(v.window);
+        update_ime_candidate_area(v);
+    } else {
+        SDL_StopTextInput(v.window);
+    }
+    update_window_title(v);
+}
+
+void toggle_fullscreen(IrisViewer& v) noexcept {
+    const bool isFs = (SDL_GetWindowFlags(v.window) & SDL_WINDOW_FULLSCREEN) != 0;
+    SDL_SetWindowFullscreen(v.window, !isFs);
+}
+
+bool has_ime_or_text_for_key(const std::vector<RawWindowEvent>& batch, std::size_t keyIdx) noexcept {
+    for (std::size_t j = keyIdx + 1; j < batch.size(); ++j) {
+        const SDL_EventType t = static_cast<SDL_EventType>(batch[j].event.type);
+        if (t == SDL_EVENT_KEY_DOWN) {
+            break;
+        }
+        if (t == SDL_EVENT_TEXT_EDITING) {
+            return true;
+        }
+        if (t == SDL_EVENT_TEXT_INPUT && has_printable_utf8(batch[j].textCopy)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batch) {
+    bool needsRedraw = false;
+    bool imeEndedBeforeKey = false;
+
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        const SDL_Event& e = batch[i].event;
+        const SDL_EventType type = static_cast<SDL_EventType>(e.type);
+
+        switch (type) {
+            case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            case SDL_EVENT_WINDOW_DESTROYED:
+                emit_close_once(v);
+                break;
+
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+            case SDL_EVENT_WINDOW_MINIMIZED:
+            case SDL_EVENT_WINDOW_HIDDEN:
+                emit_release_all(v, true);
+                break;
+
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                v.hasFocus = true;
+                v.blurEmitted = false;
+                if (v.textMode && !SDL_TextInputActive(v.window)) {
+                    SDL_StartTextInput(v.window);
+                    update_ime_candidate_area(v);
+                }
+                break;
+
+            case SDL_EVENT_WINDOW_RESIZED:
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+            case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+            case SDL_EVENT_WINDOW_RESTORED:
+            case SDL_EVENT_WINDOW_SHOWN:
+            case SDL_EVENT_WINDOW_EXPOSED:
+                if (v.textMode) {
+                    update_ime_candidate_area(v);
+                }
+                needsRedraw = true;
+                break;
+
+            case SDL_EVENT_RENDER_DEVICE_RESET:
+            case SDL_EVENT_RENDER_TARGETS_RESET:
+                if (v.texture) {
+                    SDL_DestroyTexture(v.texture);
+                    v.texture = nullptr;
+                    v.textureWidth = 0;
+                    v.textureHeight = 0;
+                    v.hasFrame = false;
+                    v.scaleModeSet = false;
+                }
+                break;
+
+            case SDL_EVENT_MOUSE_MOTION: {
+                v.lastMouseWinX = e.motion.x;
+                v.lastMouseWinY = e.motion.y;
+                IrisEvent out{};
+                out.kind = IRIS_EVENT_MOTION;
+                map_pointer_to_normalized(v, e.motion.x, e.motion.y, out.a, out.b);
+                enqueue_event(v, out);
+                break;
+            }
+
+            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            case SDL_EVENT_MOUSE_BUTTON_UP: {
+                v.lastMouseWinX = e.button.x;
+                v.lastMouseWinY = e.button.y;
+                const int btn = map_mouse_button(e.button.button);
+                if (btn == 0) {
+                    break;
+                }
+                if (type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                    v.blurEmitted = false;
+                    if (v.textMode) {
+                        update_ime_candidate_area(v);
+                    }
+                }
+                IrisEvent out{};
+                out.kind = IRIS_EVENT_BUTTON;
+                map_pointer_to_normalized(v, e.button.x, e.button.y, out.a, out.b);
+                out.c = btn;
+                out.d = (type == SDL_EVENT_MOUSE_BUTTON_DOWN) ? 1 : 0;
+                enqueue_event(v, out);
+                break;
+            }
+
+            case SDL_EVENT_MOUSE_WHEEL: {
+                // SDL3: x positive right, y positive away (up). Protocol: a positive right, b positive down.
+                const float dx = e.wheel.x;
+                const float dy = -e.wheel.y;
+
+                if ((dx > 0.0f && v.scrollAccumX < 0.0f) || (dx < 0.0f && v.scrollAccumX > 0.0f)) {
+                    v.scrollAccumX = 0.0f;
+                }
+                if ((dy > 0.0f && v.scrollAccumY < 0.0f) || (dy < 0.0f && v.scrollAccumY > 0.0f)) {
+                    v.scrollAccumY = 0.0f;
+                }
+                v.scrollAccumX += dx;
+                v.scrollAccumY += dy;
+
+                const int sx = static_cast<int>(std::trunc(v.scrollAccumX));
+                const int sy = static_cast<int>(std::trunc(v.scrollAccumY));
+                if (sx != 0 || sy != 0) {
+                    v.scrollAccumX -= static_cast<float>(sx);
+                    v.scrollAccumY -= static_cast<float>(sy);
+                    IrisEvent out{};
+                    out.kind = IRIS_EVENT_SCROLL;
+                    out.a = sx;
+                    out.b = sy;
+                    enqueue_event(v, out);
+                }
+                break;
+            }
+
+            case SDL_EVENT_TEXT_EDITING: {
+                const bool active = !batch[i].textCopy.empty();
+                if (v.textMode) {
+                    if (v.imeComposing && !active) {
+                        imeEndedBeforeKey = true;
+                    }
+                    v.imeComposing = active;
+                }
+                break;
+            }
+
+            case SDL_EVENT_TEXT_INPUT: {
+                if (v.textMode) {
+                    v.blurEmitted = false;
+                    emit_utf8_text_chunks(v, batch[i].textCopy);
+                }
+                break;
+            }
+
+            case SDL_EVENT_KEY_DOWN: {
+                const SDL_Scancode sc = e.key.scancode;
+                if (sc == SDL_SCANCODE_UNKNOWN) {
+                    break;
+                }
+                const int scInt = static_cast<int>(sc);
+                v.blurEmitted = false;
+
+                // Local hotkeys always take priority regardless of input mode or IME state.
+                if (is_local_hotkey(sc, e.key.mod)) {
+                    v.localConsumedKeys.insert(scInt);
+                    if (!e.key.repeat) {
+                        if (sc == SDL_SCANCODE_F8) {
+                            toggle_input_mode(v);
+                        } else if (sc == SDL_SCANCODE_F11) {
+                            toggle_fullscreen(v);
+                            needsRedraw = true;
+                        } else if (sc == SDL_SCANCODE_F12) {
+                            emit_close_once(v);
+                        }
+                    }
+                    break;
+                }
+
+                if (v.textMode) {
+                    const bool imeOrTextForKey =
+                        v.imeComposing || imeEndedBeforeKey || has_ime_or_text_for_key(batch, i);
+                    imeEndedBeforeKey = false;
+
+                    const bool hasCmdMod =
+                        (e.key.mod & static_cast<SDL_Keymod>(SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+                    const bool shouldForward =
+                        !imeOrTextForKey && (hasCmdMod || is_text_mode_control_key(sc));
+
+                    if (!shouldForward) {
+                        v.suppressedTextKeys.insert(scInt);
+                        break;
+                    }
+                }
+
+                v.suppressedTextKeys.erase(scInt);
+                v.forwardedKeys.insert(scInt);
+                IrisEvent out{};
+                out.kind = IRIS_EVENT_KEY;
+                out.a = scInt;
+                out.b = 1;
+                enqueue_event(v, out);
+                break;
+            }
+
+            case SDL_EVENT_KEY_UP: {
+                const SDL_Scancode sc = e.key.scancode;
+                if (sc == SDL_SCANCODE_UNKNOWN) {
+                    break;
+                }
+                const int scInt = static_cast<int>(sc);
+
+                if (v.localConsumedKeys.erase(scInt) > 0) {
+                    break;
+                }
+
+                if (v.textMode) {
+                    v.suppressedTextKeys.erase(scInt);
+                    if (v.forwardedKeys.erase(scInt) == 0) {
+                        break; // Never emit orphan key-up for IME/character keys.
+                    }
+                } else {
+                    if (v.suppressedTextKeys.erase(scInt) > 0 && v.forwardedKeys.count(scInt) == 0) {
+                        break; // Key was suppressed before an F8 mode switch.
+                    }
+                    v.forwardedKeys.erase(scInt);
+                }
+
+                IrisEvent out{};
+                out.kind = IRIS_EVENT_KEY;
+                out.a = scInt;
+                out.b = 0;
+                enqueue_event(v, out);
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+
+    if (needsRedraw && v.hasFrame) {
+        render_current_frame(v);
+    }
+}
+
+SDL_WindowID extract_window_id(const SDL_Event& ev) noexcept {
+    if (ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST) {
+        return ev.window.windowID;
+    }
+    switch (ev.type) {
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+            return ev.key.windowID;
+        case SDL_EVENT_TEXT_EDITING:
+            return ev.edit.windowID;
+        case SDL_EVENT_TEXT_INPUT:
+            return ev.text.windowID;
+        case SDL_EVENT_MOUSE_MOTION:
+            return ev.motion.windowID;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            return ev.button.windowID;
+        case SDL_EVENT_MOUSE_WHEEL:
+            return ev.wheel.windowID;
+        case SDL_EVENT_RENDER_TARGETS_RESET:
+        case SDL_EVENT_RENDER_DEVICE_RESET:
+            return ev.render.windowID;
+        default:
+            return 0;
+    }
+}
+
+// Drains SDL's queued events (bounded, non-blocking) and routes only session-window events.
+void drain_sdl_event_queue() {
+    std::unordered_map<IrisViewer*, std::vector<RawWindowEvent>> perViewerBatches;
+    SDL_Event buf[kMaxPeepBatch];
+
+    for (int iter = 0; iter < kMaxDrainIterations; ++iter) {
+        const int count = SDL_PeepEvents(buf, kMaxPeepBatch, SDL_GETEVENT,
+                                         SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        if (count <= 0) {
+            break;
+        }
+        for (int i = 0; i < count; ++i) {
+            const SDL_WindowID wid = extract_window_id(buf[i]);
+            if (wid == 0) {
+                continue;
+            }
+            auto it = g_viewers_by_window_id.find(wid);
+            if (it == g_viewers_by_window_id.end() || !it->second) {
+                continue;
+            }
+            RawWindowEvent raw{};
+            raw.event = buf[i];
+            if (buf[i].type == SDL_EVENT_TEXT_INPUT && buf[i].text.text) {
+                raw.textCopy = buf[i].text.text;
+            } else if (buf[i].type == SDL_EVENT_TEXT_EDITING && buf[i].edit.text) {
+                raw.textCopy = buf[i].edit.text;
+            }
+            perViewerBatches[it->second].push_back(std::move(raw));
+        }
+        if (count < kMaxPeepBatch) {
+            break;
+        }
+    }
+
+    for (auto& kv : perViewerBatches) {
+        if (g_live_viewers.find(kv.first) != g_live_viewers.end()) {
+            process_viewer_batch(*kv.first, kv.second);
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+IRIS_VIEWER_API void* iris_view_open(int width, int height) {
+    try {
+        if (width <= 0 || height <= 0 || width > kMaxDimension || height > kMaxDimension) {
+            return nullptr;
+        }
+        if (!ensure_sdl_video_initialized()) {
+            return nullptr;
+        }
+
+        // Fit initial logical window comfortably inside the primary display's usable bounds.
+        int winW = width;
+        int winH = height;
+        if (SDL_DisplayID display = SDL_GetPrimaryDisplay()) {
+            SDL_Rect usable{};
+            if (SDL_GetDisplayUsableBounds(display, &usable) && usable.w > 0 && usable.h > 0) {
+                const double maxW = static_cast<double>(usable.w) * 0.90;
+                const double maxH = static_cast<double>(usable.h) * 0.90;
+                if (static_cast<double>(winW) > maxW || static_cast<double>(winH) > maxH) {
+                    const double scale = std::min(maxW / static_cast<double>(winW),
+                                                  maxH / static_cast<double>(winH));
+                    winW = std::max(1, static_cast<int>(std::lround(static_cast<double>(winW) * scale)));
+                    winH = std::max(1, static_cast<int>(std::lround(static_cast<double>(winH) * scale)));
+                }
+            }
+        }
+
+        const SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        SDL_Window* window = SDL_CreateWindow(build_window_title(false, false), winW, winH, winFlags);
+        if (!window) {
+            return nullptr;
+        }
+
+        SDL_SetWindowMinimumSize(window, std::min(320, winW), std::min(200, winH));
+        SDL_StopTextInput(window);
+
+        SDL_Renderer* renderer = create_preferred_renderer(window);
+        if (!renderer) {
+            SDL_DestroyWindow(window);
+            return nullptr;
+        }
+
+        // Non-blocking presentation keeps the host Tauri main thread responsive.
+        SDL_SetRenderVSync(renderer, SDL_RENDERER_VSYNC_DISABLED);
+
+        const SDL_WindowID wid = SDL_GetWindowID(window);
+        if (wid == 0) {
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            return nullptr;
+        }
+
+        auto* viewer = new (std::nothrow) IrisViewer();
+        if (!viewer) {
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            return nullptr;
+        }
+
+        viewer->window = window;
+        viewer->renderer = renderer;
+        viewer->windowID = wid;
+        viewer->frameWidth = width;
+        viewer->frameHeight = height;
+        viewer->hasFocus = (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+
+        if (SDL_PropertiesID rprops = SDL_GetRendererProperties(renderer)) {
+            const Sint64 reported = SDL_GetNumberProperty(
+                rprops, SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, kMaxDimension);
+            if (reported > 0 && reported < kMaxDimension) {
+                viewer->maxTextureSize = static_cast<int>(reported);
+            }
+        }
+
+        refresh_layout(*viewer);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        SDL_RenderPresent(renderer);
+
+        g_live_viewers.insert(viewer);
+        g_viewers_by_window_id[wid] = viewer;
+        return viewer;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+IRIS_VIEWER_API int iris_view_present(void* handle, const unsigned char* nv12, int width, int height) {
+    try {
+        IrisViewer* v = validate_handle(handle);
+        if (!v || !nv12) {
+            return -1;
+        }
+        // Tightly packed NV12 (4:2:0 semi-planar) requires even dimensions >= 2.
+        if (width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0 ||
+            width > v->maxTextureSize || height > v->maxTextureSize) {
+            return -1;
+        }
+
+        if (!v->texture || v->textureWidth != width || v->textureHeight != height) {
+            if (v->texture) {
+                SDL_DestroyTexture(v->texture);
+                v->texture = nullptr;
+            }
+            v->textureWidth = 0;
+            v->textureHeight = 0;
+            v->scaleModeSet = false;
+
+            v->texture = create_nv12_texture(v->renderer, width, height);
+            if (!v->texture) {
+                return -1;
+            }
+            v->textureWidth = width;
+            v->textureHeight = height;
+        }
+
+        const auto* yPlane = reinterpret_cast<const Uint8*>(nv12);
+        const auto* uvPlane = yPlane + (static_cast<std::size_t>(width) * static_cast<std::size_t>(height));
+
+        if (!SDL_UpdateNVTexture(v->texture, nullptr, yPlane, width, uvPlane, width)) {
+            // Recover once from transient GPU device/texture invalidation.
+            SDL_DestroyTexture(v->texture);
+            v->texture = create_nv12_texture(v->renderer, width, height);
+            v->scaleModeSet = false;
+            if (!v->texture) {
+                v->textureWidth = 0;
+                v->textureHeight = 0;
+                return -1;
+            }
+            if (!SDL_UpdateNVTexture(v->texture, nullptr, yPlane, width, uvPlane, width)) {
+                return -1;
+            }
+        }
+
+        v->frameWidth = width;
+        v->frameHeight = height;
+        v->hasFrame = true;
+
+        return render_current_frame(*v) ? 0 : -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
+IRIS_VIEWER_API int iris_view_poll(void* handle, IrisEvent* out) {
+    try {
+        if (out) {
+            std::memset(out, 0, sizeof(*out));
+        }
+        IrisViewer* v = validate_handle(handle);
+        if (!v || !out) {
+            return 0;
+        }
+
+        if (v->pendingEvents.empty()) {
+            // First consume any events already posted by the host OS/Tauri event loop.
+            drain_sdl_event_queue();
+            if (v->pendingEvents.empty()) {
+                // Single non-blocking pump for standalone loops or Linux X11/Wayland sockets.
+                SDL_PumpEvents();
+                drain_sdl_event_queue();
+            }
+        }
+
+        if (v->pendingEvents.empty()) {
+            return 0;
+        }
+
+        *out = v->pendingEvents.front();
+        v->pendingEvents.pop_front();
+        return 1;
+    } catch (...) {
+        if (out) {
+            std::memset(out, 0, sizeof(*out));
+        }
+        return 0;
+    }
+}
+
+IRIS_VIEWER_API void iris_view_scale(void* handle, int pixelPerfect) {
+    try {
+        IrisViewer* v = validate_handle(handle);
+        if (!v) {
+            return;
+        }
+        const bool enable = (pixelPerfect != 0);
+        if (v->pixelPerfect == enable) {
+            return;
+        }
+        v->pixelPerfect = enable;
+        update_window_title(*v);
+        if (v->hasFrame) {
+            render_current_frame(*v);
+        } else {
+            refresh_layout(*v);
+        }
+    } catch (...) {
+    }
+}
+
+IRIS_VIEWER_API void iris_view_close(void* handle) {
+    try {
+        IrisViewer* v = validate_handle(handle);
+        if (!v) {
+            return;
+        }
+
+        g_live_viewers.erase(v);
+        if (v->windowID != 0) {
+            auto it = g_viewers_by_window_id.find(v->windowID);
+            if (it != g_viewers_by_window_id.end() && it->second == v) {
+                g_viewers_by_window_id.erase(it);
+            }
+        }
+
+        v->magic = 0;
+
+        if (v->window && SDL_TextInputActive(v->window)) {
+            SDL_StopTextInput(v->window);
+        }
+        if (v->texture) {
+            SDL_DestroyTexture(v->texture);
+            v->texture = nullptr;
+        }
+        if (v->renderer) {
+            SDL_DestroyRenderer(v->renderer);
+            v->renderer = nullptr;
+        }
+        if (v->window) {
+            SDL_DestroyWindow(v->window);
+            v->window = nullptr;
+        }
+
+        // Deliberately do NOT call SDL_Quit() so host Tauri loop & future sessions stay intact.
+        delete v;
+    } catch (...) {
+    }
+}
+
+} // extern "C"
