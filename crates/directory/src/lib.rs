@@ -200,7 +200,7 @@ struct Client {
     mail: mpsc::Receiver<(String, Letter, Instant)>,
     state: Arc<Mutex<Snapshot>>,
     handler: Handler,
-    seen: HashMap<String, u64>,
+    seen: HashMap<String, HashMap<String, u64>>,
 }
 
 async fn write(socket: &mut Socket, json: serde_json::Value) -> Option<()> {
@@ -259,8 +259,12 @@ impl Client {
             return;
         }
         let current = now();
-        self.seen.retain(|_, expires| *expires >= current);
-        if self.seen.contains_key(&body) || self.seen.len() >= 512 {
+        // One chatty peer must not crowd out another peer's End.
+        self.seen
+            .retain(|id, _| self.contacts.borrow().contains(id));
+        let seen = self.seen.entry(from.to_owned()).or_default();
+        seen.retain(|_, expires| *expires >= current);
+        if seen.contains_key(&body) || seen.len() >= 128 {
             return;
         }
         let Some(bytes) = self.key.open_packet(from, &body) else {
@@ -272,7 +276,7 @@ impl Client {
         if current.abs_diff(when) > 60 || !valid_peer_id(&letter.call) {
             return;
         }
-        self.seen.insert(body, when + 60);
+        seen.insert(body, when + 60);
         (self.handler)(from, letter);
     }
 

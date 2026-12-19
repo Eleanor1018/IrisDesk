@@ -32,6 +32,10 @@ impl Devices {
                  peer TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
                  permission TEXT NOT NULL CHECK(permission IN ('view','control'))
              ) STRICT;
+             CREATE TABLE IF NOT EXISTS recent_calls (
+                 fingerprint BLOB PRIMARY KEY CHECK(length(fingerprint)=32),
+                 received INTEGER NOT NULL
+             ) STRICT;
              CREATE TABLE IF NOT EXISTS devices (
                  name TEXT PRIMARY KEY NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
                  endpoint TEXT NOT NULL CHECK (length(endpoint) <= 250)
@@ -141,6 +145,35 @@ impl Devices {
             tx.execute("DELETE FROM direct_access",[]).map_err(|_|DB_ERROR)?;
         }
         tx.commit().map_err(|_| DB_ERROR.into())
+    }
+
+    // Claim before launching, even on Busy. Store only a digest for the
+    // dial window plus clock skew, so a lost End cannot resurrect a call
+    // after a restart or a directory reconnect.
+    pub fn claim_call(&self, peer: &str, call: &str) -> Result<bool, String> {
+        use sha2::{Digest, Sha256};
+        if !valid_peer_id(peer) || !valid_peer_id(call) {
+            return Err("呼叫标识无效".into());
+        }
+        let digest = Sha256::new()
+            .chain_update(peer)
+            .chain_update(call)
+            .finalize();
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(|_| DB_ERROR)?;
+        tx.execute(
+            "DELETE FROM recent_calls WHERE received < unixepoch() - 300",
+            [],
+        )
+        .map_err(|_| DB_ERROR)?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO recent_calls VALUES (?1, unixepoch())",
+                [&digest[..]],
+            )
+            .map_err(|_| DB_ERROR)?;
+        tx.commit().map_err(|_| DB_ERROR)?;
+        Ok(inserted == 1)
     }
 
     pub fn access(&self, id: &str) -> Result<Access, String> {
@@ -303,6 +336,28 @@ mod tests {
 
     fn memory() -> Devices {
         Devices::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn duplicate_calls_stay_closed_across_restarts_and_expire() {
+        let path =
+            std::env::temp_dir().join(format!("iris-calls-{:032x}.db", rand::random::<u128>()));
+        let (alice, bob, call) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        {
+            let db = Devices::open(&path).unwrap();
+            assert!(db.claim_call(&alice, &call).unwrap());
+            assert!(!db.claim_call(&alice, &call).unwrap());
+            assert!(db.claim_call(&bob, &call).unwrap());
+        }
+        let db = Devices::open(&path).unwrap();
+        assert!(!db.claim_call(&alice, &call).unwrap());
+        db.connection()
+            .unwrap()
+            .execute("UPDATE recent_calls SET received=0", [])
+            .unwrap();
+        assert!(db.claim_call(&alice, &call).unwrap());
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
