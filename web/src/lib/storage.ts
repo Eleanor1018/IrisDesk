@@ -7,6 +7,7 @@ export interface Preferences {
   hardware: boolean;
   relay: boolean;
   pixelPerfect: boolean;
+  identity: boolean;
   theme: ThemeMode;
 }
 
@@ -17,6 +18,7 @@ export const DEFAULT_PREFS: Preferences = {
   hardware: true,
   relay: false,
   pixelPerfect: false,
+  identity: false,
   theme: 'system',
 };
 
@@ -33,6 +35,7 @@ export function loadPreferences(): Preferences {
       relay: typeof rec.relay === 'boolean' ? rec.relay : DEFAULT_PREFS.relay,
       pixelPerfect:
         typeof rec.pixelPerfect === 'boolean' ? rec.pixelPerfect : DEFAULT_PREFS.pixelPerfect,
+      identity: typeof rec.identity === 'boolean' ? rec.identity : DEFAULT_PREFS.identity,
       theme:
         rec.theme === 'light' || rec.theme === 'dark' || rec.theme === 'system'
           ? rec.theme
@@ -52,6 +55,7 @@ export function savePreferences(prefs: Preferences): void {
         hardware: prefs.hardware,
         relay: prefs.relay,
         pixelPerfect: prefs.pixelPerfect,
+        identity: prefs.identity,
         theme: prefs.theme,
       }),
     );

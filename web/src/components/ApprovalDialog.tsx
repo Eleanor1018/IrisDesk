@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
-import { AlertCircle, ShieldCheck } from 'lucide-react';
+import { AlertCircle, BookmarkCheck, Eye, ShieldCheck } from 'lucide-react';
+import { formatShortPeerId, isValidPeerId } from '../api/backend';
 import { Switch } from './UiParts';
 
 const FOCUSABLE_SELECTOR =
@@ -13,6 +14,9 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 
 interface ApprovalDialogProps {
   peer: string;
+  peerId: string;
+  savedPeerName: string;
+  viewOnly: boolean;
   approvalId: string;
   checkCode: string;
   clipboardRequested: boolean;
@@ -29,6 +33,9 @@ interface ApprovalDialogProps {
 
 export function ApprovalDialog({
   peer,
+  peerId,
+  savedPeerName,
+  viewOnly,
   approvalId,
   checkCode,
   clipboardRequested,
@@ -116,6 +123,8 @@ export function ApprovalDialog({
   }, [busy, onReject]);
 
   const trimmedCheckCode = checkCode.trim();
+  const verifiedPeerId = isValidPeerId(peerId) ? peerId : '';
+  const verifiedSavedName = verifiedPeerId ? savedPeerName.trim() : '';
   const canApprove =
     !busy && !stale && approvalId.trim().length > 0 && trimmedCheckCode.length > 0;
 
@@ -139,8 +148,26 @@ export function ApprovalDialog({
         </div>
 
         <div className="peer-callout">
-          <span className="field-caption">请求方</span>
-          <strong className="peer-value">{peer.trim() || '未知设备'}</strong>
+          <div className="peer-callout-row">
+            <span className="field-caption">请求方</span>
+            <div className="peer-callout-values">
+              {verifiedSavedName ? (
+                <span className="peer-alias-pill">
+                  <BookmarkCheck size={13} />
+                  <span>{verifiedSavedName}</span>
+                </span>
+              ) : null}
+              <strong className="peer-value">{peer.trim() || '未知设备'}</strong>
+            </div>
+          </div>
+          {verifiedPeerId ? (
+            <div className="peer-callout-id">
+              <span className="field-caption">设备 ID</span>
+              <code className="peer-id-chip" title={verifiedPeerId}>
+                {formatShortPeerId(verifiedPeerId)}
+              </code>
+            </div>
+          ) : null}
         </div>
 
         {trimmedCheckCode ? (
@@ -151,26 +178,38 @@ export function ApprovalDialog({
         ) : null}
 
         <div className="modal-toggles">
-          <div className="setting-row">
-            <span className="setting-label">远程控制</span>
-            <Switch
-              checked={allowControl}
-              onChange={onToggleControl}
-              disabled={busy}
-              ariaLabel="远程控制"
-            />
-          </div>
-          {clipboardRequested ? (
+          {viewOnly ? (
             <div className="setting-row">
-              <span className="setting-label">剪贴板同步</span>
-              <Switch
-                checked={allowClipboard}
-                onChange={onToggleClipboard}
-                disabled={busy}
-                ariaLabel="剪贴板同步"
-              />
+              <span className="setting-label">会话权限</span>
+              <span className="meta-pill is-accent">
+                <Eye size={13} />
+                <span>仅观看</span>
+              </span>
             </div>
-          ) : null}
+          ) : (
+            <>
+              <div className="setting-row">
+                <span className="setting-label">远程控制</span>
+                <Switch
+                  checked={allowControl}
+                  onChange={onToggleControl}
+                  disabled={busy}
+                  ariaLabel="远程控制"
+                />
+              </div>
+              {clipboardRequested ? (
+                <div className="setting-row">
+                  <span className="setting-label">剪贴板同步</span>
+                  <Switch
+                    checked={allowClipboard}
+                    onChange={onToggleClipboard}
+                    disabled={busy}
+                    ariaLabel="剪贴板同步"
+                  />
+                </div>
+              ) : null}
+            </>
+          )}
         </div>
 
         {error ? (

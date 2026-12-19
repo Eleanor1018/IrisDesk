@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
+import type { FormEvent } from 'react';
 import {
   Activity,
+  AlertCircle,
+  Bookmark,
+  BookmarkCheck,
   Check,
   ChevronDown,
   ChevronUp,
@@ -11,11 +15,18 @@ import {
   Globe,
   Monitor,
   MousePointer,
+  Pencil,
   Radio,
   RefreshCw,
   Square,
   Wifi,
 } from 'lucide-react';
+import {
+  findSavedPeerById,
+  formatBackendError,
+  formatShortPeerId,
+  isValidPeerId,
+} from '../api/backend';
 import type { Phase, Status } from '../api/backend';
 import { copyText, formatServerHost } from '../lib/storage';
 
@@ -34,6 +45,7 @@ interface SessionPanelProps {
   busy: boolean;
   onStop: () => void;
   onCopyError: (msg: string) => void;
+  onPinPeer: (name: string, peerId: string) => Promise<void>;
 }
 
 export function SessionPanel({
@@ -41,6 +53,7 @@ export function SessionPanel({
   busy,
   onStop,
   onCopyError,
+  onPinPeer,
 }: SessionPanelProps) {
   const [revealState, setRevealState] = useState<{ invite: string; shown: boolean }>({
     invite: '',
@@ -48,20 +61,37 @@ export function SessionPanel({
   });
   const [copied, setCopied] = useState(false);
   const [diagToggle, setDiagToggle] = useState<boolean | null>(null);
+  const [pinOpen, setPinOpen] = useState(false);
+  const [pinName, setPinName] = useState('');
+  const [pinBusy, setPinBusy] = useState(false);
+  const [pinError, setPinError] = useState('');
   const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    };
-  }, []);
+  const mountedRef = useRef(true);
+  const pinInputRef = useRef<HTMLInputElement | null>(null);
 
   const invite = status.invite.trim();
   const sessionServer = status.server.trim();
   const checkCode = status.checkCode.trim();
+  const peerId = isValidPeerId(status.peerId) ? status.peerId : '';
+  const matchedPeer = findSavedPeerById(status.peers, peerId);
   const revealed = invite.length > 0 && revealState.invite === invite && revealState.shown;
   const isStreaming = status.phase === 'streaming';
   const isReconnecting = status.reconnecting;
+  const isViewOnlyHost = status.role === 'host' && status.viewOnly;
+  const canPin = isStreaming && peerId.length > 0;
+  const effectiveControlGranted = isViewOnlyHost ? false : status.controlGranted;
+  const effectiveClipboardGranted = isViewOnlyHost ? false : status.clipboardGranted;
+  const rawMessage = status.message.trim();
+  const safeStatusMessage =
+    invite.length >= 4 && rawMessage.includes(invite)
+      ? rawMessage.split(invite).join('***')
+      : rawMessage;
+  const showViewOnlyNote =
+    isViewOnlyHost &&
+    safeStatusMessage.length > 0 &&
+    (status.phase === 'connecting' ||
+      (status.phase === 'starting' && safeStatusMessage !== PHASE_LABELS[status.phase]));
+  const hasPeerInfo = status.peer.trim().length > 0 || peerId.length > 0;
   const showViewerCheckCode =
     checkCode.length > 0 &&
     status.role === 'viewer' &&
@@ -76,6 +106,27 @@ export function SessionPanel({
     (status.width > 0 && status.height > 0);
   const showDiag = diagToggle ?? isStreaming;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    setPinOpen(false);
+    setPinName('');
+    setPinError('');
+  }, [canPin, peerId]);
+
+  useEffect(() => {
+    if (pinOpen) {
+      pinInputRef.current?.focus();
+      pinInputRef.current?.select();
+    }
+  }, [pinOpen]);
+
   async function handleCopy() {
     if (!invite) return;
     const ok = await copyText(invite);
@@ -87,6 +138,39 @@ export function SessionPanel({
     setCopied(true);
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+  }
+
+  function openPinForm() {
+    setPinName(matchedPeer ? matchedPeer.name : status.peer.trim());
+    setPinError('');
+    setPinOpen(true);
+  }
+
+  async function handlePinSubmit(ev: FormEvent) {
+    ev.preventDefault();
+    if (!canPin || pinBusy) return;
+    const trimmed = pinName.trim();
+    if (!trimmed) {
+      setPinError('请输入设备名称。');
+      pinInputRef.current?.focus();
+      return;
+    }
+    const targetPeerId = peerId;
+    setPinBusy(true);
+    setPinError('');
+    try {
+      await onPinPeer(trimmed, targetPeerId);
+      if (mountedRef.current) {
+        setPinOpen(false);
+        setPinName('');
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setPinError(formatBackendError(err, invite));
+      }
+    } finally {
+      if (mountedRef.current) setPinBusy(false);
+    }
   }
 
   return (
@@ -122,17 +206,22 @@ export function SessionPanel({
               </span>
               {isStreaming ? (
                 <>
-                  <span className={status.controlGranted ? 'meta-pill is-accent' : 'meta-pill'}>
-                    {status.controlGranted ? <MousePointer size={13} /> : <Eye size={13} />}
-                    <span>{status.controlGranted ? '可控制' : '仅观看'}</span>
+                  <span className={effectiveControlGranted ? 'meta-pill is-accent' : 'meta-pill'}>
+                    {effectiveControlGranted ? <MousePointer size={13} /> : <Eye size={13} />}
+                    <span>{effectiveControlGranted ? '可控制' : '仅观看'}</span>
                   </span>
-                  {status.clipboardGranted ? (
+                  {effectiveClipboardGranted ? (
                     <span className="meta-pill is-accent">
                       <Clipboard size={13} />
                       <span>剪贴板同步</span>
                     </span>
                   ) : null}
                 </>
+              ) : isViewOnlyHost ? (
+                <span className="meta-pill">
+                  <Eye size={13} />
+                  <span>仅观看</span>
+                </span>
               ) : null}
             </div>
           </div>
@@ -148,10 +237,109 @@ export function SessionPanel({
         </button>
       </div>
 
-      {status.peer.trim() ? (
-        <div className="peer-strip">
-          <span className="field-caption">对方设备</span>
-          <strong className="peer-value">{status.peer}</strong>
+      {showViewOnlyNote ? (
+        <div className="session-note" role="status">
+          <Monitor size={15} />
+          <span>{safeStatusMessage}</span>
+        </div>
+      ) : null}
+
+      {hasPeerInfo ? (
+        <div className="peer-strip-block">
+          <div className="peer-strip-row">
+            <div className="peer-identity">
+              <span className="field-caption">对方设备</span>
+              <div className="peer-identity-values">
+                {matchedPeer ? (
+                  <span className="peer-alias-pill">
+                    <BookmarkCheck size={13} />
+                    <span>{matchedPeer.name}</span>
+                  </span>
+                ) : null}
+                {status.peer.trim() ? (
+                  <strong className="peer-value">{status.peer.trim()}</strong>
+                ) : !matchedPeer ? (
+                  <strong className="peer-value">已验证设备</strong>
+                ) : null}
+                {peerId ? (
+                  <code className="peer-id-chip" title={peerId}>
+                    {formatShortPeerId(peerId)}
+                  </code>
+                ) : null}
+              </div>
+            </div>
+            {canPin && !pinOpen ? (
+              matchedPeer ? (
+                <button
+                  type="button"
+                  className="icon-btn-sm"
+                  aria-label="更新设备名称"
+                  onClick={openPinForm}
+                >
+                  <Pencil size={15} />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-tonal-sm"
+                  onClick={openPinForm}
+                >
+                  <Bookmark size={14} />
+                  <span>记住设备</span>
+                </button>
+              )
+            ) : null}
+          </div>
+
+          {canPin && pinOpen ? (
+            <form className="pin-form" onSubmit={(ev) => void handlePinSubmit(ev)}>
+              <input
+                ref={pinInputRef}
+                type="text"
+                className="m3-input m3-input-sm"
+                value={pinName}
+                onChange={(ev) => {
+                  setPinName(ev.target.value);
+                  if (pinError) setPinError('');
+                }}
+                onKeyDown={(ev) => {
+                  if (ev.key === 'Escape' && !pinBusy) {
+                    setPinOpen(false);
+                    setPinError('');
+                  }
+                }}
+                placeholder="设备名称"
+                aria-label="设备名称"
+                autoComplete="off"
+                disabled={pinBusy}
+              />
+              <button
+                type="submit"
+                className="btn btn-filled btn-xs"
+                disabled={pinBusy || !pinName.trim()}
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                className="btn btn-text-sm"
+                disabled={pinBusy}
+                onClick={() => {
+                  setPinOpen(false);
+                  setPinError('');
+                }}
+              >
+                取消
+              </button>
+            </form>
+          ) : null}
+
+          {pinError ? (
+            <div className="inline-error" role="alert">
+              <AlertCircle size={15} />
+              <span>{pinError}</span>
+            </div>
+          ) : null}
         </div>
       ) : null}
 

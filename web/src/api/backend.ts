@@ -20,6 +20,12 @@ export interface SavedDevice {
   endpoint: string;
 }
 
+export interface SavedPeer {
+  id: string;
+  name: string;
+  endpoint: string;
+}
+
 export interface Status {
   phase: Phase;
   approvalId: string;
@@ -30,8 +36,10 @@ export interface Status {
   controlGranted: boolean;
   clipboardGranted: boolean;
   reconnecting: boolean;
+  viewOnly: boolean;
   invite: string;
   peer: string;
+  peerId: string;
   message: string;
   route: string;
   fps: number;
@@ -40,6 +48,7 @@ export interface Status {
   height: number;
   hardware: string;
   devices: SavedDevice[];
+  peers: SavedPeer[];
 }
 
 export type QualityMode = 'text' | 'smooth';
@@ -53,6 +62,8 @@ export interface StartOptions {
   relay: boolean;
   pixelPerfect: boolean;
   clipboard: boolean;
+  identity: boolean;
+  expectedPeer: string;
 }
 
 export const INITIAL_IDLE_STATUS: Status = {
@@ -65,8 +76,10 @@ export const INITIAL_IDLE_STATUS: Status = {
   controlGranted: false,
   clipboardGranted: false,
   reconnecting: false,
+  viewOnly: false,
   invite: '',
   peer: '',
+  peerId: '',
   message: '',
   route: '',
   fps: 0,
@@ -75,6 +88,7 @@ export const INITIAL_IDLE_STATUS: Status = {
   height: 0,
   hardware: '',
   devices: [],
+  peers: [],
 };
 
 export const PREVIEW_ACTION_MESSAGE =
@@ -105,6 +119,23 @@ const VALID_PHASES: ReadonlySet<string> = new Set<Phase>([
   'error',
 ]);
 
+const PEER_ID_PATTERN = /^[0-9a-f]{64}$/;
+
+export function isValidPeerId(value: string): boolean {
+  return PEER_ID_PATTERN.test(value);
+}
+
+export function formatShortPeerId(peerId: string): string {
+  const trimmed = peerId.trim();
+  if (trimmed.length <= 14) return trimmed;
+  return `${trimmed.slice(0, 8)}…${trimmed.slice(-6)}`;
+}
+
+export function findSavedPeerById(peers: readonly SavedPeer[], peerId: string): SavedPeer | null {
+  if (!isValidPeerId(peerId)) return null;
+  return peers.find((peer) => peer.id === peerId) ?? null;
+}
+
 export function normalizeStatus(raw: Partial<Status> | null | undefined): Status {
   if (!raw || typeof raw !== 'object') {
     return INITIAL_IDLE_STATUS;
@@ -126,6 +157,25 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
         }))
     : [];
 
+  const peerId = typeof raw.peerId === 'string' && isValidPeerId(raw.peerId) ? raw.peerId : '';
+
+  const peers: SavedPeer[] = Array.isArray(raw.peers)
+    ? raw.peers
+        .filter(
+          (item): item is SavedPeer =>
+            Boolean(item) &&
+            typeof item.id === 'string' &&
+            isValidPeerId(item.id) &&
+            typeof item.name === 'string' &&
+            typeof item.endpoint === 'string',
+        )
+        .map((item) => ({
+          id: item.id,
+          name: item.name,
+          endpoint: item.endpoint,
+        }))
+    : [];
+
   return {
     phase,
     role,
@@ -136,8 +186,10 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     controlGranted: raw.controlGranted === true,
     clipboardGranted: raw.clipboardGranted === true,
     reconnecting: raw.reconnecting === true,
+    viewOnly: raw.viewOnly === true,
     invite: typeof raw.invite === 'string' ? raw.invite : '',
     peer: typeof raw.peer === 'string' ? raw.peer : '',
+    peerId,
     message: typeof raw.message === 'string' ? raw.message : '',
     route: typeof raw.route === 'string' ? raw.route : '',
     fps: typeof raw.fps === 'number' && Number.isFinite(raw.fps) ? raw.fps : 0,
@@ -146,6 +198,7 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     height: typeof raw.height === 'number' && Number.isFinite(raw.height) ? raw.height : 0,
     hardware: typeof raw.hardware === 'string' ? raw.hardware : '',
     devices,
+    peers,
   };
 }
 
@@ -213,4 +266,26 @@ export async function rememberDevice(name: string, endpoint: string): Promise<vo
 export async function forgetDevice(name: string): Promise<void> {
   assertDesktop();
   await invoke<void>('forget', { name });
+}
+
+export async function pinPeer(name: string, peerId: string): Promise<void> {
+  assertDesktop();
+  const trimmedName = name.trim();
+  if (!trimmedName) throw new Error('请输入设备名称。');
+  if (!isValidPeerId(peerId)) throw new Error('当前设备身份无效。');
+  await invoke<void>('pin_peer', { name: trimmedName, peerId });
+}
+
+export async function renamePeer(peerId: string, name: string): Promise<void> {
+  assertDesktop();
+  const trimmedName = name.trim();
+  if (!trimmedName) throw new Error('请输入设备名称。');
+  if (!isValidPeerId(peerId)) throw new Error('设备 ID 无效。');
+  await invoke<void>('rename_peer', { peerId, name: trimmedName });
+}
+
+export async function forgetPeer(peerId: string): Promise<void> {
+  assertDesktop();
+  if (!isValidPeerId(peerId)) throw new Error('设备 ID 无效。');
+  await invoke<void>('forget_peer', { peerId });
 }

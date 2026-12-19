@@ -8,12 +8,15 @@ import {
   Eye,
   EyeOff,
   Globe,
+  Laptop,
   Monitor,
   Moon,
+  Pencil,
   Plus,
   Radio,
   Server,
   Settings,
+  ShieldCheck,
   Square,
   Sun,
   Trash2,
@@ -24,14 +27,19 @@ import {
   INITIAL_IDLE_STATUS,
   approveConnection,
   fetchStatus,
+  findSavedPeerById,
   forgetDevice,
+  forgetPeer,
   formatBackendError,
+  formatShortPeerId,
   isDesktopRuntime,
+  pinPeer,
   rememberDevice,
+  renamePeer,
   startSession,
   stopSession,
 } from './api/backend';
-import type { Phase, QualityMode, SavedDevice, Status } from './api/backend';
+import type { Phase, QualityMode, SavedDevice, SavedPeer, Status } from './api/backend';
 import { ApprovalDialog } from './components/ApprovalDialog';
 import { SessionPanel } from './components/SessionPanel';
 import { IrisMark, Segmented, Switch } from './components/UiParts';
@@ -79,9 +87,13 @@ export function App() {
   const [viewerInvite, setViewerInvite] = useState('');
   const [viewerInviteShown, setViewerInviteShown] = useState(false);
   const [viewerClipboard, setViewerClipboard] = useState(false);
+  const [selectedPeerId, setSelectedPeerId] = useState('');
   const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
+  const [peerMenuOpen, setPeerMenuOpen] = useState(false);
   const [newDeviceName, setNewDeviceName] = useState('');
   const [newDeviceEndpoint, setNewDeviceEndpoint] = useState('');
+  const [editingPeer, setEditingPeer] = useState<{ id: string; name: string } | null>(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const [pollError, setPollError] = useState('');
@@ -97,6 +109,8 @@ export function App() {
   const mountedRef = useRef(true);
   const inviteInputRef = useRef<HTMLInputElement | null>(null);
   const pickerRef = useRef<HTMLDivElement | null>(null);
+  const peerPickerRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
 
   const updatePrefs = useCallback((patch: Partial<Preferences>) => {
     setPrefs((prev) => {
@@ -187,6 +201,67 @@ export function App() {
   }, [deviceMenuOpen]);
 
   useEffect(() => {
+    if (!peerMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (peerPickerRef.current && !peerPickerRef.current.contains(ev.target as Node)) {
+        setPeerMenuOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setPeerMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [peerMenuOpen]);
+
+  useEffect(() => {
+    setEditingPeer(null);
+    setConfirmDeleteKey('');
+  }, [tab]);
+
+  useEffect(() => {
+    if (editingPeer && !status.peers.some((peer) => peer.id === editingPeer.id)) {
+      setEditingPeer(null);
+    }
+  }, [editingPeer, status.peers]);
+
+  const editingPeerId = editingPeer?.id ?? '';
+  useEffect(() => {
+    if (editingPeerId) {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    }
+  }, [editingPeerId]);
+
+  useEffect(() => {
+    if (!confirmDeleteKey) return;
+    if (confirmDeleteKey.startsWith('peer:')) {
+      const peerId = confirmDeleteKey.slice(5);
+      if (!status.peers.some((peer) => peer.id === peerId)) {
+        setConfirmDeleteKey('');
+      }
+    } else if (confirmDeleteKey.startsWith('server:')) {
+      const serverName = confirmDeleteKey.slice(7);
+      if (!status.devices.some((dev) => dev.name === serverName)) {
+        setConfirmDeleteKey('');
+      }
+    }
+  }, [confirmDeleteKey, status.devices, status.peers]);
+
+  useEffect(() => {
+    if (!confirmDeleteKey) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setConfirmDeleteKey('');
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmDeleteKey]);
+
+  useEffect(() => {
     setApprovalError('');
     if (status.phase !== 'approval') {
       setApprovalDraft({ id: '', control: false, clipboard: false });
@@ -230,6 +305,15 @@ export function App() {
 
   async function handleConnect(ev: FormEvent) {
     ev.preventDefault();
+    let expectedPeer = '';
+    if (selectedPeerId) {
+      const matched = findSavedPeerById(status.peers, selectedPeerId);
+      if (!matched) {
+        setActionError('已选设备已移除。');
+        return;
+      }
+      expectedPeer = matched.id;
+    }
     const invite = viewerInvite.trim();
     if (!invite) {
       setActionError('请输入邀请码。');
@@ -250,6 +334,8 @@ export function App() {
         relay: Boolean(server) && prefs.relay,
         pixelPerfect: prefs.pixelPerfect,
         clipboard: viewerClipboard,
+        identity: prefs.identity,
+        expectedPeer,
       });
       setViewerInvite('');
       setViewerInviteShown(false);
@@ -277,6 +363,8 @@ export function App() {
         relay: Boolean(server) && prefs.relay,
         pixelPerfect: prefs.pixelPerfect,
         clipboard: false,
+        identity: prefs.identity,
+        expectedPeer: '',
       });
       await refreshStatus(false);
     } catch (err) {
@@ -300,6 +388,8 @@ export function App() {
   async function handleApprove() {
     const expectedId = status.approvalId.trim();
     const expectedCode = status.checkCode.trim();
+    const expectedPeerId = status.peerId;
+    const expectedViewOnly = status.viewOnly;
     if (!expectedId || statusStale) {
       setApprovalError('连接状态已过期，请稍后重试。');
       return;
@@ -308,8 +398,10 @@ export function App() {
       setApprovalError('核对码缺失，无法允许连接。');
       return;
     }
-    const draftControl = approvalDraft.id === expectedId ? approvalDraft.control : false;
-    const draftClipboard = approvalDraft.id === expectedId ? approvalDraft.clipboard : false;
+    const draftControl =
+      !expectedViewOnly && approvalDraft.id === expectedId ? approvalDraft.control : false;
+    const draftClipboard =
+      !expectedViewOnly && approvalDraft.id === expectedId ? approvalDraft.clipboard : false;
 
     setBusy(true);
     setApprovalError('');
@@ -320,15 +412,18 @@ export function App() {
         fresh.phase !== 'approval' ||
         fresh.role !== 'host' ||
         fresh.approvalId.trim() !== expectedId ||
-        fresh.checkCode.trim() !== expectedCode
+        fresh.checkCode.trim() !== expectedCode ||
+        fresh.peerId !== expectedPeerId ||
+        fresh.viewOnly !== expectedViewOnly
       ) {
         setApprovalError('请求已失效或变更，请重新确认。');
         return;
       }
+      const effectiveViewOnly = expectedViewOnly || fresh.viewOnly;
       await approveConnection(
         expectedId,
-        draftControl,
-        fresh.clipboardRequested && draftClipboard,
+        effectiveViewOnly ? false : draftControl,
+        effectiveViewOnly ? false : fresh.clipboardRequested && draftClipboard,
       );
       await refreshStatus(false);
     } catch (err) {
@@ -338,12 +433,105 @@ export function App() {
     }
   }
 
+  async function handlePinPeer(name: string, peerId: string) {
+    if (status.phase !== 'streaming' || !status.peerId || status.peerId !== peerId) {
+      throw new Error('仅在已连接状态下可记住当前设备。');
+    }
+    const nextName = name.trim();
+    if (!nextName) {
+      throw new Error('请输入设备名称。');
+    }
+    const existing = findSavedPeerById(status.peers, peerId);
+    if (existing) {
+      if (existing.name === nextName) return;
+      await renamePeer(peerId, nextName);
+    } else {
+      await pinPeer(nextName, peerId);
+    }
+    await refreshStatus(true);
+  }
+
+  function startRenamingPeer(peer: SavedPeer) {
+    setConfirmDeleteKey('');
+    setActionError('');
+    setEditingPeer({ id: peer.id, name: peer.name });
+  }
+
+  function startConfirmDelete(key: string) {
+    setEditingPeer(null);
+    setActionError('');
+    setConfirmDeleteKey(key);
+  }
+
+  async function handleSubmitRenamePeer(ev: FormEvent, peer: SavedPeer) {
+    ev.preventDefault();
+    if (!editingPeer || editingPeer.id !== peer.id) return;
+    const nextName = editingPeer.name.trim();
+    if (!nextName) {
+      setActionError('请输入设备名称。');
+      renameInputRef.current?.focus();
+      return;
+    }
+    if (nextName === peer.name) {
+      setEditingPeer(null);
+      return;
+    }
+    setBusy(true);
+    setActionError('');
+    try {
+      await renamePeer(peer.id, nextName);
+      if (mountedRef.current) setEditingPeer(null);
+      await refreshStatus(false);
+    } catch (err) {
+      setActionError(formatBackendError(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }
+
+  async function handleForgetPeer(peer: SavedPeer) {
+    setBusy(true);
+    setActionError('');
+    try {
+      await forgetPeer(peer.id);
+      if (mountedRef.current) {
+        setConfirmDeleteKey('');
+        if (editingPeer?.id === peer.id) setEditingPeer(null);
+        if (selectedPeerId === peer.id) {
+          setSelectedPeerId('');
+          setViewerInvite('');
+          setViewerInviteShown(false);
+          if (serverUrl.trim() === peer.endpoint.trim()) {
+            setServerUrl('');
+          }
+        }
+      }
+      await refreshStatus(false);
+    } catch (err) {
+      setActionError(formatBackendError(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }
+
+  function handleSelectPeer(peer: SavedPeer) {
+    setSelectedPeerId(peer.id);
+    setServerUrl(peer.endpoint);
+    setPeerMenuOpen(false);
+    setDeviceMenuOpen(false);
+    setActionError('');
+    setTab('connect');
+    window.setTimeout(() => {
+      inviteInputRef.current?.focus();
+    }, 0);
+  }
+
   async function handleAddDevice(ev: FormEvent) {
     ev.preventDefault();
     const name = newDeviceName.trim();
     const endpoint = newDeviceEndpoint.trim();
     if (!name) {
-      setActionError('请输入设备名称。');
+      setActionError('请输入服务器名称。');
       return;
     }
     if (!isValidWssUrl(endpoint)) {
@@ -369,6 +557,7 @@ export function App() {
     setActionError('');
     try {
       await forgetDevice(name);
+      if (mountedRef.current) setConfirmDeleteKey('');
       await refreshStatus(false);
     } catch (err) {
       setActionError(formatBackendError(err));
@@ -380,6 +569,7 @@ export function App() {
   function handleSelectDevice(device: SavedDevice) {
     setServerUrl(device.endpoint);
     setDeviceMenuOpen(false);
+    setPeerMenuOpen(false);
     setActionError('');
     setTab('connect');
   }
@@ -391,12 +581,16 @@ export function App() {
 
   const isSessionActive = status.phase !== 'idle' && status.phase !== 'error';
   const showApprovalModal = status.phase === 'approval' && status.role === 'host';
+  const activeSelectedPeer = findSavedPeerById(status.peers, selectedPeerId);
+  const selectedPeerMissing = Boolean(selectedPeerId) && !activeSelectedPeer;
+  const approvalSavedPeer = findSavedPeerById(status.peers, status.peerId);
   const activeApprovalId = status.approvalId.trim();
   const approvalControl =
-    activeApprovalId.length > 0 && approvalDraft.id === activeApprovalId
+    !status.viewOnly && activeApprovalId.length > 0 && approvalDraft.id === activeApprovalId
       ? approvalDraft.control
       : false;
   const approvalClipboard =
+    !status.viewOnly &&
     activeApprovalId.length > 0 &&
     approvalDraft.id === activeApprovalId &&
     status.clipboardRequested
@@ -440,7 +634,7 @@ export function App() {
               className={tab === 'devices' ? 'nav-pill is-active' : 'nav-pill'}
               onClick={() => setTab('devices')}
             >
-              <Server size={15} />
+              <Laptop size={15} />
               <span>设备</span>
             </button>
             <button
@@ -526,6 +720,7 @@ export function App() {
                   busy={busy}
                   onStop={() => void handleStop()}
                   onCopyError={setActionError}
+                  onPinPeer={handlePinPeer}
                 />
               ) : (
                 <div className="connect-stage">
@@ -561,9 +756,12 @@ export function App() {
                         type="button"
                         className="picker-btn"
                         aria-expanded={deviceMenuOpen}
-                        onClick={() => setDeviceMenuOpen((open) => !open)}
+                        onClick={() => {
+                          setPeerMenuOpen(false);
+                          setDeviceMenuOpen((open) => !open);
+                        }}
                       >
-                        <span>设备</span>
+                        <span>服务器</span>
                         <ChevronDown size={14} />
                       </button>
                     ) : null}
@@ -605,14 +803,100 @@ export function App() {
 
                   <div className="action-grid">
                     <form className="hero-card" onSubmit={(ev) => void handleConnect(ev)}>
-                      <div className="card-head">
-                        <div className="icon-badge is-primary">
-                          <Monitor size={20} />
+                      <div className="card-head-split">
+                        <div className="card-head">
+                          <div className="icon-badge is-primary">
+                            <Monitor size={20} />
+                          </div>
+                          <h1 className="card-title">远程连接</h1>
                         </div>
-                        <h1 className="card-title">远程连接</h1>
+                        {status.peers.length > 0 ? (
+                          <div className="peer-picker-wrap" ref={peerPickerRef}>
+                            <button
+                              type="button"
+                              className="picker-btn"
+                              aria-expanded={peerMenuOpen}
+                              onClick={() => {
+                                setDeviceMenuOpen(false);
+                                setPeerMenuOpen((open) => !open);
+                              }}
+                            >
+                              <span>设备</span>
+                              <ChevronDown size={14} />
+                            </button>
+                            {peerMenuOpen ? (
+                              <div className="picker-menu peer-picker-menu" role="menu">
+                                {status.peers.map((peer) => {
+                                  const selected = selectedPeerId === peer.id;
+                                  return (
+                                    <button
+                                      key={peer.id}
+                                      type="button"
+                                      role="menuitem"
+                                      className={
+                                        selected ? 'picker-item is-selected' : 'picker-item'
+                                      }
+                                      onClick={() => handleSelectPeer(peer)}
+                                    >
+                                      <span className="picker-item-copy">
+                                        <strong>{peer.name}</strong>
+                                        <small title={peer.id}>
+                                          {formatShortPeerId(peer.id)} ·{' '}
+                                          {formatServerHost(peer.endpoint)}
+                                        </small>
+                                      </span>
+                                      {selected ? <Check size={14} /> : null}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
                       </div>
 
                       <div className="card-fields">
+                        {activeSelectedPeer ? (
+                          <div className="selected-peer-chip">
+                            <div className="selected-peer-info">
+                              <ShieldCheck size={15} />
+                              <span className="selected-peer-name">{activeSelectedPeer.name}</span>
+                              <code className="peer-id-chip" title={activeSelectedPeer.id}>
+                                {formatShortPeerId(activeSelectedPeer.id)}
+                              </code>
+                            </div>
+                            <button
+                              type="button"
+                              className="icon-btn-sm"
+                              aria-label="清除已选设备"
+                              onClick={() => setSelectedPeerId('')}
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+                        ) : selectedPeerMissing ? (
+                          <div className="selected-peer-chip is-missing" role="status">
+                            <div className="selected-peer-info">
+                              <AlertCircle size={15} />
+                              <span className="selected-peer-name">设备已移除</span>
+                              <code className="peer-id-chip" title={selectedPeerId}>
+                                {formatShortPeerId(selectedPeerId)}
+                              </code>
+                            </div>
+                            <button
+                              type="button"
+                              className="icon-btn-sm"
+                              aria-label="清除已选设备"
+                              onClick={() => {
+                                setSelectedPeerId('');
+                                setActionError('');
+                              }}
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+                        ) : null}
+
                         <label htmlFor="viewer-invite-input" className="field-caption">
                           邀请码
                         </label>
@@ -660,7 +944,7 @@ export function App() {
                       <button
                         type="submit"
                         className="btn btn-filled btn-block"
-                        disabled={busy || !viewerInvite.trim()}
+                        disabled={busy || !viewerInvite.trim() || selectedPeerMissing}
                       >
                         连接
                       </button>
@@ -699,72 +983,261 @@ export function App() {
             ) : null}
 
             {tab === 'devices' ? (
-              <section className="panel-card">
-                <form className="device-form" onSubmit={(ev) => void handleAddDevice(ev)}>
-                  <input
-                    type="text"
-                    className="m3-input"
-                    value={newDeviceName}
-                    onChange={(ev) => setNewDeviceName(ev.target.value)}
-                    placeholder="名称"
-                    autoComplete="off"
-                  />
-                  <input
-                    type="text"
-                    className="m3-input m3-input-mono"
-                    value={newDeviceEndpoint}
-                    onChange={(ev) => setNewDeviceEndpoint(ev.target.value)}
-                    placeholder="wss://..."
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                  <button
-                    type="submit"
-                    className="btn btn-filled"
-                    disabled={busy || !newDeviceName.trim() || !newDeviceEndpoint.trim()}
-                  >
-                    <Plus size={16} />
-                    <span>保存</span>
-                  </button>
-                </form>
-
-                {status.devices.length === 0 ? (
-                  <div className="empty-state">
-                    <Server size={24} />
-                    <span>暂无设备</span>
+              <div className="devices-stage">
+                <section className="panel-card" aria-labelledby="saved-peers-heading">
+                  <div className="section-head">
+                    <div className="section-head-title">
+                      <div className="icon-badge-sm is-primary">
+                        <Laptop size={16} />
+                      </div>
+                      <h2 id="saved-peers-heading" className="section-title">
+                        设备
+                      </h2>
+                    </div>
+                    {status.peers.length > 0 ? (
+                      <span className="section-count">{status.peers.length}</span>
+                    ) : null}
                   </div>
-                ) : (
-                  <ul className="device-list">
-                    {status.devices.map((dev) => {
-                      const active = serverUrl.trim() === dev.endpoint;
-                      return (
-                        <li
-                          key={`${dev.name}:${dev.endpoint}`}
-                          className={active ? 'device-row is-active' : 'device-row'}
-                        >
-                          <button
-                            type="button"
-                            className="device-select"
-                            onClick={() => handleSelectDevice(dev)}
+
+                  {status.peers.length === 0 ? (
+                    <div className="empty-state is-compact">
+                      <Laptop size={22} />
+                      <span>暂无已记住设备</span>
+                    </div>
+                  ) : (
+                    <ul className="device-list">
+                      {status.peers.map((peer) => {
+                        const active = selectedPeerId === peer.id;
+                        const isEditing = editingPeer?.id === peer.id;
+                        const isConfirming = confirmDeleteKey === `peer:${peer.id}`;
+                        return (
+                          <li
+                            key={peer.id}
+                            className={active ? 'device-row is-active' : 'device-row'}
                           >
-                            <span className="device-name">{dev.name}</span>
-                            <span className="device-url">{dev.endpoint}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn-sm is-danger"
-                            disabled={busy}
-                            aria-label={`删除 ${dev.name}`}
-                            onClick={() => void handleRemoveDevice(dev.name)}
+                            {isEditing ? (
+                              <form
+                                className="inline-edit-form"
+                                onSubmit={(ev) => void handleSubmitRenamePeer(ev, peer)}
+                              >
+                                <input
+                                  ref={renameInputRef}
+                                  type="text"
+                                  className="m3-input m3-input-sm"
+                                  value={editingPeer.name}
+                                  onChange={(ev) =>
+                                    setEditingPeer({ id: peer.id, name: ev.target.value })
+                                  }
+                                  onKeyDown={(ev) => {
+                                    if (ev.key === 'Escape') setEditingPeer(null);
+                                  }}
+                                  placeholder="设备名称"
+                                  aria-label="设备名称"
+                                  autoComplete="off"
+                                  disabled={busy}
+                                />
+                                <button
+                                  type="submit"
+                                  className="icon-btn-sm is-confirm"
+                                  disabled={busy || !editingPeer.name.trim()}
+                                  aria-label="保存名称"
+                                >
+                                  <Check size={15} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="icon-btn-sm"
+                                  disabled={busy}
+                                  aria-label="取消重命名"
+                                  onClick={() => setEditingPeer(null)}
+                                >
+                                  <X size={15} />
+                                </button>
+                              </form>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="peer-select"
+                                  onClick={() => handleSelectPeer(peer)}
+                                >
+                                  <span className="peer-select-main">
+                                    <span className="device-name">{peer.name}</span>
+                                    <span className="peer-id-text" title={peer.id}>
+                                      {formatShortPeerId(peer.id)}
+                                    </span>
+                                  </span>
+                                  <span
+                                    className="peer-endpoint-pill"
+                                    title={peer.endpoint.trim() || '局域网'}
+                                  >
+                                    {peer.endpoint.trim() ? (
+                                      <Globe size={11} />
+                                    ) : (
+                                      <Wifi size={11} />
+                                    )}
+                                    <span>{formatServerHost(peer.endpoint)}</span>
+                                  </span>
+                                </button>
+                                <div className="row-actions">
+                                  {isConfirming ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="btn btn-text-sm"
+                                        disabled={busy}
+                                        onClick={() => setConfirmDeleteKey('')}
+                                      >
+                                        取消
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-danger btn-xs"
+                                        disabled={busy}
+                                        onClick={() => void handleForgetPeer(peer)}
+                                      >
+                                        移除
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="icon-btn-sm"
+                                        disabled={busy}
+                                        aria-label={`重命名 ${peer.name}`}
+                                        onClick={() => startRenamingPeer(peer)}
+                                      >
+                                        <Pencil size={15} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="icon-btn-sm is-danger"
+                                        disabled={busy}
+                                        aria-label={`移除 ${peer.name}`}
+                                        onClick={() => startConfirmDelete(`peer:${peer.id}`)}
+                                      >
+                                        <Trash2 size={15} />
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
+
+                <section className="panel-card" aria-labelledby="saved-servers-heading">
+                  <div className="section-head">
+                    <div className="section-head-title">
+                      <div className="icon-badge-sm is-tertiary">
+                        <Server size={16} />
+                      </div>
+                      <h2 id="saved-servers-heading" className="section-title">
+                        服务器
+                      </h2>
+                    </div>
+                    {status.devices.length > 0 ? (
+                      <span className="section-count">{status.devices.length}</span>
+                    ) : null}
+                  </div>
+
+                  <form className="device-form" onSubmit={(ev) => void handleAddDevice(ev)}>
+                    <input
+                      type="text"
+                      className="m3-input"
+                      value={newDeviceName}
+                      onChange={(ev) => setNewDeviceName(ev.target.value)}
+                      placeholder="名称"
+                      aria-label="服务器名称"
+                      autoComplete="off"
+                    />
+                    <input
+                      type="text"
+                      className="m3-input m3-input-mono"
+                      value={newDeviceEndpoint}
+                      onChange={(ev) => setNewDeviceEndpoint(ev.target.value)}
+                      placeholder="wss://..."
+                      aria-label="服务器地址"
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="submit"
+                      className="btn btn-filled"
+                      disabled={busy || !newDeviceName.trim() || !newDeviceEndpoint.trim()}
+                    >
+                      <Plus size={16} />
+                      <span>保存</span>
+                    </button>
+                  </form>
+
+                  {status.devices.length === 0 ? (
+                    <div className="empty-state is-compact">
+                      <Server size={22} />
+                      <span>暂无服务器</span>
+                    </div>
+                  ) : (
+                    <ul className="device-list">
+                      {status.devices.map((dev) => {
+                        const active = serverUrl.trim() === dev.endpoint;
+                        const isConfirming = confirmDeleteKey === `server:${dev.name}`;
+                        return (
+                          <li
+                            key={`${dev.name}:${dev.endpoint}`}
+                            className={active ? 'device-row is-active' : 'device-row'}
                           >
-                            <Trash2 size={16} />
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </section>
+                            <button
+                              type="button"
+                              className="device-select"
+                              onClick={() => handleSelectDevice(dev)}
+                            >
+                              <span className="device-name">{dev.name}</span>
+                              <span className="device-url">{dev.endpoint}</span>
+                            </button>
+                            <div className="row-actions">
+                              {isConfirming ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-text-sm"
+                                    disabled={busy}
+                                    onClick={() => setConfirmDeleteKey('')}
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger btn-xs"
+                                    disabled={busy}
+                                    onClick={() => void handleRemoveDevice(dev.name)}
+                                  >
+                                    删除
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="icon-btn-sm is-danger"
+                                  disabled={busy}
+                                  aria-label={`删除 ${dev.name}`}
+                                  onClick={() => startConfirmDelete(`server:${dev.name}`)}
+                                >
+                                  <Trash2 size={16} />
+                                </button>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
+              </div>
             ) : null}
 
             {tab === 'settings' ? (
@@ -803,6 +1276,14 @@ export function App() {
                   />
                 </div>
                 <div className="setting-row">
+                  <span className="setting-label">使用本机设备身份</span>
+                  <Switch
+                    checked={prefs.identity}
+                    ariaLabel="使用本机设备身份"
+                    onChange={(identity) => updatePrefs({ identity })}
+                  />
+                </div>
+                <div className="setting-row">
                   <span className="setting-label">外观</span>
                   <Segmented
                     value={prefs.theme}
@@ -820,6 +1301,9 @@ export function App() {
       {showApprovalModal ? (
         <ApprovalDialog
           peer={status.peer}
+          peerId={status.peerId}
+          savedPeerName={approvalSavedPeer ? approvalSavedPeer.name : ''}
+          viewOnly={status.viewOnly}
           approvalId={status.approvalId}
           checkCode={status.checkCode}
           clipboardRequested={status.clipboardRequested}
