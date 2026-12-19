@@ -96,6 +96,12 @@ impl Wire {
         }
         Ok(())
     }
+    pub fn cancel(&mut self) {
+        // WouldBlock accepts no bytes, so unsent sequence numbers can be reclaimed.
+        self.tx[0] -= self.reliable.len() as u64;
+        self.reliable.clear();
+        self.motion = None;
+    }
     pub fn flush(
         &mut self,
         mut send: impl FnMut(&[u8], bool) -> Result<bool, String>,
@@ -152,6 +158,24 @@ mod tests {
         p[8] ^= 1;
         assert!(b.read(&p, false).is_err());
     }
+    #[test]
+    fn stop_discards_unsent_keys_and_movement() {
+        let mut a = Wire::new(false, [7; 32]);
+        let mut b = Wire::new(true, [7; 32]);
+        a.enqueue(Message::Input(10, Action::Key(4, true))).unwrap();
+        a.enqueue(Message::Input(10, Action::Move(8, 9))).unwrap();
+        a.flush(|_, _| Ok(false)).unwrap();
+        a.cancel();
+        a.enqueue(Message::Bye).unwrap();
+        let mut messages = vec![];
+        a.flush(|packet, fast| {
+            messages.push(b.read(packet, fast)?);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(messages, vec![Some(Message::Bye)]);
+    }
+
     #[test]
     fn preserves_backpressure_and_coalesces_movement() {
         let mut a = Wire::new(true, [3; 32]);

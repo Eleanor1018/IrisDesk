@@ -65,7 +65,10 @@ pub enum Phase {
 }
 
 #[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct Status {
+    pub approval_id: String,
+    pub clipboard_requested: bool,
     pub phase: Phase,
     pub role: Option<Role>,
     pub invite: String,
@@ -82,9 +85,25 @@ pub struct Status {
 pub type Shared = Arc<Mutex<Status>>;
 
 impl Status {
+    pub fn request(&mut self, clipboard: bool) {
+        self.set(Phase::Approval, "请核对连接方后再授权");
+        self.approval_id = format!("{:032x}", rand::random::<u128>());
+        self.clipboard_requested = clipboard;
+    }
+    pub fn permit(&self, id: &str, clipboard: bool) -> bool {
+        self.phase == Phase::Approval
+            && !id.is_empty()
+            && id == self.approval_id
+            && (!clipboard || self.clipboard_requested)
+    }
+
     pub fn set(&mut self, phase: Phase, message: &str) {
         if phase != Phase::Waiting {
             self.invite.clear();
+        }
+        if phase != Phase::Approval {
+            self.approval_id.clear();
+            self.clipboard_requested = false;
         }
         self.phase = phase;
         self.message = message.into();
@@ -93,4 +112,22 @@ impl Status {
 pub struct Approval {
     pub control: bool,
     pub clipboard: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_stale_approval_or_unsolicited_clipboard() {
+        let mut s = Status::default();
+        s.request(true);
+        let id = s.approval_id.clone();
+        assert!(s.permit(&id, true));
+        s.set(Phase::Connecting, "");
+        assert!(!s.permit(&id, false));
+        s.request(false);
+        assert!(!s.permit(&id, false));
+        assert!(!s.permit(&s.approval_id, true));
+        assert!(s.permit(&s.approval_id, false));
+    }
 }

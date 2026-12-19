@@ -36,10 +36,10 @@ impl Controller {
         let mut guard = self.current.lock().unwrap();
         if let Some(r) = guard.as_ref() {
             r.halt.store(true, Ordering::Release);
-            self.status
-                .lock()
-                .unwrap()
-                .set(Phase::Connecting, "正在结束会话");
+            let mut s = self.status.lock().unwrap();
+            if s.role.is_some() {
+                s.set(Phase::Connecting, "正在结束会话");
+            }
         }
         if wait {
             if let Some(r) = guard.take() {
@@ -106,11 +106,16 @@ fn start(
     Ok(())
 }
 #[tauri::command]
-fn approve(control: bool, clipboard: bool, service: State<Controller>) -> Result<(), String> {
+fn approve(
+    approval_id: String,
+    control: bool,
+    clipboard: bool,
+    service: State<Controller>,
+) -> Result<(), String> {
     let guard = service.current.lock().unwrap();
     let run = guard.as_ref().ok_or("邀请已失效")?;
     let mut s = service.status.lock().unwrap();
-    if run.halt.load(Ordering::Acquire) || s.phase != Phase::Approval {
+    if run.halt.load(Ordering::Acquire) || !s.permit(&approval_id, clipboard) {
         return Err("没有待确认的连接".into());
     }
     run.approvals

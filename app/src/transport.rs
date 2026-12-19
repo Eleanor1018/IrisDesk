@@ -86,6 +86,13 @@ impl Transport {
     pub fn send(&mut self, m: Message) -> Result<(), String> {
         self.wire.enqueue(m)
     }
+    pub fn goodbye(&mut self) {
+        // Never drain stale inputs after the local user has revoked access.
+        self.wire.cancel();
+        if self.send(Message::Bye).is_ok() {
+            let _ = self.flush();
+        }
+    }
     pub fn flush(&mut self) -> Result<(), String> {
         self.wire
             .flush(|bytes, fast| self.peer.send(&self.remote, bytes, fast))

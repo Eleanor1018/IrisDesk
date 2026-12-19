@@ -85,8 +85,7 @@ pub fn run(
     let result = session.drive(app, &stop, commands);
     session.input.take();
     if session.transport.ready() {
-        let _ = session.transport.send(Message::Bye);
-        let _ = session.transport.flush();
+        session.transport.goodbye();
     }
     result
 }
@@ -215,14 +214,7 @@ impl Session {
                 self.step = Step::Approving;
                 self.remote_mac = mac;
                 self.share_clipboard = clipboard;
-                self.phase(
-                    Phase::Approval,
-                    if clipboard {
-                        "对方申请同步纯文本剪贴板"
-                    } else {
-                        "对方未申请剪贴板同步"
-                    },
-                );
+                self.status.lock().unwrap().request(clipboard);
             }
             Message::Grant {
                 control,
