@@ -142,7 +142,10 @@ int iris_signal(Peer *p, const char *msg, size_t n) {
                    : MiniRtcSendSignalMessage(p->rtc, msg, n);
 }
 int iris_minimums(Peer *p, const char *id, size_t n) {
-  return MiniRtcUpdateVideoMinimums(p->rtc, id, n, 1080,
+  // A pixel floor also constrains IDR retries. Dense desktops may never fit
+  // the initial or recovery budget at 1080p. Prefer detail over cadence while
+  // leaving MiniRTC free to resize a keyframe on a constrained path.
+  return MiniRtcUpdateVideoMinimums(p->rtc, id, n, 0,
                                     MiniRtcVideoQualityFloorHigh);
 }
 int iris_frame(Peer *p, const char *id, size_t n, const char *bytes,
