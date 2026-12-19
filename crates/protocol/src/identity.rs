@@ -78,9 +78,10 @@ impl Wire {
                 screen,
                 control,
                 clipboard,
+                report_size,
                 ..
             } => {
-                mac.update(&[1, *control as u8, *clipboard as u8]);
+                mac.update(&[1, *control as u8, *clipboard as u8, *report_size as u8]);
                 mac.update(&screen.to_be_bytes());
             }
             _ => return Err(INVALID.into()),

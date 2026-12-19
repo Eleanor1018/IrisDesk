@@ -35,10 +35,14 @@ pub enum Message {
         control: bool,
         clipboard: bool,
         screen: u64,
+        // Older hosts do not understand Decoded. A viewer must wait for this opt-in.
+        #[serde(default)]
+        report_size: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<Proof>,
     },
     Presented(u64),
+    Decoded(u64, i32, i32),
     Input(u64, Action),
     Clipboard(String),
     Alive,
@@ -60,6 +64,7 @@ impl Message {
             control,
             clipboard,
             screen,
+            report_size: true,
             proof: None,
         }
     }
@@ -179,6 +184,27 @@ impl Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_grant_does_not_opt_in_to_size_reports() {
+        let msg: Message =
+            serde_json::from_str(r#"{"Grant":{"control":false,"clipboard":false,"screen":13}}"#)
+                .unwrap();
+        assert!(matches!(
+            msg,
+            Message::Grant {
+                report_size: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Message::grant(false, false, 13),
+            Message::Grant {
+                report_size: true,
+                ..
+            }
+        ));
+    }
     #[test]
     fn rejects_forgery_replay_and_reflection() {
         let mut a = Wire::new(true, [2; 32]);

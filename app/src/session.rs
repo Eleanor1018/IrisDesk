@@ -31,8 +31,21 @@ struct Refresh {
 }
 
 impl Refresh {
-    fn next(slot: &mut Option<Self>, now: Instant, awaiting_ack: bool) -> Option<&Frame> {
-        if !awaiting_ack && now.duration_since(slot.as_ref()?.captured) >= Duration::from_secs(6) {
+    fn next(
+        slot: &mut Option<Self>,
+        now: Instant,
+        awaiting_ack: bool,
+        decoded: Option<(i32, i32)>,
+    ) -> Option<&Frame> {
+        let sample = slot.as_ref()?;
+        // Give a native-size frame a few refinement passes. A downscaled
+        // decoder may still be waiting for MiniRTC's next upgrade window.
+        let seconds = match decoded {
+            Some(size) if size == (sample.frame.width, sample.frame.height) => 2,
+            Some(_) => 18,
+            None => 6,
+        };
+        if !awaiting_ack && now.duration_since(sample.captured) >= Duration::from_secs(seconds) {
             *slot = None;
             return None;
         }
@@ -74,6 +87,8 @@ struct Session {
     refresh: Option<Refresh>,
     frames: u32,
     dimensions: (i32, i32),
+    // Last decoder size received (host) or reported (viewer). Never used for input.
+    decoded: Option<(i32, i32)>,
 }
 
 pub fn run(
@@ -103,6 +118,7 @@ pub fn run(
         refresh: None,
         frames: 0,
         dimensions: (0, 0),
+        decoded: None,
     };
     let result = session.drive(app, &stop, commands);
     session.input.take();
@@ -286,6 +302,7 @@ impl Session {
                 control,
                 clipboard,
                 screen,
+                report_size,
                 ..
             } if !host && self.step == Step::Requested => {
                 if clipboard && !self.options.clipboard {
@@ -298,6 +315,7 @@ impl Session {
                     .unwrap_or_default()
                     .to_owned();
                 self.screen = screen;
+                self.decoded = report_size.then_some((0, 0));
                 self.control = control;
                 if clipboard {
                     self.clipboard = Some(Clipboard::new()?)
@@ -312,6 +330,13 @@ impl Session {
                 if host && self.step == Step::Granted && screen == self.screen =>
             {
                 self.activate();
+            }
+            Message::Decoded(screen, w, h)
+                if host && self.step == Step::Active && screen == self.screen && w > 0 && h > 0 =>
+            {
+                if self.options.text() {
+                    self.decoded = Some((w, h));
+                }
             }
             Message::Input(screen, action) if host && self.control && screen == self.screen => {
                 // Cursor packets can overtake the reliable first-presentation ACK.
@@ -372,7 +397,7 @@ impl Session {
                     self.share_clipboard,
                     self.screen,
                 ))?;
-                self.phase(Phase::Connecting, "正在共享主屏幕，等待对方显示首帧");
+                self.phase(Phase::Connecting, "正在共享屏幕，等待对方显示首帧");
                 self.step = Step::Granted;
                 self.deadline = now + Duration::from_secs(20);
             }
@@ -386,9 +411,12 @@ impl Session {
                 sent: now,
             });
             self.frames += 1;
-        } else if let Some(frame) =
-            Refresh::next(&mut self.refresh, now, self.step == Step::Granted)
-        {
+        } else if let Some(frame) = Refresh::next(
+            &mut self.refresh,
+            now,
+            self.step == Step::Granted,
+            self.decoded,
+        ) {
             self.transport.peer.frame(&self.transport.remote, frame)?;
         }
         Ok(())
@@ -418,6 +446,11 @@ impl Session {
                 _ => {}
             }
         }
+        if self.step == Step::Active && self.decoded.is_some_and(|last| last != self.dimensions) {
+            let (w, h) = self.dimensions;
+            self.transport.send(Message::Decoded(self.screen, w, h))?;
+            self.decoded = Some(self.dimensions);
+        }
         Ok(true)
     }
 }
@@ -425,6 +458,29 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_feedback_shortens_or_extends_the_bounded_retry_window() {
+        let start = Instant::now();
+        for (size, limit) in [((4, 4), 2), ((2, 2), 18)] {
+            let mut sample = Some(Refresh {
+                frame: Frame {
+                    width: 4,
+                    height: 4,
+                    bytes: vec![128; 24].into(),
+                },
+                captured: start,
+                sent: start,
+            });
+            let end = start + Duration::from_secs(limit);
+            assert!(
+                Refresh::next(&mut sample, end - Duration::from_secs(1), false, Some(size))
+                    .is_some()
+            );
+            assert!(Refresh::next(&mut sample, end, false, Some(size)).is_none());
+            assert!(sample.is_none());
+        }
+    }
 
     #[test]
     fn still_frame_retries_slow_after_ack_and_release_the_sample() {
@@ -439,7 +495,13 @@ mod tests {
             sent: start,
         });
         let mut due = |ms, pending| {
-            Refresh::next(&mut sample, start + Duration::from_millis(ms), pending).is_some()
+            Refresh::next(
+                &mut sample,
+                start + Duration::from_millis(ms),
+                pending,
+                None,
+            )
+            .is_some()
         };
         assert!(!due(139, true));
         assert!(due(140, true));
