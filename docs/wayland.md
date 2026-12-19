@@ -38,3 +38,15 @@ sudo apt-get install libpipewire-0.3-dev libspa-0.2-dev
 | 选择后停在静态文字页面，再锁屏或切换用户 | 即使没有新画面也会检查登录会话并停止 |
 | 从桌面共享指示器撤销授权，或移除所选屏幕 | 停止发送，不切换到其他显示器 |
 | 在 X11 登录后重复现有控制测试 | 继续采集与输入坐标一致的 X11 root |
+
+## 无桌面的像素检查
+
+安装 `libspa-0.2-dev` 与 `libyuv-dev` 后，可在仓库根目录运行合成红蓝条带测试。它不启动共享服务或读取真实屏幕。
+
+```sh
+mkdir -p target
+c++ -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer \
+  $(pkg-config --cflags libspa-0.2) native/test_linux_pixels.cc -lyuv \
+  -o target/test-linux-pixels
+target/test-linux-pixels
+```
