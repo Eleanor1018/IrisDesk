@@ -1,0 +1,163 @@
+// A deliberately small C ABI. Neither Rust nor the webview sees MiniRTC
+// structs.
+#include <algorithm>
+#include <cstring>
+#include <minirtc.h>
+#include <new>
+#include <string_view>
+
+namespace {
+struct Peer {
+  void *user;
+  int (*notify)(void *, int, int, const char *, size_t, const char *, size_t,
+                int, int);
+  MiniRtcOnSignalExchange exchange;
+  MiniRtcPeerPtr *rtc = nullptr;
+  bool direct = false;
+
+  int emit(int kind, int code, const char *id = nullptr, size_t len = 0,
+           const char *data = nullptr, size_t size = 0, int w = 0, int h = 0) {
+    return notify(user, kind, code, id, len, data, size, w, h);
+  }
+  ~Peer() {
+    if (rtc && direct)
+      MiniRtcCloseDirectSession(rtc);
+    if (rtc)
+      MiniRtcDestroyPeer(&rtc);
+  }
+};
+Peer &peer(void *p) { return *static_cast<Peer *>(p); }
+
+void video(const MiniRtcVideoFrame *frame, const char *id, size_t len,
+           const char *, size_t, void *p) {
+  if (frame && frame->data && frame->width <= 16384 && frame->height <= 16384)
+    peer(p).emit(1, 0, id, len, frame->data, frame->size,
+                 static_cast<int>(frame->width),
+                 static_cast<int>(frame->height));
+}
+void data(const char *bytes, size_t size, const char *id, size_t len,
+          const char *stream, size_t n, void *p) {
+  if (!stream)
+    return;
+  const std::string_view name(stream, n);
+  if (name == "control" || name == "cursor")
+    peer(p).emit(2, name == "cursor", id, len, bytes, size);
+}
+void stats(const char *, size_t, MiniRtcTraversalMode mode,
+           const MiniRtcNetTrafficStats *s, const char *id, size_t n, void *p) {
+  // The local id from the login report may contain credentials.
+  if (!s || !id || !n || mode == MiniRtcTraversalUnknown)
+    return;
+  const char *backend =
+      s->video_encoder[0] ? s->video_encoder : s->video_decoder;
+  peer(p).emit(3, mode, id, n, backend, strnlen(backend, 128),
+               static_cast<int>(std::clamp(s->rtt_ms, -1.0, 60000.0)),
+               s->srtp_active);
+}
+} // namespace
+
+extern "C" {
+Peer *iris_create(void *user, decltype(Peer::notify) notify,
+                  MiniRtcOnSignalExchange exchange, const char *server,
+                  const char *login, int hardware, int text, int relay) {
+  if (!user || !notify || !server || strlen(server) >= 256)
+    return nullptr;
+  auto *p = new (std::nothrow) Peer{user, notify, exchange};
+  if (!p)
+    return nullptr;
+  MiniRtcConfigureLogging(MiniRtcLogOff, nullptr, nullptr);
+  MiniRtcParams c{};
+  c.user_data = p;
+  c.user_id = login;
+  memcpy(c.signal_server_ip, server, strlen(server) + 1);
+  c.signal_server_port = 443;
+  c.hardware_acceleration = hardware != 0;
+  c.enable_srtp = true;
+  c.turn_mode = !*server
+                    ? MiniRtcTurnDisabled
+                    : (relay ? MiniRtcTurnForceUdpTcp : MiniRtcTurnAutoUdpTcp);
+  c.video_content_type = MiniRtcVideoContentTypeScreenContent;
+  c.video_quality = MiniRtcVideoQualityHigh;
+  c.video_frame_rate = text ? 30 : 60;
+  c.direct_start_bitrate_bps = 8000000;
+  c.relay_start_bitrate_bps = 4000000;
+  c.video_degradation_preference =
+      text ? MiniRtcVideoDegradationPreferenceMaintainResolution
+           : MiniRtcVideoDegradationPreferenceMaintainFrameRate;
+  c.disable_receiver_padding_probing = true;
+  c.on_receive_data_buffer = data;
+  c.on_receive_video_frame = video;
+  c.on_net_status_report = stats;
+  c.on_connection_status = [](MiniRtcConnectionStatus s, const char *id,
+                              size_t n, void *p) { peer(p).emit(4, s, id, n); };
+  c.on_signal_status = [](MiniRtcSignalStatus s, const char *id, size_t n,
+                          void *p) { peer(p).emit(5, s, id, n); };
+  c.on_signal_message = [](const char *msg, size_t size, void *p) {
+    peer(p).emit(6, 0, nullptr, 0, msg, size);
+  };
+  if (exchange)
+    c.on_signal_exchange = [](int stage, const char *msg, size_t len,
+                              char *reply, size_t space, void *p) {
+      return peer(p).exchange(stage, msg, len, reply, space, peer(p).user);
+    };
+  p->rtc =
+      MiniRtcCreatePeerWithVideoCodec(&c, nullptr, MiniRtcVideoCodecH264Only);
+  if (!p->rtc || MiniRtcAddVideoStream(p->rtc, "desktop") ||
+      MiniRtcAddDataStream(p->rtc, "control", true) ||
+      MiniRtcAddDataStream(p->rtc, "cursor", false)) {
+    delete p;
+    return nullptr;
+  }
+  return p;
+}
+void iris_destroy(Peer *p) { delete p; }
+int iris_direct(Peer *p, const char *session, const char *local,
+                const char *remote, int offer) {
+  MiniRtcDirectOptions o{};
+  o.struct_size = sizeof(o);
+  o.version = 1;
+  o.local_id = offer ? "viewer" : "host";
+  o.remote_id = offer ? "host" : "viewer";
+  o.session_id = session;
+  o.local_address = local;
+  o.remote_address = remote;
+  o.offerer = offer != 0;
+  o.context = p;
+  o.send_signal = [](const char *msg, size_t n, void *p) {
+    return peer(p).emit(7, 0, nullptr, 0, msg, n);
+  };
+  o.on_error = [](MiniRtcDirectError e, void *p) { peer(p).emit(8, e); };
+  if (MiniRtcInitDirectPeer(p->rtc, &o))
+    return -1;
+  p->direct = true;
+  return MiniRtcStartDirectSession(p->rtc, o.offerer);
+}
+int iris_login(Peer *p) { return MiniRtcInit(p->rtc); }
+int iris_join(Peer *p, const char *target) {
+  return MiniRtcJoinConnection(p->rtc, target);
+}
+int iris_signal(Peer *p, const char *msg, size_t n) {
+  return p->direct ? MiniRtcReceiveDirectSignal(p->rtc, msg, n)
+                   : MiniRtcSendSignalMessage(p->rtc, msg, n);
+}
+int iris_minimums(Peer *p, const char *id, size_t n) {
+  return MiniRtcUpdateVideoMinimums(p->rtc, id, n, 1080,
+                                    MiniRtcVideoQualityFloorHigh);
+}
+int iris_frame(Peer *p, const char *id, size_t n, const char *bytes,
+               size_t size, int w, int h) {
+  MiniRtcVideoFrame f{};
+  f.data = bytes;
+  f.size = size;
+  f.width = w;
+  f.height = h;
+  return MiniRtcSendVideoFrameToPeer(p->rtc, &f, "desktop", id, n);
+}
+int iris_send(Peer *p, const char *id, size_t n, const char *msg, size_t size,
+              int fast) {
+  if (fast)
+    return MiniRtcSendDataFrameToPeer(p->rtc, msg, size, "cursor", id, n);
+  return MiniRtcSendReliableDataFrameToPeer(p->rtc, msg, size, "control", id,
+                                            n);
+}
+}
