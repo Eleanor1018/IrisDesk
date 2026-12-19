@@ -1,0 +1,19 @@
+# 上游代码与依赖
+
+| 组件 | 采用的能力 | IrisDesk 的集成边界 |
+| --- | --- | --- |
+| [MiniRTC 6bda65e](https://github.com/kunkundi/minirtc/tree/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6) | H.264、ICE、DTLS-SRTP、KCP、拥塞控制 | [版本固定和补丁](../scripts/native.py)，强制所有流加密及 WSS 主机名验证 |
+| [CrossDesk Server v1.1.54](https://github.com/kunkundi/crossdesk-server/tree/v1.1.54) | WSS、设备签名验证、临时邀请和 ICE 配置 | 外部自托管服务，地址簿只保存端点和别名 |
+| [Coturn](https://github.com/coturn/coturn) 与 [Pion TURN](https://github.com/pion/turn) | 标准 TURN | 正式部署参考 Coturn，本地测试用隔离的 Pion TURN |
+| [SDL 3.4.20](https://github.com/libsdl-org/SDL/tree/release-3.4.20) | NV12 纹理、Metal 和 Direct3D 11、窗口输入 | 直播画面走独立原生窗口，Mac 单独衔接 AppKit 的事件处理 |
+| [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) 和 [DXGI Desktop Duplication](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/DXGIDesktopDuplication) | 桌面采集 | 统一输出偶数尺寸、紧密排列的 NV12，使用 BT.601 视频范围 |
+| [Enigo](https://github.com/enigo-rs/enigo) 与 [keycode](https://crates.io/crates/keycode) | 系统输入与键码 | Windows 和 Linux 以 Enigo 注入，macOS 直接使用 Core Graphics |
+| [Snow](https://github.com/mcginty/snow) | Noise 加密握手与传输 | 仅用于局域网信令，密钥由一次性邀请分发 |
+| [Tauri 2](https://v2.tauri.app/)、[React](https://react.dev/)、[Lucide](https://lucide.dev/) | 轻量管理界面 | 本地命令、偏好与低频状态 |
+| [rusqlite](https://github.com/rusqlite/rusqlite)、[arboard](https://github.com/1Password/arboard) | SQLite 和剪贴板 | 不持久化邀请码、键鼠记录或剪贴板内容 |
+
+## 重新构建原生库
+
+MiniRTC 是 LGPL-3.0-only 项目。IrisDesk 将 MiniRTC 静态库与 C++ 适配层链接到独立的动态库。精确源码提交、两份补丁和 Xmake 目标均保存在仓库中。按根目录的准备步骤执行 `python scripts/native.py` 可重新生成 `native/out` 下的动态库，替换源文件后可重新编译、链接、打包并按平台要求签名。脚本不会覆盖其他版本的 MiniRTC 检出。
+
+二进制目前仅供开发验证。公开分发前还需按实际平台和编解码器核对上游 [第三方公告](https://github.com/kunkundi/minirtc/blob/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6/THIRD_PARTY_NOTICES.md)、各依赖许可证、可重链接材料、签名和公证。本项目没有采用 RustDesk 源码或图形资源。
