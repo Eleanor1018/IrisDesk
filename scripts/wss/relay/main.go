@@ -26,9 +26,11 @@ var denied = errors.New("not an active fixture peer")
 type pool struct {
 	sync.Mutex
 	active      map[int]*relay
+	retired     map[int]bool
 	allocations atomic.Int64
 	forwarded   atomic.Int64
 	blocked     atomic.Int64
+	late        atomic.Int64
 }
 
 type relay struct {
@@ -61,6 +63,7 @@ func (p *pool) AllocatePacketConn(cfg turn.AllocateListenerConfig) (net.PacketCo
 	}
 	port := conn.LocalAddr().(*net.UDPAddr).Port
 	r := &relay{conn, p, cfg.UserID, port}
+	delete(p.retired, port)
 	p.active[port] = r
 	p.allocations.Add(1)
 	return r, conn.LocalAddr(), nil
@@ -82,6 +85,11 @@ func (r *relay) WriteTo(data []byte, dest net.Addr) (int, error) {
 	defer r.pool.Unlock()
 	if !r.permittedLocked(dest) {
 		r.pool.blocked.Add(1)
+		// Identify packets racing a peer's teardown without relaxing isolation.
+		if addr, ok := dest.(*net.UDPAddr); ok && addr.IP.Equal(loopback) &&
+			addr.Zone == "" && r.pool.retired[addr.Port] {
+			r.pool.late.Add(1)
+		}
 		return 0, denied
 	}
 	n, err := r.PacketConn.WriteTo(data, dest)
@@ -111,6 +119,10 @@ func (r *relay) Close() error {
 	defer r.pool.Unlock()
 	if r.pool.active[r.port] == r {
 		delete(r.pool.active, r.port)
+		if r.pool.retired == nil {
+			r.pool.retired = make(map[int]bool)
+		}
+		r.pool.retired[r.port] = true
 	}
 	return r.PacketConn.Close()
 }
@@ -158,6 +170,6 @@ func main() {
 	case <-time.After(3 * time.Minute):
 	}
 	_ = server.Close()
-	fmt.Printf("TURN/TCP allocations=%d forwarded=%d blocked=%d\n",
-		p.allocations.Load(), p.forwarded.Load(), p.blocked.Load())
+	fmt.Printf("TURN/TCP allocations=%d forwarded=%d blocked=%d late=%d\n",
+		p.allocations.Load(), p.forwarded.Load(), p.blocked.Load(), p.late.Load())
 }

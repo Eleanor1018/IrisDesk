@@ -10,6 +10,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 cargo test -p irisdesk direct::tests -- --ignored --test-threads=1 --nocapture
 cargo test -p irisdesk encrypted_lan_roundtrip -- --ignored --nocapture
+cargo test -p irisdesk dense_desktop_roundtrip -- --ignored --nocapture
 cargo run --locked -p irisdesk --features custom-protocol -- --window-smoke
 ```
 

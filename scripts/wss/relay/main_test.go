@@ -53,6 +53,9 @@ func TestIsolatedRelay(t *testing.T) {
 	if _, err := a.WriteTo([]byte{1}, valid); !errors.Is(err, denied) {
 		t.Fatal("closed allocation was reachable")
 	}
+	if p.late.Load() != 1 || p.blocked.Load() != 8 {
+		t.Fatal("only the write to the closed destination should be marked late")
+	}
 	if c := a.PacketConn.(*recordConn); c.sent != 1 {
 		t.Fatalf("expected one authorized write, got %d", c.sent)
 	}
