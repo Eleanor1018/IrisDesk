@@ -228,14 +228,14 @@ mod tests {
     use crate::native::Frame;
     use std::{sync::Arc, thread};
 
-    fn options(host: bool, invite: String) -> Options {
+    fn options(host: bool, invite: String, server: &str, relay: bool) -> Options {
         Options {
             role: if host { Role::Host } else { Role::Viewer },
             invite,
-            server: String::new(),
+            server: server.into(),
             quality: Quality::Text,
             hardware: true,
-            relay: false,
+            relay,
             pixel_perfect: false,
             clipboard: false,
         }
@@ -243,14 +243,50 @@ mod tests {
     #[test]
     #[ignore = "uses the selected private IPv4 interface for one local invitation"]
     fn encrypted_lan_roundtrip() -> Result<(), String> {
+        roundtrip("", false)
+    }
+
+    #[test]
+    #[ignore = "requires IRIS_WSS_URL of a dedicated test server"]
+    fn wss_roundtrip() -> Result<(), String> {
+        let url = std::env::var("IRIS_WSS_URL").map_err(|_| "missing IRIS_WSS_URL")?;
+        roundtrip(
+            &iris_wan::endpoint(&url)?,
+            std::env::var_os("IRIS_FORCE_TURN").is_some(),
+        )
+    }
+
+    #[test]
+    #[ignore = "requires an isolated WSS server with a mismatched certificate"]
+    fn wss_wrong_hostname() -> Result<(), String> {
+        let url = std::env::var("IRIS_WSS_URL").map_err(|_| "missing IRIS_WSS_URL")?;
+        let peer = Peer::new(&iris_wan::endpoint(&url)?, true, false, true, false)?;
+        peer.login()?;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(12) {
+            if let Ok(Event::Signal(code, _)) = peer.events.recv_timeout(Duration::from_millis(100))
+            {
+                if code == 1 {
+                    return Err("mismatched hostname accepted".into());
+                }
+                if code == 6 {
+                    return Ok(());
+                }
+            }
+        }
+        Err("expected explicit TLS certificate error".into())
+    }
+
+    fn roundtrip(server: &str, relay: bool) -> Result<(), String> {
+        let host_options = options(true, String::new(), server, relay);
         let halt = Arc::new(AtomicBool::new(false));
         let flag = halt.clone();
         let state = Shared::default();
         let host_state = state.clone();
         let start = Instant::now();
-        let deadline = start + Duration::from_secs(18);
+        let deadline = start + Duration::from_secs(35);
         let host = thread::spawn(move || -> Result<(), String> {
-            let mut t = Transport::new(&options(true, String::new()), host_state, &flag)?;
+            let mut t = Transport::new(&host_options, host_state, &flag)?;
             let mut authorized = false;
             let mut next = start;
             let mut pixels = vec![128; 640 * 384 * 3 / 2];
@@ -298,14 +334,18 @@ mod tests {
             if host.is_finished() {
                 return host.join().unwrap();
             }
-            if start.elapsed() > Duration::from_secs(3) {
+            if start.elapsed() > Duration::from_secs(15) {
                 halt.store(true, Ordering::Release);
                 return Err("listener timeout".into());
             }
             thread::sleep(Duration::from_millis(10));
         };
         let viewer = Shared::default();
-        let mut t = Transport::new(&options(false, invite), viewer.clone(), &halt)?;
+        let mut t = Transport::new(
+            &options(false, invite, server, relay),
+            viewer.clone(),
+            &halt,
+        )?;
         let mut requested = false;
         let mut shown = false;
         while Instant::now() < deadline && !host.is_finished() {
@@ -347,7 +387,7 @@ mod tests {
         for s in [state, viewer] {
             let s = s.lock().unwrap();
             assert!(s.invite.is_empty());
-            assert_eq!(s.route, "P2P");
+            assert_eq!(s.route, if relay { "TURN" } else { "P2P" });
             eprintln!("Media backend: {}", s.hardware);
         }
         Ok(())
