@@ -7,8 +7,10 @@ P7 让 iPhone、iPad 和 Android 设备连接现有桌面，先观看，再按�
 ### 1. 复用现有会话
 
 - 在已有 [iris-protocol](../crates/protocol/src/lib.rs)、[LAN](../crates/lan) 和 [WAN](../crates/wan) 基础上，将[会话](../app/src/session.rs)与[传输](../app/src/transport.rs)中独立于 Tauri、SDL 的逻辑抽入 Rust 共享库。每个会话由一个任务管理授权、序号、心跳和退出。Swift 经 C ABI / Objective-C++、Kotlin 经 JNI 接入，视频留在原生渲染层。先用桌面端回归现有协议。
-- 用户主动粘贴完整邀请，保留 `Wire::split` 所需的密钥后缀。仅在内存中使用，不写日志。局域网用 `iris-lan-v1.`、私有 IPv4 和 Noise，外网用 `WAN1-` 和同一台自托管 WSS 信令服务器。优先直连，失败回退 TURN，强制中继仅用于诊断。沿用[固定版本和安全补丁](../scripts/native.py)，验证 WSS 证书及主机名，要求 DTLS-SRTP。
-- 双端核对 `Request` 的六位码。P7 首版设 `clipboard=false`。桌面默认只允许观看，现场批准后返回 `Grant`，手机实际显示 H.264 首帧后发送 `Presented(screen)`。仅在获得 `control` 且首帧已显示时发送当前屏幕的 `Input(screen, action)`。视频流沿用 `desktop`，可靠 `control` 传按键、点击和会话消息，`cursor` 只传最新移动。
+- 用户主动粘贴完整邀请，仅在内存中使用，不写日志。局域网把 `iris-lan-v1.` 原样交给 `iris_lan::connect`，在私有 IPv4 上完成 Noise 握手并从连接派生会话密钥。外网通过 `Wire::split` 分离 `WAN1-` 邀请和密钥后缀，两端使用同一台自托管 WSS 信令服务器。优先直连，失败回退 TURN，强制中继仅用于诊断。沿用[固定版本和安全补丁](../scripts/native.py)，验证 WSS 证书及主机名，要求 DTLS-SRTP。
+- 双端核对 `Request` 的六位码。P7 首版设 `clipboard=false`。桌面默认只允许观看，现场批准后返回 `Grant`，手机实际显示 H.264 首帧后发送 `Presented(screen)`。仅在获得 `control` 且首帧已显示时发送当前屏幕的 `Input(screen, action)`。共享端在 `Grant` 中声明 `report_size` 时，首帧确认后报告解码尺寸，后续只发送变化值。视频流沿用 `desktop`，可靠 `control` 传按键、点击和会话消息，`cursor` 只传最新移动。
+
+- 首版允许匿名主控，复用桌面端公钥核验。用户选择已记住的电脑时，签名缺失或身份不符必须停止。手机本机身份待接入 Keychain 和 Android Keystore 保护的凭据后再开放，设备列表不保存私钥或长期授权。
 
 ### 2. 打通两条原生显示路径
 
@@ -26,7 +28,7 @@ P7 让 iPhone、iPad 和 Android 设备连接现有桌面，先观看，再按�
 - 从可见视频区域反算坐标，扣除黑边、键盘遮挡、平移、缩放和旋转，映射到 0…65535。轻点左键、长按右键、拖动配对按下与释放、双指滑动滚轮、捏合仅本地缩放。只看模式禁发输入。
 - 软件键盘只发已提交文本，跳过 [iOS 标记文本](https://developer.apple.com/documentation/uikit/uitextinput/markedtextrange)和 [Android 组词过程](https://developer.android.com/reference/android/view/inputmethod/InputConnection)。按字符边界拆成每段最多 255 字节的 UTF-8 文本，回车等单独发 HID 键码。快捷键与文本互斥，iOS 取 `mac=true`，Android 取 `false`，沿用左 Command / Ctrl 互换，右 Ctrl 保留。
 - 失焦、旋转或触控取消时清除组合输入，有控制权时发送 `Release`。主控进入后台时尽力发送 `Bye` 并销毁会话。切网后媒体断开须重新邀请，桌面超时也必须释放所有按键。拒绝旧回调和未提交文本重放。
-- [桌面权限](../README.md)保持不变。macOS 14+ 观看需要屏幕录制，操作另需辅助功能。Windows 限普通已登录桌面，遇 UAC 安全桌面停止。Linux 键鼠控制先限 X11、logind 和 24/32 位 TrueColor，提醒可能共享整个多屏根窗口。Wayland 若接入系统 Portal 选屏，仅验收观看。
+- [桌面权限](../README.md)保持不变。macOS 14+ 观看需要屏幕录制，操作另需辅助功能。Windows 限普通已登录桌面，遇 UAC 安全桌面停止。Linux 键鼠控制先限 X11、logind 和 24/32 位 TrueColor，提醒可能共享整个多屏根窗口。Wayland 共享端使用系统 Portal 选屏，仅验收观看。
 
 ## P8　经现场同意分享手机画面
 

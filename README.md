@@ -1,6 +1,6 @@
 # IrisDesk
 
-个人远程桌面应用，支持在同一台电脑上发起控制或分享主屏。每次连接都使用一次性邀请，并由共享端现场确认。当前版本用于开发联调。
+个人远程桌面应用，同一款客户端可以控制另一台电脑，也可以共享自己的屏幕。每次连接都使用一次性邀请，并由共享端现场确认。当前版本用于开发联调。
 
 ## 两台电脑如何连接
 
@@ -14,9 +14,17 @@
 | --- | --- |
 | macOS 14+ | 为应用允许屏幕录制。需要控制时，再授予辅助功能权限。权限变化后可能需要重新打开应用。 |
 | Windows | 使用已登录的普通交互桌面。安全桌面或 UAC 切换会结束共享。 |
-| Linux | 本地 X11、systemd-logind 和 24/32 位 TrueColor。捕获整个 X11 根窗口，多屏时可能包括所有显示器。暂不支持 Wayland。 |
+| Linux X11 | 需要本地 systemd-logind 和 24/32 位 TrueColor。捕获整个 X11 根窗口，多屏时可能包括所有显示器。 |
+| Linux Wayland | 通过[系统选屏和 PipeWire](docs/wayland.md)共享一台显示器。作为共享端仅可观看，键鼠和剪贴板关闭。 |
 
 跨系统复制快捷键使用左 Command 与左 Ctrl 互换。右 Ctrl 保留，用于终端等场景。仅同步授权后新复制的文本，单次上限 4 KiB。锁屏前请主动结束共享，尤其是在不向 logind 报告锁定状态的 Linux 桌面上。
+
+## 再次连接同一台电脑
+
+1. 在要被记住的电脑上打开「设置 → 使用本机设备身份」。默认关闭。启用后，应用在系统凭据库中生成或读取本机签名密钥。关闭后停止使用该密钥，原凭据保留。
+2. 第一次连接时仍要通过可信渠道核对六位码。确认连接的是目标电脑后，在另一端的会话里选择「记住设备」并命名。双方想互相记住时，两台电脑都要开启设备身份。
+3. 下次从「设备」选择这台电脑，粘贴新的邀请。服务器栏会填入保存时的地址，局域网留空。可以为这一次连接改用其他地址，应用仍会核验所选电脑的完整公钥。对方关闭身份、更换密钥或无法证明身份时，连接将停止。
+4. 在「设备」中改名或移除记录。服务器书签单独管理。设备名、公钥和默认地址存在本地 SQLite，邀请、签名私钥和会话权限不会写入地址簿。每次连接仍须现场批准。
 
 ## 编译
 
@@ -44,10 +52,11 @@ cargo run --locked -p irisdesk --features custom-protocol
 | 路径 | 职责 |
 | --- | --- |
 | [app/src](app/src) | Tauri 命令、单会话状态机、授权、网络传输和窗口调度 |
+| [crates/protocol](crates/protocol) | 跨平台消息、设备签名、会话认证和收发队列 |
 | [crates/lan](crates/lan) | 一次性邀请、Noise 握手、加密信令 |
 | [crates/wan](crates/wan) | 自托管 WSS 登录、设备身份与一次性邀请 |
 | [crates/input](crates/input) | HID 映射、文本输入、鼠标定位与异常释放 |
 | [native](native) | MiniRTC 适配层、平台采集和 SDL3 原生渲染 |
 | [web](web) | React 和 TypeScript 管理界面，视频帧不经过 WebView |
 
-[架构和验收顺序](docs/architecture.md) · [验证手册](docs/verification.md) · [本机 WSS 与 TURN 测试](scripts/wss/README.md) · [依赖及分发说明](docs/dependencies.md)
+[架构和验收顺序](docs/architecture.md) · [验证手册](docs/verification.md) · [本机 WSS 与 TURN 测试](scripts/wss/README.md) · [iOS 与 Android 路线](docs/mobile.md) · [依赖及分发说明](docs/dependencies.md)
