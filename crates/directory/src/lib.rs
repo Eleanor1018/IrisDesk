@@ -1,0 +1,427 @@
+//! Mutually pinned devices discover each other on a separately authenticated
+//! socket. The broker only relays sealed messages. It never grants desktop access.
+#![forbid(unsafe_code)]
+
+use futures_util::{SinkExt, StreamExt};
+use iris_protocol::{valid_peer_id, DeviceKey};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    time::{sleep, timeout, Instant},
+};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    MaybeTlsStream, WebSocketStream,
+};
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+type Contacts = BTreeSet<String>;
+type Handler = Box<dyn Fn(&str, Letter) + Send>;
+const MAX: usize = 128;
+const LIMIT: usize = 16384;
+
+#[derive(Default, Clone)]
+pub struct Snapshot {
+    pub connected: bool,
+    pub online: Contacts,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Note {
+    Dial,
+    Offer(String),
+    End,
+    Busy,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Letter {
+    pub call: String,
+    pub round: u32,
+    pub note: Note,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Packet {
+    when: u64,
+    letter: Letter,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn contacts(ids: Vec<String>, own: &str) -> Result<Contacts, String> {
+    if ids.len() > MAX || !ids.iter().all(|id| valid_peer_id(id)) {
+        return Err("设备列表无效或超过 128 台".into());
+    }
+    Ok(ids.into_iter().filter(|id| id != own).collect())
+}
+
+#[derive(Clone)]
+pub struct Sender {
+    state: Arc<Mutex<Snapshot>>,
+    queue: mpsc::Sender<(String, Letter, Instant)>,
+}
+impl Sender {
+    pub fn snapshot(&self) -> Snapshot {
+        self.state.lock().unwrap().clone()
+    }
+    pub fn send(&self, peer: &str, letter: Letter) -> bool {
+        if !self.state.lock().unwrap().online.contains(peer) {
+            return false;
+        }
+        self.queue
+            .try_send((peer.to_owned(), letter, Instant::now()))
+            .is_ok()
+    }
+}
+
+pub struct Directory {
+    pub sender: Sender,
+    pub endpoint: String,
+    pub id: String,
+    roster: watch::Sender<Contacts>,
+    shutdown: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        if let Some(stop) = self.shutdown.take() {
+            let _ = stop.send(());
+        }
+        *self.sender.state.lock().unwrap() = Snapshot::default();
+    }
+}
+
+pub fn endpoint(input: &str) -> Result<String, String> {
+    let base = iris_wan::endpoint(input.trim_end_matches('/'))?;
+    if base.contains("/iris/presence") {
+        return Err("请填写基础信令地址".into());
+    }
+    Ok(base)
+}
+
+impl Directory {
+    pub fn connect(
+        base: &str,
+        key: DeviceKey,
+        ids: Vec<String>,
+        handler: impl Fn(&str, Letter) + Send + 'static,
+    ) -> Result<Self, String> {
+        let base = endpoint(base)?;
+        let url = format!("{base}/iris/presence");
+        Self::start(base, url, key, ids, Box::new(handler))
+    }
+
+    fn start(
+        base: String,
+        url: String,
+        key: DeviceKey,
+        ids: Vec<String>,
+        handler: Handler,
+    ) -> Result<Self, String> {
+        let id = key.id();
+        let (roster, contacts) = watch::channel(contacts(ids, &id)?);
+        let (queue, mail) = mpsc::channel(32);
+        let (stop, closed) = oneshot::channel();
+        let state = Arc::<Mutex<Snapshot>>::default();
+        let mut client = Client {
+            key,
+            contacts,
+            mail,
+            state: state.clone(),
+            handler,
+            seen: HashMap::new(),
+        };
+        std::thread::Builder::new()
+            .name("iris-presence".into())
+            .spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async {
+                        tokio::select! {biased; _=closed=>(),_=client.drive(&url)=>()}
+                    });
+                    rt.shutdown_background();
+                }
+                *client.state.lock().unwrap() = Snapshot::default();
+            })
+            .map_err(|_| "无法启动在线目录")?;
+        Ok(Self {
+            endpoint: base,
+            id,
+            sender: Sender { state, queue },
+            roster,
+            shutdown: Some(stop),
+        })
+    }
+
+    pub fn watch(&self, ids: Vec<String>) -> Result<(), String> {
+        let next = contacts(ids, &self.id)?;
+        self.sender
+            .state
+            .lock()
+            .unwrap()
+            .online
+            .retain(|p| next.contains(p));
+        self.roster
+            .send(next)
+            .map_err(|_| "在线目录服务已停止".into())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum Event {
+    Challenge { nonce: String },
+    Ready { online: Contacts },
+    Online { online: Contacts },
+    Message { from: String, body: String },
+    Unavailable { id: String },
+    Pong,
+}
+
+struct Client {
+    key: DeviceKey,
+    contacts: watch::Receiver<Contacts>,
+    mail: mpsc::Receiver<(String, Letter, Instant)>,
+    state: Arc<Mutex<Snapshot>>,
+    handler: Handler,
+    seen: HashMap<String, u64>,
+}
+
+async fn write(socket: &mut Socket, json: serde_json::Value) -> Option<()> {
+    timeout(
+        Duration::from_secs(3),
+        socket.send(Message::Text(json.to_string().into())),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+async fn read(socket: &mut Socket) -> Option<Event> {
+    loop {
+        match socket.next().await?.ok()? {
+            Message::Text(t) => return serde_json::from_str(&t).ok(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => return None,
+        }
+    }
+}
+impl Client {
+    fn publish(&self, mut online: Contacts) {
+        let contacts = self.contacts.borrow();
+        online.retain(|p| contacts.contains(p));
+        *self.state.lock().unwrap() = Snapshot {
+            connected: true,
+            online,
+        };
+    }
+    async fn login(&mut self, url: &str) -> Option<Socket> {
+        let config = WebSocketConfig::default()
+            .max_frame_size(Some(LIMIT))
+            .max_message_size(Some(LIMIT));
+        let (mut socket, _) = connect_async_with_config(url, Some(config), true)
+            .await
+            .ok()?;
+        let Event::Challenge { nonce } = read(&mut socket).await? else {
+            return None;
+        };
+        let signature = self.key.directory_signature(&nonce)?;
+        let peers = self.contacts.borrow_and_update().clone();
+        write(
+            &mut socket,
+            json!({"type":"login","id":self.key.id(),"signature":signature,"peers":peers}),
+        )
+        .await?;
+        let Event::Ready { online } = read(&mut socket).await? else {
+            return None;
+        };
+        self.publish(online);
+        Some(socket)
+    }
+
+    fn receive(&mut self, from: &str, body: String) {
+        if !self.contacts.borrow().contains(from) {
+            return;
+        }
+        let current = now();
+        self.seen.retain(|_, expires| *expires >= current);
+        if self.seen.contains_key(&body) || self.seen.len() >= 512 {
+            return;
+        }
+        let Some(bytes) = self.key.open_packet(from, &body) else {
+            return;
+        };
+        let Ok(Packet { when, letter }) = serde_json::from_slice(&bytes) else {
+            return;
+        };
+        if current.abs_diff(when) > 60 || !valid_peer_id(&letter.call) {
+            return;
+        }
+        self.seen.insert(body, when + 60);
+        (self.handler)(from, letter);
+    }
+
+    async fn pump(&mut self, mut socket: Socket) -> Option<()> {
+        let mut tick = tokio::time::interval(Duration::from_secs(6));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut seen = Instant::now();
+        loop {
+            tokio::select! {
+                _=tick.tick()=>{
+                    if seen.elapsed()>Duration::from_secs(15){return None}
+                    write(&mut socket,json!({"type":"ping"})).await?;
+                },
+                changed=self.contacts.changed()=>{
+                    changed.ok()?;
+                    let peers=self.contacts.borrow_and_update().clone();
+                    write(&mut socket,json!({"type":"watch","peers":peers})).await?;
+                },
+                item=self.mail.recv()=>{
+                    let (to,letter,queued)=item?;
+                    if queued.elapsed()>Duration::from_secs(5)||!self.contacts.borrow().contains(&to){continue}
+                    let packet=serde_json::to_vec(&Packet{when:now(),letter}).ok()?;
+                    let Some(body)=self.key.seal_packet(&to,&packet) else{continue};
+                    write(&mut socket,json!({"type":"send","to":to,"body":body})).await?;
+                },
+                event=read(&mut socket)=>{
+                    match event?{
+                        Event::Pong=>seen=Instant::now(),
+                        Event::Online{online}=>self.publish(online),
+                        Event::Message{from,body}=>self.receive(&from,body),
+                        Event::Unavailable{id}=>{self.state.lock().unwrap().online.remove(&id);},
+                        _=>return None,
+                    }
+                },
+            }
+        }
+    }
+    async fn drive(&mut self, url: &str) {
+        let mut delay = 1;
+        loop {
+            if let Ok(Some(socket)) = timeout(Duration::from_secs(10), self.login(url)).await {
+                delay = 1;
+                self.pump(socket).await;
+            }
+            *self.state.lock().unwrap() = Snapshot::default();
+            while self.mail.try_recv().is_ok() {}
+            sleep(Duration::from_millis(
+                delay * 1000 + rand::random_range(0..400u64),
+            ))
+            .await;
+            delay = (delay * 2).min(8);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn broker_url_must_be_a_secure_base() {
+        assert!(endpoint("ws://localhost").is_err());
+        assert!(endpoint("wss://host.test/iris/presence").is_err());
+        assert_eq!(
+            endpoint("wss://host.test/service/").unwrap(),
+            "wss://host.test:443/service"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires IRIS_BROKER_BIN pointing to the local test broker"]
+    fn mutual_presence_encrypted_handoff_and_reconnect() {
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+            sync::mpsc,
+        };
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let spawn = |addr: &str| {
+            let mut p = Child(
+                Command::new(std::env::var("IRIS_BROKER_BIN").unwrap())
+                    .env("IRIS_BIND", addr)
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut line = String::new();
+            BufReader::new(p.0.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let bind = line.split_whitespace().last().unwrap().to_owned();
+            assert!(bind.starts_with("127.0.0.1:"));
+            (p, bind)
+        };
+        let wait = |ready: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(15);
+            while !ready() {
+                assert!(Instant::now() < until, "presence timed out");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        let (server, bind) = spawn("127.0.0.1:0");
+        let url = format!("ws://{bind}/iris/presence");
+        let a = DeviceKey::from_seed(&[2; 32]);
+        let b = DeviceKey::from_seed(&[4; 32]);
+        let (aid, bid) = (a.id(), b.id());
+        let (tx, rx) = mpsc::channel();
+        let a = Directory::start(
+            String::new(),
+            url.clone(),
+            a,
+            vec![bid.clone()],
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        let b = Directory::start(
+            String::new(),
+            url,
+            b,
+            vec![],
+            Box::new(move |_, msg| {
+                let _ = tx.send(msg);
+            }),
+        )
+        .unwrap();
+        wait(&|| a.sender.snapshot().connected && b.sender.snapshot().connected);
+        assert!(a.sender.snapshot().online.is_empty());
+        b.watch(vec![aid]).unwrap();
+        wait(&|| a.sender.snapshot().online.contains(&bid));
+        assert!(a.sender.send(
+            &bid,
+            Letter {
+                call: "ab".repeat(32),
+                round: 1,
+                note: Note::Offer("one-use".into())
+            }
+        ));
+        let offer = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(offer.note,Note::Offer(v) if v=="one-use"));
+        drop(server);
+        wait(&|| !a.sender.snapshot().connected);
+        let (_restarted, _) = spawn(&bind);
+        wait(&|| a.sender.snapshot().online.contains(&bid));
+        b.watch(vec![]).unwrap();
+        wait(&|| a.sender.snapshot().online.is_empty());
+    }
+}
