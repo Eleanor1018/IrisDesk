@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "irisdesk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "crossbeam-channel",
@@ -2292,8 +2292,6 @@ dependencies = [
  "keyring",
  "rand 0.9.5",
  "rusqlite",
- "serde",
- "serde_json",
  "sha2 0.10.9",
  "tauri",
  "tauri-build",

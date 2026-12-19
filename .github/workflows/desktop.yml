@@ -8,6 +8,7 @@ on:
       - .gitattributes
       - Cargo.*
       - crates/**
+      - mobile/core/**
       - app/**
       - native/**
       - web/**
@@ -68,6 +69,9 @@ jobs:
       - run: npm run web
       - run: cargo fmt --all --check
       - run: python scripts/native.py
+      - name: Locate MiniRTC during shared library tests
+        if: runner.os == 'Windows'
+        run: Add-Content -Path $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\native\out"
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: npm run tauri -- build --bundles ${{ matrix.bundle }}
