@@ -6,7 +6,7 @@
 
 在仓库根目录执行。需要 macOS 或 Linux、Python 3.9+、OpenSSL 3+、Git、Xmake 和项目本身的构建依赖。强制中继测试还需 Go 1.24+。macOS 上请确认 `openssl version` 显示 OpenSSL。
 
-先按项目说明构建原生库并准备前端资源。首次测试可先运行 `cargo test -p irisdesk --no-run`，让依赖下载和 Rust 编译在临时服务启动前完成。
+先按项目说明构建原生库并准备前端资源。首次测试可先运行 `cargo test -p iris-link --no-run`，让依赖下载和 Rust 编译在临时服务启动前完成。
 
 ```sh
 python3 scripts/wss/build.py --turn
@@ -21,19 +21,19 @@ python3 scripts/wss/run.py --check
 
 ```sh
 # WSS 信令与 P2P
-python3 scripts/wss/run.py -- cargo test -p irisdesk wss_roundtrip -- --ignored --nocapture
+python3 scripts/wss/run.py -- cargo test -p iris-link wss_roundtrip -- --ignored --nocapture
 
 # 证书链可信，但证书与 IP 不匹配。客户端应拒绝登录
-python3 scripts/wss/run.py --wrong-host -- cargo test -p irisdesk wss_wrong_hostname -- --ignored --nocapture
+python3 scripts/wss/run.py --wrong-host -- cargo test -p iris-link wss_wrong_hostname -- --ignored --nocapture
 
 # 客户端只获得无关的测试 CA，同样应拒绝登录
-python3 scripts/wss/run.py --untrusted -- cargo test -p irisdesk wss_wrong_hostname -- --ignored --nocapture
+python3 scripts/wss/run.py --untrusted -- cargo test -p iris-link wss_wrong_hostname -- --ignored --nocapture
 
 # 强制 TURN，启动器自动设置 IRIS_FORCE_TURN=1
-python3 scripts/wss/run.py --turn -- cargo test -p irisdesk wss_roundtrip -- --ignored --nocapture
+python3 scripts/wss/run.py --turn -- cargo test -p iris-link wss_roundtrip -- --ignored --nocapture
 
 # 额外验证密集的 1080p 桌面可以降分辨率发出首帧
-python3 scripts/wss/run.py --turn -- cargo test -p irisdesk dense_desktop_roundtrip -- --ignored --nocapture
+python3 scripts/wss/run.py --turn -- cargo test -p iris-link dense_desktop_roundtrip -- --ignored --nocapture
 ```
 
 ## 中继隔离

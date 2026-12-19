@@ -1,12 +1,14 @@
-# 移动端计划
+# 移动端实现与验收
 
-P7 让 iPhone、iPad 和 Android 设备连接现有桌面，先观看，再按授权操作。P8 让电脑观看用户主动分享的手机画面。两阶段均待开发和真机验收。Neon 负责原生界面与交互，沿用 IrisDesk 的视觉语言。CrossDesk 仅用于核对媒体接口。
+P7 让 iPhone、iPad 和 Android 设备连接现有桌面，先观看，再按授权操作。P8 让电脑观看用户主动分享的手机画面。P7 已有可构建的主控端，仍需真机验收。P8 尚未实现。Neon 负责原生界面与交互，沿用 IrisDesk 的视觉语言。CrossDesk 仅用于核对媒体接口。
 
 ## P7　手机主控桌面
 
+当前工程包括 [SwiftUI 与 Metal](../mobile/ios/README.md)、[Kotlin 与 Compose Material 3](../mobile/android/README.md) 和 [Rust C ABI](../mobile/core/include/iris_mobile.h)。两个客户端都使用一次性邀请，只在前台连接。首帧确认后才可发送获准的操作。手机端暂未接入持久目录、免确认授权和自动恢复。当前显示链路包含 CPU NV12 拷贝，下文的原生纹理和硬件缓冲是后续优化目标。
+
 ### 1. 复用现有会话
 
-- 在已有 [iris-protocol](../crates/protocol/src/lib.rs)、[LAN](../crates/lan) 和 [WAN](../crates/wan) 基础上，将[会话](../app/src/session.rs)与[传输](../app/src/transport.rs)中独立于 Tauri、SDL 的逻辑抽入 Rust 共享库。每个会话由一个任务管理授权、序号、心跳和退出。Swift 经 C ABI / Objective-C++、Kotlin 经 JNI 接入，视频留在原生渲染层。先用桌面端回归现有协议。
+- 在已有 [iris-protocol](../crates/protocol/src/lib.rs)、[LAN](../crates/lan) 和 [WAN](../crates/wan) 基础上，将[会话](../app/src/session.rs)与[传输](../crates/link/src/transport.rs)中独立于 Tauri、SDL 的逻辑抽入 Rust 共享库。每个会话由一个任务管理授权、序号、心跳和退出。Swift 经 C ABI / Objective-C++、Kotlin 经 JNI 接入，视频留在原生渲染层。先用桌面端回归现有协议。
 - 用户主动粘贴完整邀请，仅在内存中使用，不写日志。局域网把 `iris-lan-v1.` 原样交给 `iris_lan::connect`，在私有 IPv4 上完成 Noise 握手并从连接派生会话密钥。外网通过 `Wire::split` 分离 `WAN1-` 邀请和密钥后缀，两端使用同一台自托管 WSS 信令服务器。优先直连，失败回退 TURN，强制中继仅用于诊断。沿用[固定版本和安全补丁](../scripts/native.py)，验证 WSS 证书及主机名，要求 DTLS-SRTP。
 - 双端核对 `Request` 的六位码。P7 首版设 `clipboard=false`。桌面默认只允许观看，现场批准后返回 `Grant`，手机实际显示 H.264 首帧后发送 `Presented(screen)`。仅在获得 `control` 且首帧已显示时发送当前屏幕的 `Input(screen, action)`。共享端在 `Grant` 中声明 `report_size` 时，首帧确认后报告解码尺寸，后续只发送变化值。视频流沿用 `desktop`，可靠 `control` 传按键、点击和会话消息，`cursor` 只传最新移动。
 
