@@ -3,6 +3,7 @@ EXPORTS
     iris_create
     iris_destroy
     iris_direct
+    iris_resume
     iris_login
     iris_join
     iris_signal

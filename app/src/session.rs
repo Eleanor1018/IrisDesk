@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const UNEXPECTED: &str = "会话消息与当前授权状态不符";
@@ -106,7 +106,19 @@ impl Session {
         let mut check_at = Instant::now();
         let mut pending = Vec::new();
         let mut started = false;
+        let mut last_tick = SystemTime::now();
         while !stop.load(Ordering::Acquire) {
+            // On macOS Instant can pause during sleep. Check elapsed wall time
+            // before draining callbacks so a queued click cannot survive a wake.
+            let tick = SystemTime::now();
+            let gap = tick.duration_since(last_tick).unwrap_or_default();
+            last_tick = tick;
+            if gap > Duration::from_secs(2) {
+                if self.step == Step::Active || self.capture.is_some() {
+                    return Err(LOST.into());
+                }
+                self.transport.resume()?;
+            }
             pending.extend(self.transport.poll()?);
             if pending.len() > 256 {
                 return Err(UNEXPECTED.into());
@@ -146,6 +158,8 @@ impl Session {
                 }
                 if let Ok(approval) = commands.try_recv() {
                     self.approve(approval)?;
+                    // The system screen-recording prompt can deliberately block startup.
+                    last_tick = SystemTime::now();
                     if stop.load(Ordering::Acquire) {
                         break;
                     }

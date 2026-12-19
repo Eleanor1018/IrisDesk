@@ -22,7 +22,8 @@ pub struct Transport {
     host: bool,
     status: Shared,
     target: Option<String>,
-    logged_in: bool,
+    login_id: Option<String>,
+    require_relay: bool,
     connected: bool,
     secure: bool,
     deadline: Instant,
@@ -74,11 +75,18 @@ impl Transport {
             host,
             status,
             target,
-            logged_in: false,
+            login_id: None,
+            require_relay: o.relay,
             connected: false,
             secure: false,
             deadline: Instant::now() + Duration::from_secs(45),
         })
+    }
+    pub fn resume(&self) -> Result<(), String> {
+        if self.link.is_none() {
+            self.peer.resume()?
+        }
+        Ok(())
     }
     pub fn ready(&self) -> bool {
         self.connected && self.secure
@@ -99,8 +107,8 @@ impl Transport {
     }
     fn login(&mut self, code: i32, id: &str) -> Result<(), String> {
         match code {
-            1 if !self.logged_in => {
-                self.logged_in = true;
+            1 if self.login_id.is_none() => {
+                self.login_id = Some(id.to_owned());
                 if self.host {
                     self.peer.issue(id)?
                 } else {
@@ -108,6 +116,9 @@ impl Transport {
                 }
             }
             1 => {
+                if self.login_id.as_deref() != Some(id) {
+                    return Err("重连后设备身份已变化，请重新邀请".into());
+                }
                 if self.ready() {
                     self.status.lock().unwrap().message = "信令已恢复，媒体连接保持加密".into()
                 }
@@ -189,6 +200,9 @@ impl Transport {
                     rtt,
                     backend,
                 } if remote == self.remote => {
+                    if self.require_relay && !relay {
+                        return Err("当前连接未使用指定的 TURN 中继".into());
+                    }
                     if self.secure && !secure {
                         return Err("加密状态异常，已断开".into());
                     }

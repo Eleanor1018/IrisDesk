@@ -27,6 +27,7 @@ extern "C" {
         relay: i32,
     ) -> Handle;
     fn iris_destroy(p: Handle);
+    fn iris_resume(p: Handle) -> i32;
     fn iris_login(p: Handle) -> i32;
     fn iris_join(p: Handle, id: *const c_char) -> i32;
     fn iris_direct(
@@ -257,6 +258,9 @@ impl Peer {
                 offer.into(),
             )
         })
+    }
+    pub fn resume(&self) -> Result<(), String> {
+        check(unsafe { iris_resume(self.raw()) })
     }
     pub fn login(&self) -> Result<(), String> {
         check(unsafe { iris_login(self.raw()) })

@@ -132,6 +132,7 @@ int iris_direct(Peer *p, const char *session, const char *local,
   p->direct = true;
   return MiniRtcStartDirectSession(p->rtc, o.offerer);
 }
+int iris_resume(Peer *p) { return MiniRtcResumeSignal(p->rtc); }
 int iris_login(Peer *p) { return MiniRtcInit(p->rtc); }
 int iris_join(Peer *p, const char *target) {
   return MiniRtcJoinConnection(p->rtc, target);
