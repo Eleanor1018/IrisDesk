@@ -1,6 +1,18 @@
-use crate::devices::{Device, SavedPeer};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+
+#[derive(Serialize, Clone)]
+pub struct Device {
+    pub name: String,
+    pub endpoint: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct SavedPeer {
+    pub id: String,
+    pub name: String,
+    pub endpoint: String,
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -16,7 +28,7 @@ pub enum Quality {
     Smooth,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
     pub role: Role,

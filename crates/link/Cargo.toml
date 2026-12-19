@@ -1,0 +1,16 @@
+[package]
+name = "iris-link"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "IrisDesk transport, session state and owned MiniRTC callbacks"
+
+[dependencies]
+iris-lan = { path = "../lan" }
+iris-wan = { path = "../wan" }
+iris-protocol = { path = "../protocol" }
+crossbeam-channel = "0.5"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

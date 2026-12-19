@@ -29,9 +29,16 @@ pub struct Transport {
     deadline: Instant,
 }
 impl Transport {
-    pub fn new(o: &Options, status: Shared, stop: &AtomicBool) -> Result<Self, String> {
+    pub fn new(
+        o: &Options,
+        status: Shared,
+        stop: &AtomicBool,
+        identity: Option<iris_protocol::DeviceKey>,
+    ) -> Result<Self, String> {
         let host = o.host();
-        let identity = crate::vault::local_key(o.identity)?;
+        if o.identity != identity.is_some() {
+            return Err("无法使用本机设备身份".into());
+        }
         if stop.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
@@ -366,7 +373,7 @@ mod tests {
         let start = Instant::now();
         let deadline = start + Duration::from_secs(35);
         let host = thread::spawn(move || -> Result<(), String> {
-            let mut t = Transport::new(&host_options, host_state, &flag)?;
+            let mut t = Transport::new(&host_options, host_state, &flag, None)?;
             let mut authorized = false;
             let mut presented = false;
             let mut next = start;
@@ -419,6 +426,7 @@ mod tests {
             &options(false, invite, server, relay),
             viewer.clone(),
             &halt,
+            None,
         )?;
         let mut requested = false;
         let mut shown = false;

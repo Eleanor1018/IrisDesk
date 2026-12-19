@@ -2,13 +2,11 @@
 
 mod clipboard;
 mod devices;
-mod direct;
-mod model;
+use iris_link::{model, transport};
 mod native;
 mod origin;
 use iris_protocol as protocol;
 mod session;
-mod transport;
 mod vault;
 
 use crossbeam_channel::{bounded, Sender};

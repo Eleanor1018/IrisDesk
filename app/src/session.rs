@@ -100,7 +100,12 @@ pub fn run(
     stop: Arc<AtomicBool>,
     commands: Receiver<Approval>,
 ) -> Result<(), String> {
-    let transport = Transport::new(&options, status.clone(), &stop)?;
+    let transport = Transport::new(
+        &options,
+        status.clone(),
+        &stop,
+        crate::vault::local_key(options.identity)?,
+    )?;
     let now = Instant::now();
     let mut session = Session {
         input: None,

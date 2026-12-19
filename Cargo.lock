@@ -2190,6 +2190,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-link"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "iris-lan",
+ "iris-protocol",
+ "iris-wan",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "iris-protocol"
 version = "0.1.0"
 dependencies = [
@@ -2223,7 +2237,7 @@ dependencies = [
  "crossbeam-channel",
  "getrandom 0.3.4",
  "iris-input",
- "iris-lan",
+ "iris-link",
  "iris-protocol",
  "iris-wan",
  "keyring",

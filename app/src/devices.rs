@@ -1,9 +1,9 @@
 //! Public endpoint shortcuts and verified device keys are separate records.
 //! An entry grants no authority and cannot establish a session by itself.
 
+use crate::model::{Device, SavedPeer};
 use iris_protocol::valid_peer_id;
 use rusqlite::{params, Connection};
-use serde::Serialize;
 use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -12,19 +12,6 @@ use std::{
 const DB_ERROR: &str = "无法访问本地地址簿";
 const BAD_NAME: &str = "请输入 1 到 40 个字符的备注，不能包含凭据或邀请码";
 const BAD_URL: &str = "地址簿只能保存不含凭据或邀请码的 WSS 地址";
-
-#[derive(Serialize, Clone)]
-pub struct Device {
-    pub name: String,
-    pub endpoint: String,
-}
-
-#[derive(Serialize, Clone)]
-pub struct SavedPeer {
-    pub id: String,
-    pub name: String,
-    pub endpoint: String,
-}
 
 pub struct Devices(Mutex<Connection>);
 
