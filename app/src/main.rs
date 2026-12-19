@@ -243,6 +243,13 @@ fn forget_peer(
     devices.forget_peer(&peer_id)?;
     if let Some(r) = guard.as_ref() {
         r.revoke(&peer_id, &service.status);
+        if let Some(inbox) = r
+            .inbox
+            .as_ref()
+            .filter(|i| i.peer == peer_id && !r.task.is_finished())
+        {
+            inbox.end();
+        }
     }
     hub.refresh(&devices)
 }

@@ -244,7 +244,23 @@ pub struct Inbox {
     pub peer: String,
     id: String,
     tx: Sender<Letter>,
+    sender: iris_directory::Sender,
     generation: Arc<()>,
+}
+
+impl Inbox {
+    // End is call-wide. Enqueue it before removing mutual visibility,
+    // without waiting for the media thread to finish teardown.
+    pub fn end(&self) {
+        self.sender.send(
+            &self.peer,
+            Letter {
+                call: self.id.clone(),
+                round: 0,
+                note: Note::End,
+            },
+        );
+    }
 }
 
 pub struct Call {
@@ -264,6 +280,7 @@ impl Call {
             peer: route.peer.clone(),
             id: id.clone(),
             tx,
+            sender: route.sender.clone(),
             generation: route.generation.clone(),
         };
         (

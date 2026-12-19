@@ -23,6 +23,7 @@ use tokio_tungstenite::{
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type Contacts = BTreeSet<String>;
+type Outgoing = (String, Letter, Instant);
 type Handler = Box<dyn Fn(&str, Letter) + Send>;
 const MAX: usize = 128;
 const LIMIT: usize = 16384;
@@ -72,7 +73,7 @@ fn contacts(ids: Vec<String>, own: &str) -> Result<Contacts, String> {
 #[derive(Clone)]
 pub struct Sender {
     state: Arc<Mutex<Snapshot>>,
-    queue: mpsc::Sender<(String, Letter, Instant)>,
+    queue: mpsc::Sender<Outgoing>,
 }
 impl Sender {
     pub fn snapshot(&self) -> Snapshot {
@@ -144,6 +145,7 @@ impl Directory {
             state: state.clone(),
             handler,
             seen: HashMap::new(),
+            last_end: None,
         };
         std::thread::Builder::new()
             .name("iris-presence".into())
@@ -197,10 +199,11 @@ enum Event {
 struct Client {
     key: DeviceKey,
     contacts: watch::Receiver<Contacts>,
-    mail: mpsc::Receiver<(String, Letter, Instant)>,
+    mail: mpsc::Receiver<Outgoing>,
     state: Arc<Mutex<Snapshot>>,
     handler: Handler,
     seen: HashMap<String, HashMap<String, u64>>,
+    last_end: Option<(String, Instant)>,
 }
 
 async fn write(socket: &mut Socket, json: serde_json::Value) -> Option<()> {
@@ -280,37 +283,72 @@ impl Client {
         (self.handler)(from, letter);
     }
 
+    async fn deliver(&mut self, socket: &mut Socket, (to, letter, queued): Outgoing) -> Option<()> {
+        // After removal, only a terminal message may leave the queue.
+        if queued.elapsed() > Duration::from_secs(5)
+            || (letter.note != Note::End && !self.contacts.borrow().contains(&to))
+        {
+            return Some(());
+        }
+        let ending = letter.note == Note::End;
+        let packet = serde_json::to_vec(&Packet {
+            when: now(),
+            letter,
+        })
+        .ok()?;
+        let Some(body) = self.key.seal_packet(&to, &packet) else {
+            return Some(());
+        };
+        write(socket, json!({"type":"send", "to":to, "body":body})).await?;
+        if ending {
+            self.last_end = Some((to, Instant::now()));
+        }
+        Some(())
+    }
+
     async fn pump(&mut self, mut socket: Socket) -> Option<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(6));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut seen = Instant::now();
+        let mut announce = None;
         loop {
             tokio::select! {
-                _=tick.tick()=>{
-                    if seen.elapsed()>Duration::from_secs(15){return None}
-                    write(&mut socket,json!({"type":"ping"})).await?;
-                },
-                changed=self.contacts.changed()=>{
+                _ = tick.tick() => {
+                    if seen.elapsed() > Duration::from_secs(15) { return None }
+                    write(&mut socket, json!({"type":"ping"})).await?;
+                }
+                changed = self.contacts.changed() => {
                     changed.ok()?;
-                    let peers=self.contacts.borrow_and_update().clone();
-                    write(&mut socket,json!({"type":"watch","peers":peers})).await?;
-                },
-                item=self.mail.recv()=>{
-                    let (to,letter,queued)=item?;
-                    if queued.elapsed()>Duration::from_secs(5)||!self.contacts.borrow().contains(&to){continue}
-                    let packet=serde_json::to_vec(&Packet{when:now(),letter}).ok()?;
-                    let Some(body)=self.key.seal_packet(&to,&packet) else{continue};
-                    write(&mut socket,json!({"type":"send","to":to,"body":body})).await?;
-                },
-                event=read(&mut socket)=>{
-                    match event?{
-                        Event::Pong=>seen=Instant::now(),
-                        Event::Online{online}=>self.publish(online),
-                        Event::Message{from,body}=>self.receive(&from,body),
-                        Event::Unavailable{id}=>{self.state.lock().unwrap().online.remove(&id);},
-                        _=>return None,
+                    // The broker checks mutual subscriptions on every send.
+                    // Flush the bounded pre-change queue before unsubscribing.
+                    for _ in 0..self.mail.len() {
+                        let item = self.mail.try_recv().ok()?;
+                        self.deliver(&mut socket, item).await?;
                     }
-                },
+                    // The broker also checks mutual visibility when the *other*
+                    // socket drains its queue. Allow that writer one short
+                    // grace period. Local permission and filtering are already
+                    // revoked, and other peers and heartbeats remain live.
+                    announce = Some(self.last_end.as_ref()
+                        .filter(|(to, _)| !self.contacts.borrow().contains(to))
+                        .map(|(_, at)| *at + Duration::from_millis(500))
+                        .unwrap_or_else(Instant::now));
+                }
+                _ = tokio::time::sleep_until(announce.unwrap_or(seen)), if announce.is_some() => {
+                    announce = None;
+                    let peers = self.contacts.borrow_and_update().clone();
+                    write(&mut socket, json!({"type":"watch", "peers":peers})).await?;
+                }
+                item = self.mail.recv() => self.deliver(&mut socket, item?).await?,
+                event = read(&mut socket) => {
+                    match event? {
+                        Event::Pong => seen = Instant::now(),
+                        Event::Online { online } => self.publish(online),
+                        Event::Message { from, body } => self.receive(&from, body),
+                        Event::Unavailable { id } => { self.state.lock().unwrap().online.remove(&id); }
+                        _ => return None,
+                    }
+                }
             }
         }
     }
@@ -425,6 +463,18 @@ mod tests {
         wait(&|| !a.sender.snapshot().connected);
         let (_restarted, _) = spawn(&bind);
         wait(&|| a.sender.snapshot().online.contains(&bid));
+        assert!(a.sender.send(
+            &bid,
+            Letter {
+                call: "ab".repeat(32),
+                round: 0,
+                note: Note::End,
+            }
+        ));
+        a.watch(vec![]).unwrap();
+        let last = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(last.note, Note::End));
+        wait(&|| b.sender.snapshot().online.is_empty());
         b.watch(vec![]).unwrap();
         wait(&|| a.sender.snapshot().online.is_empty());
     }
