@@ -5,6 +5,7 @@ mod devices;
 mod direct;
 mod model;
 mod native;
+mod origin;
 mod protocol;
 mod session;
 mod transport;
@@ -144,6 +145,11 @@ fn main() {
         context.config_mut().app.windows[0].visible = false;
     }
     tauri::Builder::default()
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
+                .on_navigation(|_, url| origin::allowed(url))
+                .build(),
+        )
         .manage(Controller::default())
         .setup(move |app| {
             if smoke {
