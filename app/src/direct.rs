@@ -233,6 +233,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "uses a private IPv4 interface and native SDP callbacks"]
+    fn reject_video_only_srtp() -> Result<(), String> {
+        let ip = iris_lan::local_ip()?.to_string();
+        let host = Peer::new("", true, false, true, false)?;
+        let viewer = Peer::new("", false, false, true, false)?;
+        host.direct(SID, &ip, &ip, false)?;
+        viewer.direct(SID, &ip, &ip, true)?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut offered = false;
+        while Instant::now() < deadline {
+            for e in viewer.events.try_iter() {
+                if let Event::Outbound(bytes) = e {
+                    let mut msg: Value =
+                        serde_json::from_slice(&translate(&bytes, SID, true)?).unwrap();
+                    if msg["type"] != "offer" {
+                        continue;
+                    }
+                    let sdp = msg["sdp"].as_str().unwrap();
+                    let legacy = sdp.replace("a=x-minirtc-audio-data-srtp:1\r\n", "");
+                    assert!(legacy.len() < sdp.len());
+                    msg["sdp"] = json!(legacy);
+                    offered = true;
+                    if host.signal(&serde_json::to_vec(&msg).unwrap()).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            for e in host.events.try_iter() {
+                match e {
+                    Event::Failed | Event::Connection(3.., _) if offered => return Ok(()),
+                    Event::Connection(1, _) | Event::Data { .. } => {
+                        panic!("legacy peer was accepted")
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err("missing explicit SRTP rejection".into())
+    }
+
     /// Exercises actual ICE, DTLS-SRTP, reliable + best-effort streams and H.264.
     /// Uses a private NIC because MiniRTC rejects loopback ICE. All signaling
     /// stays in memory. No real capture, input injection or external servers.
