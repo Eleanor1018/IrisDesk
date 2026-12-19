@@ -343,9 +343,14 @@ void enqueue_event(IrisViewer& v, const IrisEvent& ev) {
                                [](const IrisEvent& e) { return e.kind == IRIS_EVENT_MOTION; });
         if (it != v.pendingEvents.end()) {
             v.pendingEvents.erase(it);
-        } else if (ev.kind == IRIS_EVENT_CLOSE || ev.kind == IRIS_EVENT_RELEASE_ALL) {
-            v.pendingEvents.pop_front();
         } else {
+            // Dropping a release would leave a remote key held. Fail closed.
+            if (ev.kind != IRIS_EVENT_MOTION) {
+                v.pendingEvents.clear();
+                IrisEvent end{};
+                end.kind = IRIS_EVENT_CLOSE;
+                v.pendingEvents.push_back(end);
+            }
             return;
         }
     }
