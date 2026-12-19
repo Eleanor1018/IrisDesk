@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod native;
+mod devices;
 mod direct;
+mod native;
+mod protocol;
 fn main() {
     tauri::Builder::default()
         .run(tauri::generate_context!())

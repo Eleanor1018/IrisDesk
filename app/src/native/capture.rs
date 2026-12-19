@@ -1,0 +1,66 @@
+use super::{Frame, Latest};
+use std::{ffi::c_void, ptr::NonNull};
+
+type Handle = *mut c_void;
+extern "C" {
+    fn iris_capture_start(
+        fps: i32,
+        callback: unsafe extern "C" fn(Handle, *const u8, i32, i32),
+        user: Handle,
+    ) -> Handle;
+    fn iris_capture_stop(ctx: Handle);
+    fn iris_capture_status(ctx: Handle) -> i32;
+}
+
+pub struct Capture {
+    handle: NonNull<c_void>,
+    frames: Box<Latest>,
+}
+
+unsafe extern "C" fn sample(user: Handle, bytes: *const u8, w: i32, h: i32) {
+    if bytes.is_null() {
+        return;
+    }
+    let Some(len) = Frame::size(w, h) else { return };
+    let _ = std::panic::catch_unwind(|| {
+        let raw = std::slice::from_raw_parts(bytes, len);
+        (*user.cast::<Latest>()).put(Frame {
+            width: w,
+            height: h,
+            bytes: raw.into(),
+        });
+    });
+}
+
+impl Capture {
+    pub fn start(text: bool) -> Result<Self, String> {
+        let frames = Box::new(Latest::default());
+        let handle = unsafe {
+            iris_capture_start(
+                if text { 30 } else { 60 },
+                sample,
+                std::ptr::from_ref(&*frames).cast_mut().cast(),
+            )
+        };
+        Ok(Self {
+            handle: NonNull::new(handle).ok_or("无法采集主屏幕，请检查录屏权限和桌面状态")?,
+            frames,
+        })
+    }
+    pub fn check(&self) -> Result<(), String> {
+        if unsafe { iris_capture_status(self.handle.as_ptr()) } != 0 {
+            return Err("桌面或权限已变化，共享已停止".into());
+        }
+        Ok(())
+    }
+    pub fn take(&self) -> Option<Frame> {
+        self.frames.take()
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // The platform adapter joins or drains its callback queue before returning.
+        unsafe { iris_capture_stop(self.handle.as_ptr()) }
+    }
+}
