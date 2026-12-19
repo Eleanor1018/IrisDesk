@@ -20,10 +20,16 @@ export interface SavedDevice {
   endpoint: string;
 }
 
+export type PresenceState = 'off' | 'connecting' | 'online' | 'offline';
+
+export type PeerAccess = 'ask' | 'view' | 'control';
+
 export interface SavedPeer {
   id: string;
   name: string;
   endpoint: string;
+  online: boolean;
+  access: PeerAccess;
 }
 
 export interface Status {
@@ -32,6 +38,8 @@ export interface Status {
   clipboardRequested: boolean;
   role: Role;
   server: string;
+  directory: string;
+  presence: PresenceState;
   checkCode: string;
   controlGranted: boolean;
   clipboardGranted: boolean;
@@ -49,6 +57,14 @@ export interface Status {
   hardware: string;
   devices: SavedDevice[];
   peers: SavedPeer[];
+}
+
+export interface DialPeerOptions {
+  peerId: string;
+  quality: QualityMode;
+  hardware: boolean;
+  relay: boolean;
+  pixelPerfect: boolean;
 }
 
 export type QualityMode = 'text' | 'smooth';
@@ -72,6 +88,8 @@ export const INITIAL_IDLE_STATUS: Status = {
   clipboardRequested: false,
   role: null,
   server: '',
+  directory: '',
+  presence: 'off',
   checkCode: '',
   controlGranted: false,
   clipboardGranted: false,
@@ -119,10 +137,53 @@ const VALID_PHASES: ReadonlySet<string> = new Set<Phase>([
   'error',
 ]);
 
+const VALID_PRESENCES: ReadonlySet<string> = new Set<PresenceState>([
+  'off',
+  'connecting',
+  'online',
+  'offline',
+]);
+
+const VALID_PEER_ACCESS: ReadonlySet<string> = new Set<PeerAccess>([
+  'ask',
+  'view',
+  'control',
+]);
+
 const PEER_ID_PATTERN = /^[0-9a-f]{64}$/;
 
 export function isValidPeerId(value: string): boolean {
   return PEER_ID_PATTERN.test(value);
+}
+
+export function validateDirectoryUrl(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return '请输入目录地址。';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '请输入有效的 wss:// 目录地址。';
+  }
+  if (parsed.protocol !== 'wss:' || parsed.host.length === 0) {
+    return '请输入有效的 wss:// 目录地址。';
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return '请输入有效的 wss:// 目录地址。';
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+  if (
+    normalizedPath === '/iris/presence' ||
+    normalizedPath.endsWith('/iris/presence') ||
+    normalizedPath.includes('/iris/presence/')
+  ) {
+    return '请输入基础 wss:// 地址，勿包含 /iris/presence。';
+  }
+  return null;
+}
+
+export function isValidDirectoryUrl(value: string): boolean {
+  return validateDirectoryUrl(value) === null;
 }
 
 export function formatShortPeerId(peerId: string): string {
@@ -158,12 +219,19 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     : [];
 
   const peerId = typeof raw.peerId === 'string' && isValidPeerId(raw.peerId) ? raw.peerId : '';
+  const rawDirectory = typeof raw.directory === 'string' ? raw.directory.trim() : '';
+  const directory = rawDirectory && isValidDirectoryUrl(rawDirectory) ? rawDirectory : '';
+  const presence: PresenceState =
+    directory && typeof raw.presence === 'string' && VALID_PRESENCES.has(raw.presence)
+      ? (raw.presence as PresenceState)
+      : 'off';
 
   const peers: SavedPeer[] = Array.isArray(raw.peers)
     ? raw.peers
         .filter(
           (item): item is SavedPeer =>
             Boolean(item) &&
+            typeof item === 'object' &&
             typeof item.id === 'string' &&
             isValidPeerId(item.id) &&
             typeof item.name === 'string' &&
@@ -173,6 +241,11 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
           id: item.id,
           name: item.name,
           endpoint: item.endpoint,
+          online: item.online === true,
+          access:
+            typeof item.access === 'string' && VALID_PEER_ACCESS.has(item.access)
+              ? (item.access as PeerAccess)
+              : 'ask',
         }))
     : [];
 
@@ -182,6 +255,8 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     approvalId: typeof raw.approvalId === 'string' ? raw.approvalId : '',
     clipboardRequested: raw.clipboardRequested === true,
     server: typeof raw.server === 'string' ? raw.server : '',
+    directory,
+    presence,
     checkCode: typeof raw.checkCode === 'string' ? raw.checkCode : '',
     controlGranted: raw.controlGranted === true,
     clipboardGranted: raw.clipboardGranted === true,
@@ -288,4 +363,34 @@ export async function forgetPeer(peerId: string): Promise<void> {
   assertDesktop();
   if (!isValidPeerId(peerId)) throw new Error('设备 ID 无效。');
   await invoke<void>('forget_peer', { peerId });
+}
+
+export async function setDirectory(server: string): Promise<void> {
+  assertDesktop();
+  const trimmed = server.trim();
+  if (trimmed) {
+    const err = validateDirectoryUrl(trimmed);
+    if (err) throw new Error(err);
+  }
+  await invoke<void>('set_directory', { server: trimmed });
+}
+
+export async function dialPeer(options: DialPeerOptions): Promise<void> {
+  assertDesktop();
+  if (!isValidPeerId(options.peerId)) throw new Error('设备 ID 无效。');
+  const quality: QualityMode = options.quality === 'smooth' ? 'smooth' : 'text';
+  await invoke<void>('dial_peer', {
+    peerId: options.peerId,
+    quality,
+    hardware: options.hardware === true,
+    relay: options.relay === true,
+    pixelPerfect: options.pixelPerfect === true,
+  });
+}
+
+export async function setPeerAccess(peerId: string, access: PeerAccess): Promise<void> {
+  assertDesktop();
+  if (!isValidPeerId(peerId)) throw new Error('设备 ID 无效。');
+  if (!VALID_PEER_ACCESS.has(access)) throw new Error('访问权限无效。');
+  await invoke<void>('set_access', { peerId, access });
 }
