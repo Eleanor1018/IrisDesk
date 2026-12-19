@@ -39,6 +39,10 @@ final class VideoRenderer {
     private let slots: [Planes]
     private var current: Int?
     private var drawnSize = CGSize.zero
+#if targetEnvironment(simulator)
+    private var pendingDisplay: (@MainActor () -> Void)?
+    private var displayTicks = 0
+#endif
 
     init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -54,6 +58,9 @@ final class VideoRenderer {
     }
 
     func attach(_ surface: VideoSurface) {
+#if targetEnvironment(simulator)
+        pendingDisplay = nil
+#endif
         surface.metalLayer.device = queue.device
         surface.metalLayer.pixelFormat = .bgra8Unorm
         drawnSize = .zero
@@ -63,8 +70,20 @@ final class VideoRenderer {
               awaitingFirst: Bool, presented: @escaping @MainActor () -> Void) throws {
         let layer = surface.metalLayer
         let size = layer.drawableSize
-        guard surface.window != nil, size.width > 0, size.height > 0,
-              let slot = slots.firstIndex(where: { !$0.busy }) else { return }
+        guard surface.window?.isHidden == false, size.width > 0, size.height > 0 else { return }
+#if targetEnvironment(simulator)
+        // Simulator omits MTLDrawable.addPresentedHandler. Wait until the
+        // submitted frame has crossed two visible refreshes after GPU completion.
+        if let notify = pendingDisplay {
+            displayTicks -= 1
+            if displayTicks == 0 {
+                pendingDisplay = nil
+                notify()
+            }
+            return
+        }
+#endif
+        guard let slot = slots.firstIndex(where: { !$0.busy }) else { return }
 
         let received = iris_mobile_frame(peer, { context, pixels, width, height in
             guard let context, let pixels else { return }
@@ -110,14 +129,22 @@ final class VideoRenderer {
             Task { @MainActor in
                 self?.slots[active].busy = false
                 if failed { self?.drawnSize = .zero }
+#if targetEnvironment(simulator)
+                if !failed, awaitingFirst, self?.pendingDisplay == nil {
+                    self?.pendingDisplay = presented
+                    self?.displayTicks = 2
+                }
+#endif
             }
         }
+#if !targetEnvironment(simulator)
         if awaitingFirst {
             drawable.addPresentedHandler { image in
                 guard image.presentedTime > 0 else { return }
                 Task { @MainActor in presented() }
             }
         }
+#endif
         command.present(drawable)
         command.commit()
     }
