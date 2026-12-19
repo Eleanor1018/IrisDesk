@@ -226,8 +226,19 @@ impl Session {
         if !self.options.host() || self.step != Step::Approving {
             return Err(UNEXPECTED.into());
         }
+        let view_only = Capture::view_only();
+        if view_only && (approval.control || approval.clipboard) {
+            return Err("当前桌面仅允许观看".into());
+        }
         self.step = Step::Starting;
-        self.phase(Phase::Connecting, "已批准，正在启动主屏幕采集");
+        self.phase(
+            Phase::Connecting,
+            if view_only {
+                "等待系统选屏"
+            } else {
+                "正在启动主屏幕采集"
+            },
+        );
         if approval.control {
             let mut input = Input::new()?;
             input.set_remote_mac(self.remote_mac);
@@ -242,7 +253,11 @@ impl Session {
             self.transport.peer.text_quality(&self.transport.remote)?
         }
         self.capture = Some(Capture::start(self.options.text())?);
-        self.deadline = Instant::now() + Duration::from_secs(20);
+        // An asynchronous system picker shares the original invitation deadline.
+        // Heartbeats, cancellations and permission checks continue in drive().
+        if !view_only {
+            self.deadline = Instant::now() + Duration::from_secs(20);
+        }
         Ok(())
     }
     fn receive(&mut self, msg: Message, app: &tauri::AppHandle) -> Result<(), String> {
@@ -315,9 +330,11 @@ impl Session {
     fn activate(&mut self) {
         self.step = Step::Active;
         let mut status = self.status.lock().unwrap();
+        let view_only = status.view_only;
         status.set(
             Phase::Streaming,
             match (self.options.host(), self.control) {
+                (true, false) if view_only => "正在共享所选屏幕，仅观看",
                 (true, true) => "正在共享主屏幕，对方可以使用键鼠",
                 (true, false) => "正在共享主屏幕，对方只能观看",
                 (false, true) => "已连接，可使用键鼠控制",
@@ -357,6 +374,7 @@ impl Session {
                 ))?;
                 self.phase(Phase::Connecting, "正在共享主屏幕，等待对方显示首帧");
                 self.step = Step::Granted;
+                self.deadline = now + Duration::from_secs(20);
             }
             if self.dimensions != dims {
                 return Err("屏幕尺寸变化，已停止共享".into());

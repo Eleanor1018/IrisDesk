@@ -29,6 +29,7 @@ pub(super) fn open() -> Result<(impl Device, (i32, i32))> {
 fn root_size() -> Result<(i32, i32)> {
     use x11rb::connection::Connection;
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_SOCKET").is_some()
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
     {
         return Err("远程操作目前仅支持 X11 桌面".into());

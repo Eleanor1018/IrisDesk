@@ -82,6 +82,7 @@ fn start(
         phase: Phase::Starting,
         role: Some(options.role),
         server: options.server.clone(),
+        view_only: options.host() && native::Capture::view_only(),
         message: "正在准备连接".into(),
         ..Default::default()
     };
@@ -121,7 +122,7 @@ fn approve(
     let guard = service.current.lock().unwrap();
     let run = guard.as_ref().ok_or("邀请已失效")?;
     let mut s = service.status.lock().unwrap();
-    if run.halt.load(Ordering::Acquire) || !s.permit(&approval_id, clipboard) {
+    if run.halt.load(Ordering::Acquire) || !s.permit(&approval_id, control, clipboard) {
         return Err("没有待确认的连接".into());
     }
     run.approvals

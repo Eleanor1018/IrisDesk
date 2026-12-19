@@ -3,6 +3,8 @@ use std::{ffi::c_void, ptr::NonNull};
 
 type Handle = *mut c_void;
 extern "C" {
+    #[cfg(target_os = "linux")]
+    fn iris_capture_view_only() -> i32;
     fn iris_capture_start(
         fps: i32,
         callback: unsafe extern "C" fn(Handle, *const u8, i32, i32),
@@ -33,6 +35,15 @@ unsafe extern "C" fn sample(user: Handle, bytes: *const u8, w: i32, h: i32) {
 }
 
 impl Capture {
+    #[cfg(target_os = "linux")]
+    pub fn view_only() -> bool {
+        unsafe { iris_capture_view_only() != 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn view_only() -> bool {
+        false
+    }
+
     pub fn start(text: bool) -> Result<Self, String> {
         let frames = Box::new(Latest::default());
         let handle = unsafe {
@@ -49,7 +60,12 @@ impl Capture {
     }
     pub fn check(&self) -> Result<(), String> {
         if unsafe { iris_capture_status(self.handle.as_ptr()) } != 0 {
-            return Err("桌面或权限已变化，共享已停止".into());
+            return Err(if Self::view_only() {
+                "已取消共享或系统已停止屏幕采集"
+            } else {
+                "桌面或权限已变化，共享已停止"
+            }
+            .into());
         }
         Ok(())
     }

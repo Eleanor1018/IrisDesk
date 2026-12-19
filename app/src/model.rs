@@ -81,6 +81,7 @@ pub struct Status {
     pub control_granted: bool,
     pub clipboard_granted: bool,
     pub reconnecting: bool,
+    pub view_only: bool,
     pub approval_id: String,
     pub clipboard_requested: bool,
     pub phase: Phase,
@@ -118,14 +119,15 @@ impl Status {
         self.show_check(check)?;
         self.set(Phase::Approval, "请核对连接方后再授权");
         self.approval_id = format!("{:032x}", rand::random::<u128>());
-        self.clipboard_requested = clipboard;
+        self.clipboard_requested = clipboard && !self.view_only;
         Ok(())
     }
-    pub fn permit(&self, id: &str, clipboard: bool) -> bool {
+    pub fn permit(&self, id: &str, control: bool, clipboard: bool) -> bool {
         self.phase == Phase::Approval
             && !self.check_code.is_empty()
             && !id.is_empty()
             && id == self.approval_id
+            && !(self.view_only && (control || clipboard))
             && (!clipboard || self.clipboard_requested)
     }
 
@@ -157,6 +159,19 @@ pub struct Approval {
 mod tests {
     use super::*;
     #[test]
+    fn view_only_hosts_never_accept_input_or_clipboard_permissions() {
+        let mut status = Status {
+            view_only: true,
+            ..Default::default()
+        };
+        status.request(true, 123).unwrap();
+        assert!(!status.clipboard_requested);
+        assert!(status.permit(&status.approval_id, false, false));
+        assert!(!status.permit(&status.approval_id, true, false));
+        assert!(!status.permit(&status.approval_id, false, true));
+    }
+
+    #[test]
     fn only_active_peers_can_be_remembered() {
         let mut s = Status {
             peer_id: "a".repeat(64),
@@ -177,13 +192,13 @@ mod tests {
         s.request(true, 123).unwrap();
         assert_eq!(s.check_code, "000123");
         let id = s.approval_id.clone();
-        assert!(s.permit(&id, true));
+        assert!(s.permit(&id, false, true));
         s.set(Phase::Connecting, "");
         assert!(s.check_code.is_empty());
-        assert!(!s.permit(&id, false));
+        assert!(!s.permit(&id, false, false));
         s.request(false, 456).unwrap();
-        assert!(!s.permit(&id, false));
-        assert!(!s.permit(&s.approval_id, true));
-        assert!(s.permit(&s.approval_id, false));
+        assert!(!s.permit(&id, false, false));
+        assert!(!s.permit(&s.approval_id, false, true));
+        assert!(s.permit(&s.approval_id, false, false));
     }
 }
