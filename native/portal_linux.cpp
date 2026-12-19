@@ -72,14 +72,14 @@ int Portal::signal(sd_bus_message *m, void *opaque, sd_bus_error *) {
 
 bool Portal::connect_bus() {
   sd_bus *connection = nullptr;
-  if (sd_bus_open_user(&connection) < 0)
+  if (stopping_ || sd_bus_open_user(&connection) < 0)
     return false;
   bus_.reset(connection);
   // Activate the portal, then pin its unique name for calls and responses.
   uint32_t version = 0;
-  if (sd_bus_set_method_call_timeout(connection, 1500000) < 0 ||
+  if (stopping_ || sd_bus_set_method_call_timeout(connection, 1500000) < 0 ||
       sd_bus_get_property_trivial(connection, kPortal, kPath, kCast, "version",
-                                  nullptr, 'u', &version) < 0 || !version)
+                                  nullptr, 'u', &version) < 0 || !version || stopping_)
     return false;
   sd_bus_message *raw = nullptr;
   if (sd_bus_call_method(connection, "org.freedesktop.DBus", "/org/freedesktop/DBus",
@@ -91,10 +91,13 @@ bool Portal::connect_bus() {
   if (sd_bus_message_read(raw, "s", &unique) <= 0 || *unique != ':')
     return false;
   owner_ = unique;
-  return sd_bus_match_signal(connection, nullptr, unique, nullptr, kRequest,
+  return !stopping_ &&
+         sd_bus_match_signal(connection, nullptr, unique, nullptr, kRequest,
                              "Response", signal, this) >= 0 &&
+         !stopping_ &&
          sd_bus_match_signal(connection, nullptr, unique, nullptr, kSession,
                              "Closed", signal, this) >= 0 &&
+         !stopping_ &&
          sd_bus_add_match(connection, nullptr,
                           "type='signal',sender='org.freedesktop.DBus',"
                           "interface='org.freedesktop.DBus',member='NameOwnerChanged',"
@@ -173,6 +176,8 @@ bool Portal::select_monitor() {
   // MONITOR only. No restore token, no persistence, no RemoteDesktop devices.
   const auto select = std::string(token) + "_select";
   const auto start = std::string(token) + "_start";
+  if (!active())
+    return false;
   uint32_t modes = 0;
   const bool embed = sd_bus_get_property_trivial(
       bus_.get(), owner_.c_str(), kPath, kCast, "AvailableCursorModes",
