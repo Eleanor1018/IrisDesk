@@ -264,7 +264,7 @@ mod tests {
     #[test]
     #[ignore = "uses the selected private IPv4 interface for one local invitation"]
     fn encrypted_lan_roundtrip() -> Result<(), String> {
-        roundtrip("", false)
+        roundtrip("", false, Scene::Solid)
     }
 
     #[test]
@@ -274,7 +274,60 @@ mod tests {
         roundtrip(
             &iris_wan::endpoint(&url)?,
             std::env::var_os("IRIS_FORCE_TURN").is_some(),
+            Scene::Solid,
         )
+    }
+
+    #[test]
+    #[ignore = "local dense desktop through private IPv4 or the isolated WSS fixture"]
+    fn dense_desktop_roundtrip() -> Result<(), String> {
+        let server = std::env::var("IRIS_WSS_URL")
+            .ok()
+            .map(|url| iris_wan::endpoint(&url))
+            .transpose()?
+            .unwrap_or_default();
+        roundtrip(
+            &server,
+            std::env::var_os("IRIS_FORCE_TURN").is_some(),
+            Scene::Dense,
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    enum Scene {
+        Solid,
+        Dense,
+    }
+
+    impl Scene {
+        fn frame(self) -> Frame {
+            let (width, height) = match self {
+                Self::Solid => (640, 384),
+                Self::Dense => (1920, 1080),
+            };
+            let mut pixels = vec![128; width * height * 3 / 2];
+            pixels[..width * height].fill(220);
+            if matches!(self, Self::Dense) {
+                // One-pixel strokes make a large IDR without requiring a font or real desktop.
+                for y in 40..height - 32 {
+                    for x in 32..width - 64 {
+                        let (i, j) = (x % 68, y % 33);
+                        if i < 48
+                            && j < 15
+                            && i % 8 != 0
+                            && (i % 8 == 1 || j == 1 || j == 6 || (j + i) % 13 == 2)
+                        {
+                            pixels[y * width + x] = 55;
+                        }
+                    }
+                }
+            }
+            Frame {
+                width: width as i32,
+                height: height as i32,
+                bytes: pixels.into(),
+            }
+        }
     }
 
     #[test]
@@ -298,7 +351,7 @@ mod tests {
         Err("expected explicit TLS certificate error".into())
     }
 
-    fn roundtrip(server: &str, relay: bool) -> Result<(), String> {
+    fn roundtrip(server: &str, relay: bool, scene: Scene) -> Result<(), String> {
         let host_options = options(true, String::new(), server, relay);
         let halt = Arc::new(AtomicBool::new(false));
         let flag = halt.clone();
@@ -310,13 +363,7 @@ mod tests {
             let mut t = Transport::new(&host_options, host_state, &flag)?;
             let mut authorized = false;
             let mut next = start;
-            let mut pixels = vec![128; 640 * 384 * 3 / 2];
-            pixels[..640 * 384].fill(200);
-            let frame = Frame {
-                width: 640,
-                height: 384,
-                bytes: pixels.into(),
-            };
+            let frame = scene.frame();
             while Instant::now() < deadline {
                 for msg in t.poll()? {
                     match msg {
@@ -394,8 +441,15 @@ mod tests {
             }
             if !shown {
                 if let Some(frame) = t.peer.take() {
-                    assert!(frame.bytes[320] > 165);
-                    assert_eq!((frame.width, frame.height), (640, 384));
+                    assert!(frame.bytes[32] > 165);
+                    match scene {
+                        Scene::Solid => assert_eq!((frame.width, frame.height), (640, 384)),
+                        Scene::Dense => {
+                            assert!(frame.width >= 300 && frame.height >= 168);
+                            let luma = &frame.bytes[..(frame.width * frame.height) as usize];
+                            assert!(luma.iter().any(|&value| value < 180));
+                        }
+                    }
                     t.send(Message::Presented(42))?;
                     shown = true;
                     eprintln!("Encrypted invite to first frame: {:?}", start.elapsed());
