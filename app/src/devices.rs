@@ -109,13 +109,13 @@ impl Devices {
     }
 
     pub fn check_target(&self, id: &str, endpoint: &str) -> Result<(), String> {
-        if !id.is_empty()
-            && !self
-                .peers()?
-                .iter()
-                .any(|p| p.id == id && p.endpoint == endpoint)
-        {
-            return Err("设备或服务器已变更，请重新选择".into());
+        // The saved endpoint is a shortcut. Choosing a different route for
+        // this invitation must never replace the ID that Wire verifies.
+        if !id.is_empty() {
+            peer_address(endpoint)?;
+            if !self.peers()?.iter().any(|p| p.id == id) {
+                return Err("已保存设备已移除，请重新选择".into());
+            }
         }
         Ok(())
     }
@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn recognition_never_overwrites_a_device_or_accepts_another_endpoint() {
+    fn switching_routes_preserves_the_saved_id_and_address() {
         let db = memory();
         let a = "a".repeat(64);
         let b = "b".repeat(64);
@@ -248,7 +248,14 @@ mod tests {
         db.pin(&b, "Studio", "wss://server.test").unwrap();
         assert!(db.rename_peer(&b, "Office").is_err());
         db.rename_peer(&a, "书房").unwrap();
-        assert!(db.check_target(&a, "wss://server.test:443").is_err());
+        db.check_target(&a, "wss://server.test:443").unwrap();
+        db.check_target(&b, "").unwrap();
+        assert!(db.check_target(&a, "wss://server.test/?secret").is_err());
+        assert!(db
+            .peers()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == a && p.endpoint.is_empty()));
         db.check_target(&a, "").unwrap();
         db.check_target(&b, "wss://server.test:443").unwrap();
         db.forget_peer(&a).unwrap();
