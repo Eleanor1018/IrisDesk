@@ -1,0 +1,141 @@
+//! Pure recording device, never calls platform input or permission APIs.
+use super::*;
+use std::{cell::RefCell, rc::Rc};
+
+#[derive(Default)]
+struct Trace {
+    controls: Vec<(Control, bool)>,
+    motion: Vec<(i32, i32)>,
+    scroll: Vec<(i32, i32)>,
+    text: String,
+    fail_next: bool,
+}
+
+impl Device for Rc<RefCell<Trace>> {
+    fn send(&mut self, event: Event<'_>, _: &[Control]) -> Result<()> {
+        let mut trace = self.borrow_mut();
+        if std::mem::take(&mut trace.fail_next) {
+            return Err("mock failure".into());
+        }
+        match event {
+            Event::Change(key, down) => trace.controls.push((key, down)),
+            Event::Motion(x, y) => trace.motion.push((x, y)),
+            Event::Scroll(x, y) => trace.scroll.push((x, y)),
+            Event::Text(text) => trace.text.push_str(text),
+        }
+        Ok(())
+    }
+}
+
+fn fixture() -> (Input, Rc<RefCell<Trace>>) {
+    let trace = Rc::new(RefCell::new(Trace::default()));
+    let input = Input {
+        device: Box::new(trace.clone()),
+        size: (3840, 2160),
+        held: vec![],
+        swap_ctrl: false,
+    };
+    (input, trace)
+}
+
+#[test]
+fn hid_page_and_shortcut_mapping() {
+    let a = map_key(4, false).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(a, Control::Key { usb: 4, scan: 0 });
+    #[cfg(windows)]
+    assert_eq!(a, Control::Key { usb: 4, scan: 0x1e });
+    #[cfg(target_os = "linux")]
+    assert_eq!(a, Control::Key { usb: 4, scan: 0x26 });
+    assert_eq!(map_key(224, true), map_key(227, false));
+    assert_eq!(map_key(227, true), map_key(224, false));
+    assert_eq!(map_key(228, true), map_key(228, false));
+    assert_ne!(map_key(40, false), map_key(88, false)); // Main and keypad Enter
+    for reserved in [0, 1, 3, 50, 102, 256, u16::MAX] {
+        assert!(map_key(reserved, false).is_none());
+    }
+}
+
+#[test]
+fn disconnect_releases_only_held_inputs_in_reverse_order() {
+    let (mut input, trace) = fixture();
+    input.set_remote_mac(!cfg!(target_os = "macos"));
+    input.key(6, false).unwrap();
+    input.key(224, true).unwrap();
+    input.key(224, true).unwrap();
+    input.key(6, true).unwrap();
+    input.button(0, 0, 1, true).unwrap();
+    drop(input);
+    let command = map_key(227, false).unwrap();
+    let c = map_key(6, false).unwrap();
+    let left = Control::Button(1);
+    assert_eq!(
+        trace.borrow().controls,
+        [
+            (command, true),
+            (c, true),
+            (left, true),
+            (left, false),
+            (c, false),
+            (command, false)
+        ]
+    );
+}
+
+#[test]
+fn release_failure_does_not_abandon_modifiers_and_drop_retries() {
+    let (mut input, trace) = fixture();
+    trace.borrow_mut().fail_next = true;
+    assert!(input.key(4, true).is_err());
+    assert!(input.held.is_empty());
+    input.key(225, true).unwrap();
+    input.key(4, true).unwrap();
+    trace.borrow_mut().fail_next = true;
+    input.release_all();
+    assert_eq!(input.held, [map_key(4, false).unwrap()]);
+    drop(input);
+    assert_eq!(trace.borrow().controls.len(), 4);
+}
+
+#[test]
+fn stale_button_release_and_invalid_button_never_jump_the_pointer() {
+    let (mut input, trace) = fixture();
+    input.button(123, 123, 1, false).unwrap();
+    assert!(input.button(123, 123, 4, true).is_err());
+    input.button(0, u16::MAX, 2, true).unwrap();
+    input.button(u16::MAX, 0, 2, false).unwrap();
+    input.motion(32768, 32768).unwrap();
+    assert_eq!(trace.borrow().motion, [(0, 2159), (3839, 0), (1920, 1080)]);
+    assert_eq!(trace.borrow().controls.len(), 2);
+}
+
+#[test]
+fn failed_motion_still_releases_a_drag() {
+    let (mut input, trace) = fixture();
+    input.button(0, 0, 3, true).unwrap();
+    trace.borrow_mut().fail_next = true;
+    assert!(input.button(1, 2, 3, false).is_err());
+    assert!(input.held.is_empty());
+}
+
+#[test]
+fn scrolling_is_bounded_even_for_signed_extremes() {
+    let (mut input, trace) = fixture();
+    input.scroll(i32::MIN, i32::MAX).unwrap();
+    input.scroll(0, 0).unwrap();
+    assert_eq!(trace.borrow().scroll, [(-32, 32)]);
+}
+
+#[test]
+fn ime_commits_cannot_synthesize_shortcuts_or_control_characters() {
+    let (mut input, trace) = fixture();
+    input.key(224, true).unwrap();
+    trace.borrow_mut().fail_next = true;
+    assert!(input.text("x").is_err());
+    assert!(input.text("a\0b").is_err());
+    assert!(input.text("\n").is_err());
+    assert!(input.text(&"a".repeat(256)).is_err());
+    input.text("你好 👩🏻‍💻").unwrap();
+    assert!(input.held.is_empty());
+    assert_eq!(trace.borrow().text, "你好 👩🏻‍💻");
+}
