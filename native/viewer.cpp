@@ -848,7 +848,7 @@ void drain_sdl_event_queue() {
 
 extern "C" {
 
-IRIS_VIEWER_API void* iris_view_open(int width, int height) {
+static void* open_window(int width, int height, bool hidden) {
     try {
         if (width <= 0 || height <= 0 || width > kMaxDimension || height > kMaxDimension) {
             return nullptr;
@@ -874,7 +874,7 @@ IRIS_VIEWER_API void* iris_view_open(int width, int height) {
             }
         }
 
-        const SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        const SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0);
         SDL_Window* window = SDL_CreateWindow(build_window_title(false, false), winW, winH, winFlags);
         if (!window) {
             return nullptr;
@@ -943,6 +943,25 @@ IRIS_VIEWER_API void* iris_view_open(int width, int height) {
     } catch (...) {
         return nullptr;
     }
+}
+
+IRIS_VIEWER_API void* iris_view_open(int width, int height) {
+    return open_window(width, height, false);
+}
+
+// Run from the Tauri main thread, without reading any display or injecting input.
+IRIS_VIEWER_API int iris_view_test_cycle(const unsigned char* frame) {
+    void* handle = open_window(640, 360, true);
+    if (!handle) return -1;
+    auto* v = validate_handle(handle);
+    bool ok = v && SDL_SetWindowSize(v->window, 800, 450);
+    if (ok) {
+        ok = iris_view_present(handle, frame, 640, 360) == 0;
+        iris_view_scale(handle, 1);
+        ok = ok && iris_view_present(handle, frame, 640, 360) == 0;
+    }
+    iris_view_close(handle);
+    return ok && g_live_viewers.empty() && g_viewers_by_window_id.empty() ? 0 : -2;
 }
 
 IRIS_VIEWER_API int iris_view_present(void* handle, const unsigned char* nv12, int width, int height) {

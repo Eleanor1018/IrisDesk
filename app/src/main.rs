@@ -133,9 +133,18 @@ fn forget(name: String, devices: State<Devices>) -> Result<(), String> {
 }
 
 fn main() {
+    let mut context = tauri::generate_context!();
+    let smoke = cfg!(debug_assertions) && std::env::args().any(|v| v == "--window-smoke");
+    if smoke {
+        context.config_mut().app.windows[0].visible = false;
+    }
     tauri::Builder::default()
         .manage(Controller::default())
-        .setup(|app| {
+        .setup(move |app| {
+            if smoke {
+                app.manage(Devices::open(std::path::Path::new(":memory:"))?);
+                return Ok(());
+            }
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             app.manage(Devices::open(&dir.join("devices.sqlite3"))?);
@@ -149,9 +158,28 @@ fn main() {
                 window.state::<Controller>().shutdown(false);
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("无法启动 IrisDesk")
-        .run(|app, event| {
+        .run(move |app, event| {
+            #[cfg(debug_assertions)]
+            if smoke && matches!(event, tauri::RunEvent::Ready) {
+                extern "C" {
+                    fn iris_view_test_cycle(frame: *const u8) -> i32;
+                }
+                let pattern = vec![128u8; 640 * 360 * 3 / 2];
+                for n in 1..=100 {
+                    let peer = native::Peer::new("", true, false, true, false).expect("peer");
+                    assert_eq!(
+                        unsafe { iris_view_test_cycle(pattern.as_ptr()) },
+                        0,
+                        "cycle {n}"
+                    );
+                    drop(peer);
+                }
+                eprintln!("100 native window/peer cycles passed");
+                app.exit(0);
+            }
+
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<Controller>().shutdown(true)
             }
