@@ -1,0 +1,43 @@
+# 移动端计划
+
+P7 让 iPhone、iPad 和 Android 设备连接现有桌面，先观看，再按授权操作。P8 让电脑观看用户主动分享的手机画面。两阶段均待开发和真机验收。Neon 负责原生界面与交互，沿用 IrisDesk 的视觉语言。CrossDesk 仅用于核对媒体接口。
+
+## P7　手机主控桌面
+
+### 1. 复用现有会话
+
+- 在已有 [iris-protocol](../crates/protocol/src/lib.rs)、[LAN](../crates/lan) 和 [WAN](../crates/wan) 基础上，将[会话](../app/src/session.rs)与[传输](../app/src/transport.rs)中独立于 Tauri、SDL 的逻辑抽入 Rust 共享库。每个会话由一个任务管理授权、序号、心跳和退出。Swift 经 C ABI / Objective-C++、Kotlin 经 JNI 接入，视频留在原生渲染层。先用桌面端回归现有协议。
+- 用户主动粘贴完整邀请，保留 `Wire::split` 所需的密钥后缀。仅在内存中使用，不写日志。局域网用 `iris-lan-v1.`、私有 IPv4 和 Noise，外网用 `WAN1-` 和同一台自托管 WSS 信令服务器。优先直连，失败回退 TURN，强制中继仅用于诊断。沿用[固定版本和安全补丁](../scripts/native.py)，验证 WSS 证书及主机名，要求 DTLS-SRTP。
+- 双端核对 `Request` 的六位码。P7 首版设 `clipboard=false`。桌面默认只允许观看，现场批准后返回 `Grant`，手机实际显示 H.264 首帧后发送 `Presented(screen)`。仅在获得 `control` 且首帧已显示时发送当前屏幕的 `Input(screen, action)`。视频流沿用 `desktop`，可靠 `control` 传按键、点击和会话消息，`cursor` 只传最新移动。
+
+### 2. 打通两条原生显示路径
+
+按 [MiniRTC 构建指南](https://github.com/kunkundi/minirtc/blob/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6/docs/INTEGRATION.md#L38-L60) 分目录构建。现有 [RTC 桥](../native/rtc.cpp) 只读取 CPU 数据。移动端需开启 `native_video_output`，先检查[原生帧类型和所有权](https://github.com/kunkundi/minirtc/blob/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6/src/api/minirtc_types.h#L311-L384)。跨线程前复制描述符并 `retain`，只保留最新帧，替换、渲染完成或退出时配对 `release`。保留 CPU NV12 显示路径。
+
+| 首版真机目标 | 接入与验证 |
+| --- | --- |
+| iOS / iPadOS 16+，arm64 | SwiftUI + VideoToolbox，取 [CVPixelBuffer](https://github.com/kunkundi/crossdesk/blob/258648c94a8dc2c01010748bfad093c9590da299/apps/ios/CrossDeskMobile/Bridge/CrossDeskRTCBridge.mm#L1953-L1977) 的 Y、UV 两平面，经 [CVMetalTextureCache](https://developer.apple.com/documentation/corevideo/cvmetaltexturecache) 交给 Metal。上游[实际显示层](https://github.com/kunkundi/crossdesk/blob/258648c94a8dc2c01010748bfad093c9590da299/apps/ios/CrossDeskMobile/Rendering/NativeMetalVideoView.swift#L8-L15)使用 AVSampleBufferDisplayLayer，需单独排查 Metal 真机黑屏。单独验证 App 链接和解码失败提示，当前 [iOS 构建](https://github.com/kunkundi/minirtc/blob/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6/xmake.lua#L370-L382) 缺少 H.264 软件回退。 |
+| Android API 26+，arm64-v8a | Kotlin + Compose Material 3 + Surface。在 `JNI_OnLoad` 中调用 [MiniRtcSetAndroidJavaVm](https://github.com/kunkundi/minirtc/blob/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6/src/api/minirtc.h#L70-L73)，创建 peer 前从系统 TrustManager 导出根证书到应用私有 PEM 并设置 `SSL_CERT_FILE`。MediaCodec [输出缓冲](https://github.com/kunkundi/crossdesk/blob/258648c94a8dc2c01010748bfad093c9590da299/apps/android/native/video_picture.h#L44-L61)向 ANativeWindow 仅提交一次，不能复制为 NV12。Surface 重建时丢弃旧帧，硬解失败验证 OpenH264 回退。 |
+
+仅在需要局域网连接时引导授权。iOS 配置 [NSLocalNetworkUsageDescription](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)。Android 声明 `INTERNET`，运行 Android 17+ 且目标 API ≥ 37 时申请 [ACCESS_LOCAL_NETWORK](https://developer.android.com/privacy-and-security/local-network-permission)。
+
+### 3. 验证输入和中断
+
+- 从可见视频区域反算坐标，扣除黑边、键盘遮挡、平移、缩放和旋转，映射到 0…65535。轻点左键、长按右键、拖动配对按下与释放、双指滑动滚轮、捏合仅本地缩放。只看模式禁发输入。
+- 软件键盘只发已提交文本，跳过 [iOS 标记文本](https://developer.apple.com/documentation/uikit/uitextinput/markedtextrange)和 [Android 组词过程](https://developer.android.com/reference/android/view/inputmethod/InputConnection)。按字符边界拆成每段最多 255 字节的 UTF-8 文本，回车等单独发 HID 键码。快捷键与文本互斥，iOS 取 `mac=true`，Android 取 `false`，沿用左 Command / Ctrl 互换，右 Ctrl 保留。
+- 失焦、旋转或触控取消时清除组合输入，有控制权时发送 `Release`。主控进入后台时尽力发送 `Bye` 并销毁会话。切网后媒体断开须重新邀请，桌面超时也必须释放所有按键。拒绝旧回调和未提交文本重放。
+- [桌面权限](../README.md)保持不变。macOS 14+ 观看需要屏幕录制，操作另需辅助功能。Windows 限普通已登录桌面，遇 UAC 安全桌面停止。Linux 键鼠控制先限 X11、logind 和 24/32 位 TrueColor，提醒可能共享整个多屏根窗口。Wayland 若接入系统 Portal 选屏，仅验收观看。
+
+## P8　经现场同意分享手机画面
+
+手机生成新邀请，核对请求并现场确认，再让用户通过系统选择分享范围。两处都同意才发 `Grant { control: false, clipboard: false, screen }` 和画面。手机端拒绝输入和剪贴板消息，不注入触控，不采集声音。始终提供停止入口。
+
+- iOS / iPadOS 首版分享拟限 27+，旧版仅保留 P7。按 [Apple 采集示例](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-on-ios)由 `SCContentSharingPicker` 选择当前应用或全屏，使用返回的过滤器创建 `SCStream`。全屏跨应用分享配置 `screen-capture` 后台模式，验证切换应用时的系统提示和停止行为。
+- Android 每次重新取得 [MediaProjection](https://developer.android.com/media/grow/media-projection) 同意，启动 `mediaProjection` 前台服务，再获取投影并注册 `onStop`。目标 API 34+ 声明 `FOREGROUND_SERVICE` 和 `FOREGROUND_SERVICE_MEDIA_PROJECTION`。每个令牌只创建一次虚拟显示，旋转时调整尺寸并替换 Surface。
+- 首版将采集帧按裁剪区和行跨度转换成偶数尺寸 NV12，再交给 MiniRTC 编码。尊重受保护内容。系统撤销、锁屏、断线或主动停止时立即停止发送、释放采集和编码资源，恢复需重新授权。
+
+## 验收门槛
+
+P7 先测两类手机分别连接 Mac、Windows，再测 Linux X11。沿用[桌面验收清单](verification.md)，覆盖局域网、外网直连和强制 TURN，记录实际路径、首帧耗时、编解码器与失败原因。逐项验证拒绝授权、仅观看、中文候选只提交一次、四角定位、按住修饰键切后台、旋转和 Wi-Fi 切蜂窝。
+
+P8 反向验证两类手机向桌面分享。取消任一确认都不发送画面，伪造输入无效，系统停止后无残留采集或后台服务。发布前复核[静态链接与分发要求](dependencies.md)。
