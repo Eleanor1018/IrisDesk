@@ -1,0 +1,114 @@
+use mock::{probe, CAPTURES, INPUTS, PRESENTED, RECEIVED, STARTS};
+use model::{Access, Quality};
+use std::{
+    sync::atomic::Ordering::SeqCst,
+    time::{Duration, Instant},
+};
+
+fn wait(
+    name: &str,
+    host: &AppHandle,
+    viewer: &AppHandle,
+    check: impl Fn(&Status, &Status) -> bool,
+) {
+    let start = Instant::now();
+    loop {
+        let (h, v) = (host.snapshot(), viewer.snapshot());
+        assert!(
+            h.invite.is_empty() && v.invite.is_empty(),
+            "private invitation exposed"
+        );
+        assert!(!h.clipboard_granted && !v.clipboard_granted);
+        assert!(
+            h.phase != Phase::Error && v.phase != Phase::Error,
+            "session failed while waiting for {name}"
+        );
+        if check(&h, &v) {
+            println!("PASS {name} ({:?})", start.elapsed());
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(55),
+            "timeout waiting for {name}"
+        );
+        std::thread::sleep(Duration::from_millis(10))
+    }
+}
+
+fn main() -> Result<(), String> {
+    let server = std::env::var("IRIS_WSS_URL").unwrap();
+    assert!(server
+        .strip_prefix("wss://127.0.0.1:")
+        .unwrap()
+        .parse::<u16>()
+        .is_ok());
+    let (host, viewer) = (AppHandle::new(), AppHandle::new());
+    let (hid, vid) = (host.id(), viewer.id());
+    host.state::<Devices>().pin(&vid, "viewer", &server)?;
+    viewer.state::<Devices>().pin(&hid, "host", &server)?;
+    calls::set_directory(host.clone(), server.clone())?;
+    calls::set_directory(viewer.clone(), server)?;
+    calls::set_access(host.clone(), vid.clone(), Access::Control)?;
+    wait("mutual presence", &host, &viewer, |h, v| {
+        h.peers[0].online && v.peers[0].online
+    });
+    calls::dial_peer(
+        viewer.clone(),
+        hid.clone(),
+        Quality::Text,
+        true,
+        true,
+        false,
+    )?;
+
+    for round in 1..=2 {
+        wait("both peers streaming over TURN", &host, &viewer, |h, v| {
+            h.phase == Phase::Streaming
+                && v.phase == Phase::Streaming
+                && h.route == "TURN"
+                && v.route == "TURN"
+                && PRESENTED.load(SeqCst) == round
+        });
+        let (h, v) = (host.snapshot(), viewer.snapshot());
+        assert!(h.peer_id == vid && v.peer_id == hid);
+        assert!(h.control_granted && v.control_granted);
+        assert!(!h.reconnecting && !v.reconnecting);
+        assert_eq!(STARTS.load(SeqCst), round);
+        assert_eq!(CAPTURES.load(SeqCst), 1);
+        assert_eq!(INPUTS.load(SeqCst), 1);
+        wait(
+            "authorized keyboard, text, mouse and release",
+            &host,
+            &viewer,
+            |_, _| RECEIVED.lock().unwrap().len() >= round * probe().len(),
+        );
+        let expected: Vec<_> = (0..round).flat_map(|_| probe()).collect();
+        assert_eq!(*RECEIVED.lock().unwrap(), expected);
+        if round == 1 {
+            std::fs::write("cut-turn", b"").unwrap();
+            wait(
+                "both peers released old capture and input",
+                &host,
+                &viewer,
+                |h, v| {
+                    h.reconnecting
+                        && v.reconnecting
+                        && INPUTS.load(SeqCst) == 0
+                        && CAPTURES.load(SeqCst) == 0
+                },
+            );
+        }
+    }
+    calls::set_access(host.clone(), vid, Access::Ask)?;
+    wait(
+        "both peers stopped after revocation",
+        &host,
+        &viewer,
+        |_, _| host.finished() && viewer.finished(),
+    );
+    assert_eq!(INPUTS.load(SeqCst), 0);
+    assert_eq!(CAPTURES.load(SeqCst), 0);
+    host.state::<calls::Hub>().clear();
+    viewer.state::<calls::Hub>().clear();
+    Ok(())
+}

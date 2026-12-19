@@ -1,0 +1,18 @@
+[package]
+name = "iris-turn-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+iris-directory = { path = "directory" }
+iris-link = { path = "iris/crates/link" }
+iris-protocol = { path = "iris/crates/protocol", features = ["directory"] }
+iris-wan = { path = "iris/crates/wan" }
+crossbeam-channel = "0.5"
+rand = "0.9"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
