@@ -1933,6 +1933,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "iris-wan"
 version = "0.1.0"
 dependencies = [
@@ -1949,11 +1960,10 @@ name = "irisdesk"
 version = "0.1.0"
 dependencies = [
  "arboard",
- "base64 0.22.1",
  "crossbeam-channel",
- "hmac 0.12.1",
  "iris-input",
  "iris-lan",
+ "iris-protocol",
  "iris-wan",
  "rand",
  "rusqlite",

@@ -6,7 +6,7 @@ mod direct;
 mod model;
 mod native;
 mod origin;
-mod protocol;
+use iris_protocol as protocol;
 mod session;
 mod transport;
 

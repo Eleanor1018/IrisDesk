@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["app", "crates/lan", "crates/wan", "crates/input"]
+members = ["app", "crates/lan", "crates/wan", "crates/input", "crates/protocol"]
 
 [profile.dev]
 debug = 0
