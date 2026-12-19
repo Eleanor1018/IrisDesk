@@ -67,6 +67,18 @@ fun IrisDesk(state: DeskState, actions: DeskActions) {
         if (state.phase == Phase.ERROR) actions.dismiss() else actions.disconnect()
     }
     IrisDeskTheme {
+        val window = androidx.activity.compose.LocalActivity.current?.window
+        val view = androidx.compose.ui.platform.LocalView.current
+        val lightBars =
+            state.phase != Phase.WAITING &&
+                state.phase != Phase.STREAMING &&
+                MaterialTheme.colorScheme.background.luminance() > 0.5f
+        SideEffect {
+            if (window == null || view.isInEditMode) return@SideEffect
+            val controller = androidx.core.view.WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = lightBars
+            controller.isAppearanceLightNavigationBars = lightBars
+        }
         when (state.phase) {
             Phase.IDLE ->
                 ConnectScreen(
@@ -306,7 +318,8 @@ private fun WaitingOverlay(state: DeskState, actions: DeskActions) {
                 val info = buildList {
                     if (state.route.isNotBlank()) add(state.route)
                     if (state.message.isNotBlank()) add(state.message)
-                }.joinToString(" · ")
+                }
+                    .joinToString(" · ")
                 Text(
                     info,
                     style = MaterialTheme.typography.bodySmall,
@@ -409,7 +422,8 @@ private fun SessionToolbar(
                 val meta = buildList {
                     if (state.route.isNotBlank()) add(state.route)
                     if (state.rtt >= 0) add("${state.rtt}ms")
-                }.joinToString(" · ")
+                }
+                    .joinToString(" · ")
                 if (meta.isNotEmpty())
                     Text(
                         meta,
