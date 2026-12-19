@@ -40,5 +40,9 @@ def prepare():
 
 if __name__ == "__main__":
     prepare()
-    run("xmake", "f", "-m", "release", "-y", "--USE_CUDA=false")
+    platform = []
+    if sys.platform == "darwin":
+        os.environ["MACOSX_DEPLOYMENT_TARGET"] = "14.0"
+        platform.append("--target_minver=14.0")
+    run("xmake", "f", "-m", "release", "-y", "--USE_CUDA=false", *platform)
     run("xmake", "b", "-y", "-j", os.environ.get("IRIS_JOBS", "6"), "iris_native")
