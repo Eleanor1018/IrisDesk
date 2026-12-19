@@ -18,6 +18,9 @@
   },
   "bundle": {
     "active": true,
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "category": "Utility",
+    "shortDescription": "IrisDesk 远程桌面",
     "targets": ["app", "dmg", "nsis", "deb"],
     "macOS": { "minimumSystemVersion": "14.0" }
   }
