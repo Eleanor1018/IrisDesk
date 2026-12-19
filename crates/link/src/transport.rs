@@ -100,9 +100,13 @@ impl Transport {
         })
     }
     /// Only explicit ICE loss/failed signals justify re-establishing a stream.
-    pub fn interrupted(&self) -> bool {self.interrupted}
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
 
-    pub fn take_private_invite(&mut self)->Option<String>{self.private_invite.take()}
+    pub fn take_private_invite(&mut self) -> Option<String> {
+        self.private_invite.take()
+    }
 
     pub fn resume(&self) -> Result<(), String> {
         if self.link.is_none() {
@@ -208,14 +212,14 @@ impl Transport {
                 Event::Message(msg) if self.host && !self.connected => {
                     if let Some(invite) = self.peer.receive(&msg)? {
                         let mut s = self.status.lock().unwrap();
-                        let issued=self.wire.invitation(&invite);
+                        let issued = self.wire.invitation(&invite);
                         if self.paired_host {
-                            self.private_invite=Some(issued);
-                            self.deadline=Instant::now()+Duration::from_secs(35);
+                            self.private_invite = Some(issued);
+                            self.deadline = Instant::now() + Duration::from_secs(35);
                         } else {
                             s.set(Phase::Waiting, "等待对方使用一次性邀请");
-                            s.invite=issued;
-                            self.deadline=Instant::now()+Duration::from_secs(300);
+                            s.invite = issued;
+                            self.deadline = Instant::now() + Duration::from_secs(300);
                         }
                     }
                 }
@@ -225,8 +229,10 @@ impl Transport {
                 }
                 Event::Connection(1, id) => self.connected(id)?,
                 Event::Connection(0 | 2, _) => {}
-                Event::Connection(3 | 4, ref id) if self.connected && (id.is_empty() || id==&self.remote) => {
-                    self.interrupted=!inbox.contains(&Message::Bye);
+                Event::Connection(3 | 4, ref id)
+                    if self.connected && (id.is_empty() || id == &self.remote) =>
+                {
+                    self.interrupted = !inbox.contains(&Message::Bye);
                     return Err(OFFLINE.into());
                 }
                 Event::Connection(6..=8, _) => return Err("邀请无效或设备离线，请重新邀请".into()),

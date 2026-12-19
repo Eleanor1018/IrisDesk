@@ -35,6 +35,30 @@ unsafe extern "C" fn sample(user: Handle, bytes: *const u8, w: i32, h: i32) {
 }
 
 impl Capture {
+    // Request permission on its own thread: a user may take much longer to
+    // answer a system sheet than the heartbeat grace period.
+    #[cfg(target_os = "macos")]
+    pub fn request_permission() -> Result<Option<crossbeam_channel::Receiver<bool>>, String> {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+            fn CGRequestScreenCaptureAccess() -> bool;
+        }
+        if unsafe { CGPreflightScreenCaptureAccess() } {
+            return Ok(None);
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("iris-screen-permission".into())
+            .spawn(move || {
+                let granted =
+                    unsafe { CGRequestScreenCaptureAccess() && CGPreflightScreenCaptureAccess() };
+                let _ = tx.send(granted);
+            })
+            .map_err(|_| "无法请求屏幕录制授权")?;
+        Ok(Some(rx))
+    }
+
     #[cfg(target_os = "linux")]
     pub fn view_only() -> bool {
         unsafe { iris_capture_view_only() != 0 }

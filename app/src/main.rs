@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod calls;
 mod clipboard;
 mod devices;
 use iris_link::{model, transport};
@@ -22,13 +23,23 @@ use std::{
 use tauri::{Manager, State};
 
 struct Running {
+    expected_peer: String,
     halt: Arc<AtomicBool>,
     approvals: Sender<Approval>,
     task: JoinHandle<()>,
+    inbox: Option<calls::Inbox>,
+}
+impl Running {
+    fn revoke(&self, id: &str, status: &Shared) {
+        if !id.is_empty() && (self.expected_peer == id || status.lock().unwrap().peer_id == id) {
+            self.halt.store(true, Ordering::Release);
+        }
+    }
 }
 #[derive(Default)]
 struct Controller {
     current: Mutex<Option<Running>>,
+    exiting: AtomicBool,
     status: Shared,
 }
 impl Controller {
@@ -42,7 +53,9 @@ impl Controller {
             }
         }
         if wait {
+            self.exiting.store(true, Ordering::Release);
             if let Some(r) = guard.take() {
+                drop(guard);
                 let _ = r.task.join();
             }
         } else if guard.as_ref().is_none_or(|r| r.task.is_finished()) {
@@ -53,25 +66,54 @@ impl Controller {
 }
 
 #[tauri::command]
-fn status(service: State<Controller>, devices: State<Devices>) -> Result<Status, String> {
+fn status(
+    service: State<Controller>,
+    devices: State<Devices>,
+    hub: State<calls::Hub>,
+) -> Result<Status, String> {
     let mut s = service.status.lock().unwrap().clone();
     s.devices = devices.list()?;
     s.peers = devices.peers()?;
+    s.directory = devices.directory()?;
+    hub.fill(&mut s);
     Ok(s)
 }
 #[tauri::command]
-fn start(
-    mut options: Options,
-    app: tauri::AppHandle,
-    service: State<Controller>,
-) -> Result<(), String> {
+fn start(mut options: Options, app: tauri::AppHandle) -> Result<(), String> {
     options.validate()?;
+    launch(app, options, None)
+}
+
+fn launch(
+    app: tauri::AppHandle,
+    options: Options,
+    route: Option<(calls::Route, String)>,
+) -> Result<(), String> {
+    let service = app.state::<Controller>();
+    let mut guard = service.current.lock().unwrap();
+    if service.exiting.load(Ordering::Acquire) {
+        return Err("应用正在退出".into());
+    }
     app.state::<Devices>()
         .check_target(&options.expected_peer, &options.server)?;
-    let mut guard = service.current.lock().unwrap();
     if guard.as_ref().is_some_and(|r| !r.task.is_finished()) {
         return Err("请先结束当前会话".into());
     }
+    let (inbox, mut paired) = if let Some((route, id)) = route {
+        let db = app.state::<Devices>();
+        if !app.state::<calls::Hub>().current(&route)
+            || db.directory()? != route.server
+            || options.expected_peer != route.peer
+        {
+            return Err("在线目录已变更".into());
+        }
+        let access = db.access(&route.peer)?;
+        let (inbox, pair) = calls::Call::new(route, id, access);
+        (Some(inbox), Some(pair))
+    } else {
+        (None, None)
+    };
+    let app = app.clone();
     let status = service.status.clone();
     let (approvals, rx) = bounded(1);
     let halt = Arc::new(AtomicBool::new(false));
@@ -84,13 +126,38 @@ fn start(
         message: "正在准备连接".into(),
         ..Default::default()
     };
+    let expected_peer = options.expected_peer.clone();
     let task = std::thread::Builder::new()
         .name("iris-session".into())
         .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                session::run(app, options, status.clone(), stop.clone(), rx)
-            }))
-            .unwrap_or_else(|_| Err("会话异常终止，请重新连接".into()));
+            let result: Result<(), String> =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut options = options;
+                    loop {
+                        if let Some(call) = paired.as_mut() {
+                            call.prepare(&mut options, &status, &stop)?;
+                            call.check_access(&app)?;
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let exit = session::run(
+                            app.clone(),
+                            options.clone(),
+                            status.clone(),
+                            stop.clone(),
+                            rx.clone(),
+                            paired.as_mut(),
+                        )?;
+                        if exit == session::Exit::Finished || stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let call = paired.as_mut().ok_or("连接中断，请重新邀请")?;
+                        call.advance()?;
+                        options.invite.clear();
+                    }
+                }))
+                .unwrap_or_else(|_| Err("会话异常终止，请重新连接".into()));
             let mut s = status.lock().unwrap();
             *s = Status::default();
             if !stop.load(Ordering::Acquire) {
@@ -104,6 +171,8 @@ fn start(
             "无法启动会话线程"
         })?;
     *guard = Some(Running {
+        expected_peer,
+        inbox,
         halt,
         approvals,
         task,
@@ -148,6 +217,7 @@ fn pin_peer(
     name: String,
     service: State<Controller>,
     devices: State<Devices>,
+    hub: State<calls::Hub>,
 ) -> Result<(), String> {
     let server = service
         .status
@@ -155,15 +225,26 @@ fn pin_peer(
         .unwrap()
         .verified_endpoint(&peer_id)?
         .to_owned();
-    devices.pin(&peer_id, &name, &server)
+    devices.pin(&peer_id, &name, &server)?;
+    hub.refresh(&devices)
 }
 #[tauri::command]
 fn rename_peer(peer_id: String, name: String, devices: State<Devices>) -> Result<(), String> {
     devices.rename_peer(&peer_id, &name)
 }
 #[tauri::command]
-fn forget_peer(peer_id: String, devices: State<Devices>) -> Result<(), String> {
-    devices.forget_peer(&peer_id)
+fn forget_peer(
+    peer_id: String,
+    devices: State<Devices>,
+    service: State<Controller>,
+    hub: State<calls::Hub>,
+) -> Result<(), String> {
+    let guard = service.current.lock().unwrap();
+    devices.forget_peer(&peer_id)?;
+    if let Some(r) = guard.as_ref() {
+        r.revoke(&peer_id, &service.status);
+    }
+    hub.refresh(&devices)
 }
 
 fn main() {
@@ -178,6 +259,7 @@ fn main() {
                 .on_navigation(|_, url| origin::allowed(url))
                 .build(),
         )
+        .manage(calls::Hub::default())
         .manage(Controller::default())
         .setup(move |app| {
             if smoke {
@@ -187,6 +269,16 @@ fn main() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             app.manage(Devices::open(&dir.join("devices.sqlite3"))?);
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let service = handle.state::<Controller>();
+                let _guard = service.current.lock().unwrap();
+                if let Ok(server) = handle.state::<Devices>().directory() {
+                    if !server.is_empty() {
+                        let _ = handle.state::<calls::Hub>().install(&handle, &server);
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -198,7 +290,10 @@ fn main() {
             forget,
             pin_peer,
             rename_peer,
-            forget_peer
+            forget_peer,
+            calls::set_access,
+            calls::dial_peer,
+            calls::set_directory
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
@@ -228,7 +323,8 @@ fn main() {
             }
 
             if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<Controller>().shutdown(true)
+                app.state::<Controller>().shutdown(true);
+                app.state::<calls::Hub>().clear();
             }
         })
 }
