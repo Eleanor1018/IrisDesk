@@ -9,6 +9,7 @@ mod origin;
 use iris_protocol as protocol;
 mod session;
 mod transport;
+mod vault;
 
 use crossbeam_channel::{bounded, Sender};
 use devices::Devices;

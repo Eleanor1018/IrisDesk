@@ -20,6 +20,10 @@ pub enum Quality {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Options {
     pub role: Role,
+    #[serde(default)]
+    pub identity: bool,
+    #[serde(default)]
+    pub expected_peer: String,
     pub invite: String,
     pub server: String,
     pub quality: Quality,
@@ -36,6 +40,11 @@ impl Options {
         self.quality == Quality::Text
     }
     pub fn validate(&mut self) -> Result<(), String> {
+        if !self.expected_peer.is_empty()
+            && (self.host() || !iris_protocol::valid_peer_id(&self.expected_peer))
+        {
+            return Err("已保存设备无效".into());
+        }
         if self.invite.len() > 256 || (self.host() != self.invite.is_empty()) {
             return Err("请检查一次性邀请码".into());
         }

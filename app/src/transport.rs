@@ -31,6 +31,10 @@ pub struct Transport {
 impl Transport {
     pub fn new(o: &Options, status: Shared, stop: &AtomicBool) -> Result<Self, String> {
         let host = o.host();
+        let identity = crate::vault::local_key(o.identity)?;
+        if stop.load(Ordering::Acquire) {
+            return Err("已取消".into());
+        }
         let (link, target, key) = if o.server.is_empty() {
             let link = if host {
                 let listener = iris_lan::Listener::bind(iris_lan::local_ip()?)?;
@@ -70,7 +74,7 @@ impl Transport {
         Ok(Self {
             peer,
             remote: String::new(),
-            wire: Wire::new(host, key),
+            wire: Wire::new(host, key).with_identity(identity, &o.expected_peer)?,
             link,
             host,
             status,
@@ -253,6 +257,8 @@ mod tests {
         Options {
             role: if host { Role::Host } else { Role::Viewer },
             invite,
+            identity: false,
+            expected_peer: String::new(),
             server: server.into(),
             quality: Quality::Text,
             hardware: true,
