@@ -62,6 +62,11 @@ def build(rtc_only):
         return
     run("cargo", "build", "--release", "--locked", "--target", TARGET,
         "-p", "iris-mobile", cwd=ROOT)
+    # Cargo writes an external archive. Xmake does not own its dependency graph.
+    archive = ROOT / "target" / TARGET / "release/libiris_mobile.a"
+    library = ANDROID / "app/build/native/arm64-v8a/libiris_android.so"
+    if library.exists() and archive.stat().st_mtime_ns > library.stat().st_mtime_ns:
+        library.unlink()
     run("xmake", "b", "-j", JOBS, "-y", "iris_android")
     notices()
 
