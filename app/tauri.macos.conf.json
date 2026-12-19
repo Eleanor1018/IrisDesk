@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "macOS": {
+      "frameworks": ["../native/out/libiris_native.dylib"],
+      "minimumSystemVersion": "14.0"
+    }
+  }
+}

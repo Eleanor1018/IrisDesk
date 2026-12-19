@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libxkbcommon0", "libxcb1", "libsystemd0"],
+        "files": { "/usr/lib/irisdesk/libiris_native.so": "../native/out/libiris_native.so" }
+      }
+    }
+  }
+}
