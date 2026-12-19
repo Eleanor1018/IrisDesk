@@ -177,7 +177,7 @@ pub extern "C" fn iris_mobile_presented(handle: Option<&IrisMobile>) -> i32 {
 fn allowed(a: &Action) -> bool {
     match a {
         Action::Button(_, _, b, _) => (1..=3).contains(b),
-        Action::Text(s) => !s.is_empty() && s.len() <= 255 && !s.contains('\0'),
+        Action::Text(s) => !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control),
         _ => true,
     }
 }
@@ -241,6 +241,8 @@ mod tests {
     fn reject_oversize_text_and_invalid_button() {
         assert!(allowed(&Action::Text("字".repeat(85))));
         assert!(!allowed(&Action::Text("字".repeat(86))));
+        assert!(!allowed(&Action::Text("line\nfeed".into())));
+        assert!(!allowed(&Action::Text("tab\t".into())));
         assert!(!allowed(&Action::Button(100, 500, 0, true)));
     }
 }

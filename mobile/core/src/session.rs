@@ -4,6 +4,32 @@ use iris_link::transport::Transport;
 use iris_protocol::Message;
 use std::time::{Duration, Instant};
 
+// Include time asleep without treating adjustments to the wall clock as
+// suspension. Platforms also stop the session on entering the background.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn continuous_time() -> Result<Duration, String> {
+    #[cfg(target_os = "ios")]
+    let clock = libc::CLOCK_MONOTONIC_RAW;
+    #[cfg(target_os = "android")]
+    let clock = libc::CLOCK_BOOTTIME;
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: t is writable and clock_gettime never retains the pointer.
+    if unsafe { libc::clock_gettime(clock, &mut t) } != 0 {
+        return Err("无法确认设备唤醒时间".into());
+    }
+    Ok(Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+}
+
+// Desktop builds exercise the same session worker in tests.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn continuous_time() -> Result<Duration, String> {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    Ok(START.get_or_init(Instant::now).elapsed())
+}
+
 enum Stage {
     Connecting,
     Waiting,
@@ -22,10 +48,10 @@ pub(super) fn run(state: &State, options: Options, input: Receiver<Action>) -> R
     let mut heartbeat = Instant::now();
     let mut deadline = heartbeat + Duration::from_secs(50);
     let mut seen = heartbeat;
-    let mut previous = std::time::SystemTime::now();
+    let mut previous = continuous_time()?;
     while !state.stop.load(Ordering::Acquire) {
-        let tick = std::time::SystemTime::now();
-        if tick.duration_since(previous).unwrap_or_default() > Duration::from_secs(2) {
+        let tick = continuous_time()?;
+        if tick.saturating_sub(previous) > Duration::from_secs(2) {
             // Never replay outstanding touch/key events after suspension.
             if link.ready() {
                 link.goodbye()
