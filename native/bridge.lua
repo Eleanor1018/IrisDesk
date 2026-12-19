@@ -20,6 +20,7 @@ target("iris_native")
         add_syslinks("Wtsapi32", "d3d11", "dxgi", "Shell32", "Advapi32", "Dnsapi", "Shlwapi",
             "Crypt32", "ws2_32", "User32", "Strmiids", "Mfuuid", "Mfplat", "Mf", "Secur32", "Bcrypt")
     else
-        add_syslinks("xcb", "systemd", "dl")
+        add_sysincludedirs("/usr/include/pipewire-0.3", "/usr/include/spa-0.2")
+        add_syslinks("xcb", "systemd", "pipewire-0.3", "dl")
     end
 target_end()

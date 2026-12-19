@@ -247,7 +247,7 @@ extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
     if (!frame || fps < 1 || fps > 144)
       return nullptr;
     if (iris_capture_view_only())
-      return nullptr;
+      return start_wayland(fps, frame, user).release();
     auto capture = std::make_unique<X11>();
     if (!capture->start(fps, frame, user))
       return nullptr;
