@@ -1,7 +1,10 @@
 //! The invitation key is unique to one connection. Authentication binds the role,
 //! message lane and version to the payload, even across signaling retries.
+#![forbid(unsafe_code)]
+mod identity;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use hmac::{Hmac, Mac};
+pub use identity::{valid_peer_id, DeviceKey, Proof};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::VecDeque;
@@ -23,11 +26,17 @@ pub enum Message {
         clipboard: bool,
         // A visual comparison only. The wire authenticates this entire request.
         check: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<[u8; 32]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<Proof>,
     },
     Grant {
         control: bool,
         clipboard: bool,
         screen: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<Proof>,
     },
     Presented(u64),
     Input(u64, Action),
@@ -36,7 +45,28 @@ pub enum Message {
     Bye,
 }
 
+impl Message {
+    pub fn request(mac: bool, clipboard: bool, check: u32) -> Self {
+        Self::Request {
+            mac,
+            clipboard,
+            check,
+            nonce: None,
+            proof: None,
+        }
+    }
+    pub fn grant(control: bool, clipboard: bool, screen: u64) -> Self {
+        Self::Grant {
+            control,
+            clipboard,
+            screen,
+            proof: None,
+        }
+    }
+}
+
 pub struct Wire {
+    identity: identity::Identity,
     host: bool,
     key: [u8; 32],
     tx: [u64; 2],
@@ -49,6 +79,7 @@ const INVALID: &str = "会话校验失败，请重新发起邀请";
 impl Wire {
     pub fn new(host: bool, key: [u8; 32]) -> Self {
         Self {
+            identity: Default::default(),
             host,
             key,
             tx: [0; 2],
@@ -72,11 +103,12 @@ impl Wire {
         h.update(body);
         h
     }
-    pub fn enqueue(&mut self, message: Message) -> Result<(), String> {
+    pub fn enqueue(&mut self, mut message: Message) -> Result<(), String> {
         let fast = matches!(message, Message::Input(_, Action::Move(..)));
         if self.reliable.len() >= 256 {
             return Err("控制通道阻塞，已停止会话".into());
         }
+        self.sign_handshake(&mut message)?;
         let i = fast as usize;
         self.tx[i] += 1;
         let mut packet = self.tx[i].to_be_bytes().to_vec();
@@ -139,6 +171,7 @@ impl Wire {
         if matches!(msg, Message::Input(_, Action::Move(..))) != fast {
             return Err(INVALID.into());
         }
+        self.verify_handshake(&msg)?;
         self.rx[index] = seq;
         Ok(Some(msg))
     }

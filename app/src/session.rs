@@ -154,11 +154,11 @@ impl Session {
                     if !self.options.host() {
                         let check = rand::random_range(0..1_000_000u32);
                         self.status.lock().unwrap().show_check(check)?;
-                        self.transport.send(Message::Request {
-                            mac: cfg!(target_os = "macos"),
-                            clipboard: self.options.clipboard,
+                        self.transport.send(Message::request(
+                            cfg!(target_os = "macos"),
+                            self.options.clipboard,
                             check,
-                        })?;
+                        ))?;
                         self.step = Step::Requested;
                     }
                 }
@@ -253,6 +253,7 @@ impl Session {
                 mac,
                 clipboard,
                 check,
+                ..
             } if host && self.step == Step::Connecting => {
                 self.step = Step::Approving;
                 self.remote_mac = mac;
@@ -263,6 +264,7 @@ impl Session {
                 control,
                 clipboard,
                 screen,
+                ..
             } if !host && self.step == Step::Requested => {
                 if clipboard && !self.options.clipboard {
                     return Err(UNEXPECTED.into());
@@ -335,11 +337,11 @@ impl Session {
             if self.step == Step::Starting {
                 self.dimensions = dims;
                 self.screen = rand::random();
-                self.transport.send(Message::Grant {
-                    screen: self.screen,
-                    control: self.control,
-                    clipboard: self.share_clipboard,
-                })?;
+                self.transport.send(Message::grant(
+                    self.control,
+                    self.share_clipboard,
+                    self.screen,
+                ))?;
                 self.phase(Phase::Connecting, "正在共享主屏幕，等待对方显示首帧");
                 self.step = Step::Granted;
             }

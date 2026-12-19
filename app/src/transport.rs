@@ -374,11 +374,7 @@ mod tests {
                         } => {
                             assert!(!authorized);
                             t.peer.text_quality(&t.remote)?;
-                            t.send(Message::Grant {
-                                control: false,
-                                clipboard: false,
-                                screen: 42,
-                            })?;
+                            t.send(Message::grant(false, false, 42))?;
                             authorized = true;
                         }
                         Message::Presented(42) if authorized => return Ok(()),
@@ -424,6 +420,7 @@ mod tests {
                     control: false,
                     clipboard: false,
                     screen: 42,
+                    ..
                 } = msg
                 {
                     t.peer.accept_frames(&t.remote);
@@ -432,11 +429,7 @@ mod tests {
                 }
             }
             if t.ready() && !requested {
-                t.send(Message::Request {
-                    mac: true,
-                    clipboard: false,
-                    check: 123456,
-                })?;
+                t.send(Message::request(true, false, 123456))?;
                 requested = true;
             }
             if !shown {
