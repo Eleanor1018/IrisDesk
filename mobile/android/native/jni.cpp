@@ -9,13 +9,44 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 
 #include "iris_mobile.h"
 
 namespace {
+// The Rust frame is borrowed only until the callback returns. Keep one
+// session-local NV12 frame so a replacement Surface can draw a static desktop.
+struct Frame {
+  std::unique_ptr<uint8_t[]> bytes;
+  int width = 0;
+  int height = 0;
+
+  bool replace(const uint8_t *nv12, int w, int h) {
+    if (!nv12 || w < 2 || h < 2 || w > 16384 || h > 16384 ||
+        (w | h) % 2 != 0 || w * h > 40000000)
+      return false;
+    const size_t size = static_cast<size_t>(w) * h * 3 / 2;
+    if (w != width || h != height) {
+      bytes.reset(new (std::nothrow) uint8_t[size]);
+      if (!bytes)
+        return false;
+      width = w;
+      height = h;
+    }
+    std::memcpy(bytes.get(), nv12, size);
+    return true;
+  }
+};
+
+struct Viewer {
+  IrisMobile *core = nullptr;
+  Frame frame;
+};
+
+Viewer *viewer(jlong handle) { return reinterpret_cast<Viewer *>(handle); }
 IrisMobile *client(jlong handle) {
-  return reinterpret_cast<IrisMobile *>(handle);
+  return handle ? viewer(handle)->core : nullptr;
 }
 
 // Java strings use modified UTF-8 in JNI. Accept explicit UTF-8 bytes so
@@ -34,8 +65,7 @@ struct Utf8 {
   }
 };
 
-// A target never owns a borrowed MiniRTC frame. The single conversion writes
-// into the producer buffer synchronously within iris_mobile_frame.
+// Surfaces may be destroyed and recreated without ending a session.
 struct Target {
   ANativeWindow *window;
   int width = 0;
@@ -44,10 +74,9 @@ struct Target {
 
   ~Target() { ANativeWindow_release(window); }
 
-  bool present(const uint8_t *nv12, int w, int h) {
-    if (!nv12 || w < 2 || h < 2 || w > 16384 || h > 16384 ||
-        (w | h) % 2 != 0 || w * h > 40000000)
-      return false;
+  bool present(const Frame &frame) {
+    const uint8_t *nv12 = frame.bytes.get();
+    const int w = frame.width, h = frame.height;
     if (width != w || height != h) {
       if (ANativeWindow_setBuffersGeometry(window, w, h, WINDOW_FORMAT_RGBA_8888))
         return false;
@@ -85,8 +114,11 @@ Java_app_irisdesk_mobile_Native_open(JNIEnv *env, jobject, jbyteArray roots,
       !code.read(env, invitation) || !pem.bytes[0] ||
       setenv("SSL_CERT_FILE", pem.bytes, 1) != 0)
     return 0;
-  return reinterpret_cast<jlong>(
-      iris_mobile_open(address.bytes, code.bytes, "", hardware, relay));
+  std::unique_ptr<Viewer> session(new (std::nothrow) Viewer);
+  if (!session)
+    return 0;
+  session->core = iris_mobile_open(address.bytes, code.bytes, "", hardware, relay);
+  return session->core ? reinterpret_cast<jlong>(session.release()) : 0;
 }
 
 JNIEXPORT jint JNICALL
@@ -122,20 +154,27 @@ JNIEXPORT jlong JNICALL
 Java_app_irisdesk_mobile_Native_render(JNIEnv *, jobject, jlong handle,
                                       jlong window) {
   auto *target = reinterpret_cast<Target *>(window);
-  if (!target)
+  if (!target || !handle)
     return -1;
-  target->posted = false;
-  int result = iris_mobile_frame(
+  auto &frame = viewer(handle)->frame;
+  struct Update {
+    Frame &frame;
+    bool valid = false;
+  } update{frame};
+  const int result = iris_mobile_frame(
       client(handle),
       [](void *context, const uint8_t *nv12, int w, int h) {
-        auto &screen = *static_cast<Target *>(context);
-        screen.posted = screen.present(nv12, w, h);
+        auto &update = *static_cast<Update *>(context);
+        update.valid = update.frame.replace(nv12, w, h);
       },
-      target);
-  if (result <= 0)
-    return result;
-  if (!target->posted)
+      &update);
+  if (result < 0 || (result > 0 && !update.valid))
     return -1;
+  if (result == 0 && (target->posted || !frame.bytes))
+    return 0;
+  if (!target->present(frame))
+    return -1;
+  target->posted = true;
   return (static_cast<jlong>(target->width) << 32) | target->height;
 }
 
@@ -153,7 +192,11 @@ Java_app_irisdesk_mobile_Native_input(JNIEnv *env, jobject, jlong handle,
 
 JNIEXPORT void JNICALL
 Java_app_irisdesk_mobile_Native_close(JNIEnv *, jobject, jlong handle) {
-  iris_mobile_stop(client(handle));
-  iris_mobile_close(client(handle));
+  if (auto *session = viewer(handle)) {
+    auto *core = session->core;
+    iris_mobile_stop(core);
+    delete session;
+    iris_mobile_close(core);
+  }
 }
 } // extern "C"
