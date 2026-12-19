@@ -33,7 +33,6 @@ export function useBackendStatus() {
 
   const mountedRef = useRef<boolean>(true);
   const inFlightRef = useRef<boolean>(false);
-  const timerRef = useRef<number | null>(null);
 
   const pollOnce = useCallback(async () => {
     if (!isDesktop || inFlightRef.current) return;
@@ -62,26 +61,13 @@ export function useBackendStatus() {
       };
     }
 
-    const scheduleNext = () => {
-      if (!mountedRef.current) return;
-      timerRef.current = window.setTimeout(() => {
-        void runCycle();
-      }, POLL_INTERVAL_MS);
-    };
-
-    const runCycle = async () => {
-      await pollOnce();
-      scheduleNext();
-    };
-
-    void runCycle();
-
+    // StrictMode mounts twice in development. Each effect owns exactly one
+    // timer, and pollOnce also prevents overlap on slow status calls.
+    void pollOnce();
+    const timer = window.setInterval(() => void pollOnce(), POLL_INTERVAL_MS);
     return () => {
       mountedRef.current = false;
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
+      window.clearInterval(timer);
     };
   }, [isDesktop, pollOnce]);
 
@@ -121,8 +107,8 @@ export function useBackendStatus() {
   );
 
   const approve = useCallback(
-    (control: boolean, clipboard: boolean) =>
-      runCommand('approve', () => approveConnection(control, clipboard)),
+    (approvalId: string, control: boolean, clipboard: boolean) =>
+      runCommand('approve', () => approveConnection(approvalId, control, clipboard)),
     [runCommand],
   );
 

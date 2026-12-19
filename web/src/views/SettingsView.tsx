@@ -15,8 +15,8 @@ interface SettingsViewProps {
 }
 
 const QUALITY_OPTIONS: readonly SegmentedOption<QualityMode>[] = [
-  { value: 'text', label: '文字清晰 (text)' },
-  { value: 'smooth', label: '流畅优先 (smooth)' },
+  { value: 'text', label: '文字清晰' },
+  { value: 'smooth', label: '流畅优先' },
 ];
 
 const THEME_OPTIONS: readonly SegmentedOption<ThemePreference>[] = [
@@ -38,7 +38,7 @@ export function SettingsView({
       {activeSession ? (
         <InlineNotice
           tone="info"
-          message="当前已有远程会话运行中；修改后的画面与传输参数将在下一次发起共享或连接时生效。"
+          message="画面和传输设置将在下次连接时生效。"
         />
       ) : null}
 
@@ -46,43 +46,43 @@ export function SettingsView({
         <section className="m3-card">
           <div className="section-head">
             <div>
-              <h1 className="section-title">画面与传输参数</h1>
-              <p className="section-sub">发起共享或远端控制时传递给核心会话引擎</p>
+              <h1 className="section-title">画面与传输</h1>
+              <p className="section-sub">根据网络和使用场景选择画质。</p>
             </div>
             <Sliders size={18} color="var(--md-primary)" aria-hidden="true" />
           </div>
 
           <div className="page-stack">
             <div className="field">
-              <span className="field__label">画面编码偏好</span>
+              <span className="field__label">画质偏好</span>
               <SegmentedControl
-                ariaLabel="画面编码偏好"
+                ariaLabel="画质偏好"
                 options={QUALITY_OPTIONS}
                 value={preferences.quality}
                 onChange={(quality) => onUpdatePreferences({ quality })}
               />
               <span className="field__hint">
-                「文字清晰」适合文档与代码界面；「流畅优先」适合高动态画面。
+                阅读和编程优先保留分辨率，动态画面优先保留帧率。
               </span>
             </div>
 
             <Switch
-              label="启用硬件编解码加速"
-              description="优先调用 GPU / 系统媒体引擎降低 CPU 占用（hardware）"
+              label="优先尝试硬件编解码"
+              description="实际使用的编解码器可在「状态诊断」查看。"
               checked={preferences.hardware}
               onChange={(hardware) => onUpdatePreferences({ hardware })}
             />
 
             <Switch
-              label="允许中继回退"
-              description="点对点直连受阻时自动通过 WSS 服务器转发（relay）"
-              checked={preferences.relay}
-              onChange={(relay) => onUpdatePreferences({ relay })}
+              label="强制 TURN 中继"
+              description="仅用于外网诊断。关闭时优先直连，必要时自动尝试中继。"
+              checked={preferences.forceTurn}
+              onChange={(forceTurn) => onUpdatePreferences({ forceTurn })}
             />
 
             <Switch
-              label="像素点对点对齐"
-              description="禁用缩放插值以保持原始像素锐利度（pixelPerfect）"
+              label="优先整数倍缩放"
+              description="窗口足够大时按整数倍显示，否则缩小以适应窗口。"
               checked={preferences.pixelPerfect}
               onChange={(pixelPerfect) => onUpdatePreferences({ pixelPerfect })}
             />
@@ -92,8 +92,8 @@ export function SettingsView({
         <section className="m3-card" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="section-head" style={{ marginBottom: 0 }}>
             <div>
-              <h2 className="section-title">外观与安全策略</h2>
-              <p className="section-sub">自定义 IrisDesk Material Design 3 主题模式</p>
+              <h2 className="section-title">外观与授权</h2>
+              <p className="section-sub">主题更改立即生效。</p>
             </div>
           </div>
 
@@ -107,16 +107,16 @@ export function SettingsView({
               tone="blue"
             />
             <span className="field__hint">
-              浅色采用 #fef7ff 鸢尾浅紫底色与柔和花瓣光晕；深色适配低光桌面环境。
+              选择「跟随系统」后，界面会随系统切换明暗。
             </span>
           </div>
 
           <div className="inline-notice inline-notice--info" role="note">
             <ShieldCheck size={16} className="inline-notice__icon" aria-hidden="true" />
             <div className="inline-notice__body">
-              <div className="inline-notice__title">不可覆盖的安全默认值</div>
+              <div className="inline-notice__title">每次单独确认</div>
               <div>
-                为防止误授权，控制端剪贴板请求及共享端审批开关（允许控制 / 允许剪贴板）每次会话始终重置为关闭，不会随偏好保存。
+                共享屏幕时由你决定是否允许键鼠控制。剪贴板同步需要双方同意。
               </div>
             </div>
           </div>
@@ -128,7 +128,7 @@ export function SettingsView({
               onClick={onResetPreferences}
             >
               <RotateCcw size={14} aria-hidden="true" />
-              <span>恢复默认传输参数</span>
+              <span>恢复画面与传输默认值</span>
             </button>
           </div>
         </section>

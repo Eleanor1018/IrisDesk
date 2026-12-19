@@ -10,7 +10,7 @@ const STORAGE_KEY = 'irisdesk.ui.transport';
 export const DEFAULT_TRANSPORT_PREFERENCES: TransportPreferences = {
   quality: 'text',
   hardware: true,
-  relay: true,
+  forceTurn: false,
   pixelPerfect: false,
 };
 
@@ -29,8 +29,8 @@ function readStoredPreferences(): TransportPreferences {
         typeof record.hardware === 'boolean'
           ? record.hardware
           : DEFAULT_TRANSPORT_PREFERENCES.hardware,
-      relay:
-        typeof record.relay === 'boolean' ? record.relay : DEFAULT_TRANSPORT_PREFERENCES.relay,
+      // Legacy 'relay' meant automatic fallback. Forcing TURN requires a new opt-in.
+      forceTurn: record.forceTurn === true,
       pixelPerfect:
         typeof record.pixelPerfect === 'boolean'
           ? record.pixelPerfect

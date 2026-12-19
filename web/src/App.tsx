@@ -28,7 +28,6 @@ export function App() {
   const [viewerServer, setViewerServer] = useState<string>('');
   const [hostMode, setHostMode] = useState<NetworkMode>('lan');
   const [hostServer, setHostServer] = useState<string>('');
-  const [approvalFeedback, setApprovalFeedback] = useState<ActionFeedback | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const inviteInputRef = useRef<HTMLInputElement | null>(null);
@@ -60,12 +59,6 @@ export function App() {
     };
   }, []);
 
-  useEffect(() => {
-    if (backend.status.phase !== 'approval') {
-      setApprovalFeedback(null);
-    }
-  }, [backend.status.phase]);
-
   const handleStopWithToast = useCallback(async () => {
     const res = await backend.stop();
     if (!res.ok) {
@@ -76,13 +69,7 @@ export function App() {
     return null;
   }, [backend, showToast]);
 
-  const { imeMode, isFullscreen, toggleImeMode, toggleFullscreen } = useHotkeys({
-    activeSession,
-    onExitSession: () => {
-      void handleStopWithToast();
-    },
-    onNotify: showToast,
-  });
+  useHotkeys(activeSession && backend.busyAction !== 'stop', handleStopWithToast);
 
   const handleStartViewer = useCallback(
     async (invite: string, server: string, clipboard: boolean) => {
@@ -92,7 +79,7 @@ export function App() {
         server,
         quality: preferences.quality,
         hardware: preferences.hardware,
-        relay: preferences.relay,
+        relay: Boolean(server) && preferences.forceTurn,
         pixelPerfect: preferences.pixelPerfect,
         clipboard,
       });
@@ -109,7 +96,7 @@ export function App() {
         server,
         quality: preferences.quality,
         hardware: preferences.hardware,
-        relay: preferences.relay,
+        relay: Boolean(server) && preferences.forceTurn,
         pixelPerfect: preferences.pixelPerfect,
         clipboard: false,
       });
@@ -118,31 +105,12 @@ export function App() {
     [backend, preferences],
   );
 
-  const handleApprove = useCallback(
-    async (control: boolean, clipboard: boolean) => {
-      setApprovalFeedback(null);
-      const res = await backend.approve(control, clipboard);
-      if (!res.ok) {
-        setApprovalFeedback(toFeedback(res));
-      }
-    },
-    [backend],
-  );
-
-  const handleRefuse = useCallback(async () => {
-    setApprovalFeedback(null);
-    const res = await backend.stop();
-    if (!res.ok) {
-      setApprovalFeedback(toFeedback(res));
-    }
-  }, [backend]);
-
   const handleUseForViewer = useCallback(
     (endpoint: string) => {
       setViewerMode('custom');
       setViewerServer(endpoint);
       setActiveTab('home');
-      showToast('已填入控制端 WSS 地址，请输入新的一次性邀请码。');
+      showToast('已填入信令地址，请粘贴对方的邀请。');
       window.setTimeout(() => {
         inviteInputRef.current?.focus();
       }, 40);
@@ -155,7 +123,7 @@ export function App() {
       setHostMode('custom');
       setHostServer(endpoint);
       setActiveTab('home');
-      showToast('已填入共享端 WSS 地址。');
+      showToast('已填入共享端的信令地址。');
     },
     [showToast],
   );
@@ -239,13 +207,7 @@ export function App() {
             isDesktop={backend.isDesktop}
             lastSyncedAt={backend.lastSyncedAt}
             pollError={backend.pollError}
-            imeMode={imeMode}
-            isFullscreen={isFullscreen}
-            stopping={backend.busyAction === 'stop'}
             onRefresh={() => void backend.refreshNow()}
-            onToggleIme={toggleImeMode}
-            onToggleFullscreen={() => void toggleFullscreen()}
-            onStopSession={() => void handleStopWithToast()}
           />
         ) : null}
 
@@ -266,29 +228,29 @@ export function App() {
 
       <footer className="hotkey-footer" aria-label="快捷键提示">
         <div className="hotkey-footer__group">
+          <span>远程窗口</span>
           <span className="hotkey-pill">
-            <span className="kbd">F8</span>
-            <span>输入法（{imeMode === 'local' ? '本地' : '远端直通'}）</span>
+            <kbd className="kbd">F8</kbd> 切换输入法
           </span>
           <span className="hotkey-pill">
-            <span className="kbd">F11</span>
-            <span>全屏切换</span>
-          </span>
-          <span className="hotkey-pill">
-            <span className="kbd">F12</span>
-            <span>退出会话</span>
+            <kbd className="kbd">F11</kbd> 切换全屏
           </span>
         </div>
-        <span>IrisDesk · 无外网依赖 · 一次性会话授权</span>
+        <span className="hotkey-pill">
+          管理窗口或远程窗口 <kbd className="kbd">F12</kbd> 结束会话
+        </span>
       </footer>
 
-      {backend.status.phase === 'approval' ? (
+      {backend.status.phase === 'approval' && backend.status.role === 'host' ? (
         <ApprovalModal
+          key={backend.status.approvalId}
           status={backend.status}
           busyAction={backend.busyAction}
-          feedback={approvalFeedback}
-          onApprove={(control, clipboard) => void handleApprove(control, clipboard)}
-          onRefuse={() => void handleRefuse()}
+          pollError={backend.pollError}
+          onApprove={async (id, control, clipboard) =>
+            toFeedback(await backend.approve(id, control, clipboard))
+          }
+          onRefuse={async () => toFeedback(await backend.stop())}
         />
       ) : null}
 

@@ -56,7 +56,7 @@ export function DevicesView({
     setEndpoint('');
     setFeedback({
       tone: 'success',
-      message: `已保存常用地址「${nameCheck.value}」。填入地址后仍需新的一次性邀请码方可连接。`,
+      message: `已保存「${nameCheck.value}」。`,
     });
   };
 
@@ -73,14 +73,14 @@ export function DevicesView({
       <section className="m3-card">
         <div className="section-head">
           <div>
-            <h1 className="section-title">新增常用 WSS 地址</h1>
+            <h1 className="section-title">添加信令服务器</h1>
             <p className="section-sub">
-              仅保存「备注名称」与「wss:// 服务器地址」，绝不存储任何邀请码、密码或会话密钥。
+              保存备注和 WSS 信令地址，方便下次外网连接。
             </p>
           </div>
           <span className="meta-chip">
             <ShieldCheck size={12} aria-hidden="true" />
-            不含凭据
+            本机地址簿
           </span>
         </div>
 
@@ -97,7 +97,7 @@ export function DevicesView({
                   className="input-group__control"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="例如：工作室中继节点"
+                  placeholder="工作室"
                   maxLength={40}
                   autoComplete="off"
                 />
@@ -106,7 +106,7 @@ export function DevicesView({
 
             <div className="field">
               <label htmlFor="device-endpoint-input" className="field__label">
-                WSS 服务器地址
+                WSS 信令地址
               </label>
               <div className="input-group">
                 <input
@@ -115,7 +115,7 @@ export function DevicesView({
                   className="input-group__control input-group__control--mono"
                   value={endpoint}
                   onChange={(e) => setEndpoint(e.target.value)}
-                  placeholder="wss://relay.example.com"
+                  placeholder="wss://signal.example.com"
                   autoComplete="off"
                   spellCheck={false}
                 />
@@ -147,7 +147,7 @@ export function DevicesView({
           <div>
             <h2 className="section-title">已保存的地址簿（{devices.length}）</h2>
             <p className="section-sub">
-              点击下方按钮仅将 WSS 服务器地址填入主页表单；每次发起远程控制仍必须向对方索取新的一次性邀请码。
+              选定地址后，仍需对方提供新的邀请码。
             </p>
           </div>
         </div>
@@ -155,8 +155,8 @@ export function DevicesView({
         {devices.length === 0 ? (
           <div className="empty-state">
             <Bookmark size={26} color="var(--md-primary)" aria-hidden="true" />
-            <strong>暂无已保存的 WSS 地址</strong>
-            <span>可在上方添加常用的自建 WSS 中继服务器，方便在连接或共享时快速填入。</span>
+            <strong>还没有常用地址</strong>
+            <span>外网连接时，双方填写同一个信令地址。</span>
           </div>
         ) : (
           <div className="device-list" role="list">

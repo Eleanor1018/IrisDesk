@@ -25,12 +25,12 @@ export function ActiveSessionBar({
   const title = isStreaming
     ? isHost
       ? '正在共享本机屏幕'
-      : '正在控制远端桌面'
+      : '已连接远程桌面'
     : `${isHost ? '本机共享' : '远端连接'} · ${getPhaseLabel(status.phase)}`;
 
   const details = [
-    status.peer ? `对端：${status.peer}` : null,
-    status.route ? `路由：${status.route}` : null,
+    status.peer ? `对方 ${status.peer}` : null,
+    status.route ? `路径 ${status.route}` : null,
     status.fps > 0 ? `${status.fps} FPS` : null,
     status.rtt > 0 ? `${status.rtt} ms` : null,
   ]
@@ -47,7 +47,7 @@ export function ActiveSessionBar({
         <div className="active-bar__meta">
           <span className="active-bar__title">{title}</span>
           <span className="active-bar__sub">
-            {details || status.message || '会话处于活动状态，按 F12 可随时结束。'}
+            {details || status.message || '在此窗口按 F12 结束会话。'}
           </span>
         </div>
       </div>

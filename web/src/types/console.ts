@@ -8,12 +8,10 @@ export type ResolvedTheme = 'light' | 'dark';
 
 export type NetworkMode = 'lan' | 'custom';
 
-export type ImeMode = 'local' | 'remote';
-
 export interface TransportPreferences {
   quality: QualityMode;
   hardware: boolean;
-  relay: boolean;
+  forceTurn: boolean;
   pixelPerfect: boolean;
 }
 

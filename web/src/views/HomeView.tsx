@@ -11,7 +11,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { type FormEvent, type RefObject, useState } from 'react';
+import { type FormEvent, type RefObject, useRef, useState } from 'react';
 import type { Status } from '../api/backend';
 import type { ActionFeedback, NetworkMode, TransportPreferences } from '../types/console';
 import { readClipboardText } from '../utils/clipboard';
@@ -48,7 +48,7 @@ interface HomeViewProps {
 
 const NETWORK_OPTIONS: readonly SegmentedOption<NetworkMode>[] = [
   { value: 'lan', label: '局域网直连', icon: <Wifi size={14} aria-hidden="true" /> },
-  { value: 'custom', label: '自定义 WSS', icon: <Globe size={14} aria-hidden="true" /> },
+  { value: 'custom', label: '外网连接', icon: <Globe size={14} aria-hidden="true" /> },
 ];
 
 export function HomeView({
@@ -71,7 +71,13 @@ export function HomeView({
   onOpenDevices,
 }: HomeViewProps) {
   // Single-use invitation stays in transient component memory only — never persisted.
-  const [invite, setInvite] = useState<string>('');
+  const [invite, setInvite] = useState('');
+  const pasteAttempt = useRef(0);
+  const resetViewer = () => {
+    ++pasteAttempt.current;
+    setInvite('');
+    setViewerClipboard(false);
+  };
   const [viewerClipboard, setViewerClipboard] = useState<boolean>(false);
   const [viewerFeedback, setViewerFeedback] = useState<ActionFeedback | null>(null);
   const [hostFeedback, setHostFeedback] = useState<ActionFeedback | null>(null);
@@ -80,12 +86,19 @@ export function HomeView({
   const active = isSessionActive(status.phase);
 
   const handlePasteInvite = async () => {
+    const attempt = ++pasteAttempt.current;
     const res = await readClipboardText();
+    if (attempt !== pasteAttempt.current || !inviteInputRef.current) return;
     if (!res.ok) {
       setViewerFeedback({ tone: 'warning', message: res.error });
       return;
     }
-    setInvite(res.text);
+    const checked = validateInviteCode(res.text);
+    if (!checked.ok) {
+      setViewerFeedback({ tone: 'warning', message: checked.error });
+      return;
+    }
+    setInvite(checked.value);
     setViewerFeedback(null);
     inviteInputRef.current?.focus();
   };
@@ -110,11 +123,12 @@ export function HomeView({
       server = endpointCheck.value;
     }
 
+    ++pasteAttempt.current;
     const resultFeedback = await onStartViewer(inviteCheck.value, server, viewerClipboard);
     if (resultFeedback) {
       setViewerFeedback(resultFeedback);
     } else {
-      setInvite('');
+      resetViewer();
     }
   };
 
@@ -135,6 +149,8 @@ export function HomeView({
     const resultFeedback = await onStartHost(server);
     if (resultFeedback) {
       setHostFeedback(resultFeedback);
+    } else {
+      resetViewer();
     }
   };
 
@@ -153,21 +169,22 @@ export function HomeView({
         <div className="hero-card__copy">
           <span className="hero-eyebrow">
             <Lock size={12} aria-hidden="true" />
-            <span>一次性邀请码 · 本机明示授权</span>
+            <span>一次性邀请 · 本机确认</span>
           </span>
-          <h1 className="hero-title">清晰轻盈的远程桌面协作</h1>
+          <h1 className="hero-title">连接另一台电脑</h1>
           <p className="hero-desc">
-            支持局域网直连或自定义 WSS 中继。邀请码仅本次会话有效，绝不持久化；受控端默认关闭键鼠控制与剪贴板。
+            局域网可直连。外网连接时，双方填写相同的 WSS 信令地址。
           </p>
           <div className="hero-pills">
             <span className="meta-chip">
-              画质：{preferences.quality === 'text' ? '文字清晰' : '流畅优先'}
+              画质偏好 · {preferences.quality === 'text' ? '文字清晰' : '流畅优先'}
             </span>
             <span className="meta-chip">
-              硬件加速：{preferences.hardware ? '开启' : '关闭'}
+              {preferences.hardware ? '优先尝试硬件加速' : '软件编解码'}
             </span>
+            {preferences.forceTurn ? <span className="meta-chip">外网强制 TURN 中继</span> : null}
             {!isDesktop ? (
-              <span className="meta-chip">当前为浏览器静态预览</span>
+              <span className="meta-chip">浏览器预览</span>
             ) : null}
           </div>
         </div>
@@ -180,8 +197,8 @@ export function HomeView({
           <div className="session-stage__head">
             <InlineNotice
               tone="error"
-              title="上次会话发生异常"
-              message={status.message || '远程核心返回错误状态，请重置或重新发起会话。'}
+              title="连接中断"
+              message={status.message || '请检查网络和系统权限后重试。'}
             />
             <button
               type="button"
@@ -213,8 +230,8 @@ export function HomeView({
                 <Monitor size={20} aria-hidden="true" />
               </div>
               <div>
-                <h2 className="card-title">控制远端设备</h2>
-                <p className="card-subtitle">输入对方生成的一次性邀请码发起远程连接</p>
+                <h2 className="card-title">连接远程桌面</h2>
+                <p className="card-subtitle">对方允许后，才能操作键盘和鼠标。</p>
               </div>
             </div>
 
@@ -224,7 +241,7 @@ export function HomeView({
                   <label htmlFor="viewer-invite-input" className="field__label">
                     一次性邀请码
                   </label>
-                  <span className="field__hint">每次连接均需重新获取</span>
+                  <span className="field__hint">单次有效</span>
                 </div>
                 <div className="input-group">
                   <input
@@ -233,7 +250,10 @@ export function HomeView({
                     type="text"
                     className="input-group__control input-group__control--mono"
                     value={invite}
+                    disabled={busyAction !== null}
+                    autoCapitalize="off"
                     onChange={(e) => {
+                      ++pasteAttempt.current;
                       setInvite(e.target.value);
                       if (viewerFeedback) setViewerFeedback(null);
                     }}
@@ -246,7 +266,11 @@ export function HomeView({
                     <button
                       type="button"
                       className="btn btn--ghost btn--sm"
-                      onClick={() => setInvite('')}
+                      disabled={busyAction !== null}
+                      onClick={() => {
+                        ++pasteAttempt.current;
+                        setInvite('');
+                      }}
                       aria-label="清空邀请码"
                     >
                       <X size={14} />
@@ -255,6 +279,7 @@ export function HomeView({
                   <button
                     type="button"
                     className="btn btn--outlined btn--sm"
+                    disabled={busyAction !== null}
                     onClick={() => void handlePasteInvite()}
                   >
                     <ClipboardPaste size={13} aria-hidden="true" />
@@ -264,9 +289,9 @@ export function HomeView({
               </div>
 
               <div className="field">
-                <span className="field__label">连接通道</span>
+                <span className="field__label">连接方式</span>
                 <SegmentedControl
-                  ariaLabel="控制端连接通道"
+                  ariaLabel="控制端连接方式"
                   options={NETWORK_OPTIONS}
                   value={viewerMode}
                   onChange={(mode) => {
@@ -281,7 +306,7 @@ export function HomeView({
                 <div className="field">
                   <div className="field__label-row">
                     <label htmlFor="viewer-server-input" className="field__label">
-                      WSS 服务器地址
+                      WSS 信令地址
                     </label>
                     <button
                       type="button"
@@ -301,14 +326,14 @@ export function HomeView({
                         onViewerServerChange(e.target.value);
                         if (viewerFeedback) setViewerFeedback(null);
                       }}
-                      placeholder="wss://relay.example.com"
+                      placeholder="wss://signal.example.com"
                       autoComplete="off"
                       spellCheck={false}
                     />
                   </div>
                   {status.devices.length > 0 ? (
                     <div className="quick-chips" aria-label="快速填入常用地址">
-                      <span className="quick-chips__label">常用：</span>
+                      <span className="quick-chips__label">常用</span>
                       {status.devices.map((device) => (
                         <button
                           key={device.name}
@@ -332,9 +357,10 @@ export function HomeView({
               ) : null}
 
               <Switch
-                label="请求剪贴板同步"
-                description="默认关闭；最终仍需受控端批准后生效"
+                label="申请同步剪贴板文本"
+                description="需双方同意，同步新复制的文本。"
                 checked={viewerClipboard}
+                disabled={busyAction !== null}
                 onChange={setViewerClipboard}
               />
             </div>
@@ -353,7 +379,7 @@ export function HomeView({
                 className="btn btn--secondary btn--lg btn--full"
                 disabled={busyAction !== null}
               >
-                <span>{busyAction === 'start:viewer' ? '正在发起连接…' : '连接远端桌面'}</span>
+                <span>{busyAction === 'start:viewer' ? '正在连接…' : '请求连接'}</span>
                 <ArrowRight size={16} aria-hidden="true" />
               </button>
             </div>
@@ -367,13 +393,13 @@ export function HomeView({
               </div>
               <div>
                 <h2 className="card-title">共享本机屏幕</h2>
-                <p className="card-subtitle">生成一次性邀请码，经本机审批后再建立会话</p>
+                <p className="card-subtitle">生成邀请码并发给你信任的人。</p>
               </div>
             </div>
 
             <div className="action-card__body">
               <div className="field">
-                <span className="field__label">共享网络方式</span>
+                <span className="field__label">连接方式</span>
                 <SegmentedControl
                   ariaLabel="共享端网络方式"
                   options={NETWORK_OPTIONS}
@@ -390,7 +416,7 @@ export function HomeView({
                 <div className="field">
                   <div className="field__label-row">
                     <label htmlFor="host-server-input" className="field__label">
-                      自定义 WSS 服务器
+                      WSS 信令地址
                     </label>
                     <button
                       type="button"
@@ -410,14 +436,14 @@ export function HomeView({
                         onHostServerChange(e.target.value);
                         if (hostFeedback) setHostFeedback(null);
                       }}
-                      placeholder="wss://relay.example.com"
+                      placeholder="wss://signal.example.com"
                       autoComplete="off"
                       spellCheck={false}
                     />
                   </div>
                   {status.devices.length > 0 ? (
                     <div className="quick-chips" aria-label="快速填入常用地址">
-                      <span className="quick-chips__label">常用：</span>
+                      <span className="quick-chips__label">常用</span>
                       {status.devices.map((device) => (
                         <button
                           key={device.name}
@@ -442,16 +468,16 @@ export function HomeView({
                 <div className="inline-notice inline-notice--info" role="note">
                   <Wifi size={16} className="inline-notice__icon" aria-hidden="true" />
                   <div className="inline-notice__body">
-                    局域网模式下直接在本机监听，无需外部中继服务器，适合同一内网内的低延迟协助。
+                    两台电脑需要连接到同一个局域网。
                   </div>
                 </div>
               )}
 
               <div className="switch-row">
                 <div className="switch-row__text">
-                  <span className="switch-row__title">零信任接入保护已就绪</span>
+                  <span className="switch-row__title">由你决定是否允许控制</span>
                   <span className="switch-row__desc">
-                    对方连接时将弹出醒目审批卡片，键鼠控制与剪贴板均默认关闭，共享期间可随时一键停止。
+                    收到请求后，你可以只共享画面，或允许对方操作键盘和鼠标。
                   </span>
                 </div>
                 <ShieldCheck size={20} color="var(--md-primary)" aria-hidden="true" />
@@ -473,7 +499,7 @@ export function HomeView({
                 disabled={busyAction !== null}
               >
                 <Share2 size={16} aria-hidden="true" />
-                <span>{busyAction === 'start:host' ? '正在生成邀请码…' : '生成一次性邀请码并共享'}</span>
+                <span>{busyAction === 'start:host' ? '正在生成邀请码…' : '生成一次性邀请码'}</span>
               </button>
             </div>
           </form>

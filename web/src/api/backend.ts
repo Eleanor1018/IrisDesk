@@ -22,6 +22,8 @@ export interface SavedDevice {
 
 export interface Status {
   phase: Phase;
+  approvalId: string;
+  clipboardRequested: boolean;
   role: Role;
   invite: string;
   peer: string;
@@ -50,6 +52,8 @@ export interface StartOptions {
 
 export const INITIAL_IDLE_STATUS: Status = {
   phase: 'idle',
+  approvalId: '',
+  clipboardRequested: false,
   role: null,
   invite: '',
   peer: '',
@@ -64,7 +68,7 @@ export const INITIAL_IDLE_STATUS: Status = {
 };
 
 export const PREVIEW_ACTION_MESSAGE =
-  '当前处于浏览器静态预览模式，未连接到 IrisDesk 桌面端内核，无法执行此操作。请在 Tauri 桌面应用中启动后使用完整功能。';
+  '请在 IrisDesk 桌面应用中执行此操作。';
 
 export class PreviewModeError extends Error {
   constructor(message = PREVIEW_ACTION_MESSAGE) {
@@ -115,6 +119,8 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
   return {
     phase,
     role,
+    approvalId: typeof raw.approvalId === 'string' ? raw.approvalId : '',
+    clipboardRequested: raw.clipboardRequested === true,
     invite: typeof raw.invite === 'string' ? raw.invite : '',
     peer: typeof raw.peer === 'string' ? raw.peer : '',
     message: typeof raw.message === 'string' ? raw.message : '',
@@ -132,7 +138,7 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
  * Formats an error for UI display while stripping any sensitive single-use invite token.
  */
 export function formatBackendError(error: unknown, sensitiveSecret?: string): string {
-  let raw = '后端调用失败，请检查服务状态后重试。';
+  let raw = '操作失败，请稍后重试。';
   if (error instanceof Error && error.message.trim()) {
     raw = error.message.trim();
   } else if (typeof error === 'string' && error.trim()) {
@@ -173,9 +179,10 @@ export async function startSession(options: StartOptions): Promise<void> {
   await invoke<void>('start', { options });
 }
 
-export async function approveConnection(control: boolean, clipboard: boolean): Promise<void> {
+export async function approveConnection(approvalId: string, control: boolean, clipboard: boolean): Promise<void> {
   assertDesktop();
-  await invoke<void>('approve', { control, clipboard });
+  if (!approvalId.trim()) throw new Error('请求已失效，请让对方重新连接。');
+  await invoke<void>('approve', { approvalId, control, clipboard });
 }
 
 export async function stopSession(): Promise<void> {

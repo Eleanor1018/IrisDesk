@@ -36,6 +36,7 @@ export function SessionStage({
   onStop,
 }: SessionStageProps) {
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const [masked, setMasked] = useState(false);
 
   useEffect(() => {
@@ -52,9 +53,8 @@ export function SessionStage({
   const handleCopyInvite = async () => {
     if (!status.invite) return;
     const ok = await writeClipboardText(status.invite);
-    if (ok) {
-      setCopied(true);
-    }
+    setCopied(ok);
+    setCopyFailed(!ok);
   };
 
   const displayInvite = masked
@@ -97,18 +97,18 @@ export function SessionStage({
                   ? '正在共享本机屏幕'
                   : '已连接远端桌面'
                 : isWaiting
-                  ? '一次性邀请码已就绪，等待对方接入'
+                  ? '等待对方连接'
                   : `${getRoleLabel(status.role)} · ${getPhaseLabel(status.phase)}`}
             </h2>
             <p className="card-subtitle">
               {status.message ||
                 (isStreaming
                   ? isHost
-                    ? '当前屏幕画面正向授权对端传输，点击右侧大按钮或按 F12 可随时中断。'
-                    : '远端控制窗口已建立，按 F8 切换输入法、F11 全屏、F12 断开。'
+                    ? '对方可以看到本机主屏幕。'
+                    : '请切换到远程窗口查看画面。'
                   : isWaiting
-                    ? '请将下方一次性邀请码发送给对方；对方发起接入时，本机将弹出确认审批。'
-                    : '正在协商安全通道，请稍候…')}
+                    ? '把邀请码发给对方，收到请求后再确认共享。'
+                    : '正在连接…')}
             </p>
           </div>
         </div>
@@ -140,14 +140,17 @@ export function SessionStage({
         </div>
       ) : null}
 
-      {isHost && (isWaiting || status.invite) ? (
+      {isHost && isWaiting ? (
         <div className="field">
           <div className="field__label-row">
-            <span className="field__label">一次性邀请码（仅本次有效，不写入磁盘）</span>
+            <span className="field__label">一次性邀请码</span>
             <span className="field__hint">
-              {status.route ? `当前通道：${status.route}` : '待对端接入'}
+              {status.route ? `连接路径 ${status.route}` : '等待连接'}
             </span>
           </div>
+          {copyFailed ? (
+            <InlineNotice tone="warning" message="复制失败，请选中邀请码后手动复制。" />
+          ) : null}
           <div className="invite-box">
             <span className="invite-box__code" aria-live="polite">
               {displayInvite}
@@ -204,7 +207,7 @@ export function SessionStage({
         <div className="inline-notice inline-notice--success" role="status">
           <ShieldCheck size={16} className="inline-notice__icon" aria-hidden="true" />
           <div className="inline-notice__body">
-            本机屏幕共享处于激活状态。如需收回权限，随时点击上方「停止共享」或按下键盘 F12 即可立即终止。
+            在此窗口按 F12 或点「停止共享」即可结束本次会话。
           </div>
         </div>
       ) : null}
