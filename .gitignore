@@ -13,3 +13,4 @@
 /app/icons/ios/
 /app/icons/Square*
 /app/icons/StoreLogo.png
+/crates/*/Cargo.lock
