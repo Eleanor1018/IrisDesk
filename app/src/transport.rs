@@ -213,3 +213,136 @@ impl Transport {
         Ok(inbox)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Quality, Role};
+    use crate::native::Frame;
+    use std::{sync::Arc, thread};
+
+    fn options(host: bool, invite: String) -> Options {
+        Options {
+            role: if host { Role::Host } else { Role::Viewer },
+            invite,
+            server: String::new(),
+            quality: Quality::Text,
+            hardware: true,
+            relay: false,
+            pixel_perfect: false,
+            clipboard: false,
+        }
+    }
+    #[test]
+    #[ignore = "uses the selected private IPv4 interface for one local invitation"]
+    fn encrypted_lan_roundtrip() -> Result<(), String> {
+        let halt = Arc::new(AtomicBool::new(false));
+        let flag = halt.clone();
+        let state = Shared::default();
+        let host_state = state.clone();
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(18);
+        let host = thread::spawn(move || -> Result<(), String> {
+            let mut t = Transport::new(&options(true, String::new()), host_state, &flag)?;
+            let mut authorized = false;
+            let mut next = start;
+            let mut pixels = vec![128; 640 * 384 * 3 / 2];
+            pixels[..640 * 384].fill(200);
+            let frame = Frame {
+                width: 640,
+                height: 384,
+                bytes: pixels.into(),
+            };
+            while Instant::now() < deadline {
+                for msg in t.poll()? {
+                    match msg {
+                        Message::Request {
+                            clipboard: false, ..
+                        } => {
+                            assert!(!authorized);
+                            t.peer.text_quality(&t.remote)?;
+                            t.send(Message::Grant {
+                                control: false,
+                                clipboard: false,
+                                screen: 42,
+                            })?;
+                            authorized = true;
+                        }
+                        Message::Presented(42) if authorized => return Ok(()),
+                        _ => return Err("unexpected message".into()),
+                    }
+                }
+                if t.ready() && authorized {
+                    t.flush()?;
+                    if Instant::now() >= next {
+                        t.peer.frame(&t.remote, &frame)?;
+                        next = Instant::now() + Duration::from_millis(35);
+                    }
+                }
+                thread::sleep(Duration::from_millis(4))
+            }
+            Err("no presentation acknowledgement".into())
+        });
+        let invite = loop {
+            let value = state.lock().unwrap().invite.clone();
+            if !value.is_empty() {
+                break value;
+            }
+            if host.is_finished() {
+                return host.join().unwrap();
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                halt.store(true, Ordering::Release);
+                return Err("listener timeout".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let viewer = Shared::default();
+        let mut t = Transport::new(&options(false, invite), viewer.clone(), &halt)?;
+        let mut requested = false;
+        let mut shown = false;
+        while Instant::now() < deadline && !host.is_finished() {
+            for msg in t.poll()? {
+                if let Message::Grant {
+                    control: false,
+                    clipboard: false,
+                    screen: 42,
+                } = msg
+                {
+                    t.peer.accept_frames(&t.remote);
+                } else {
+                    return Err("expected view-only grant".into());
+                }
+            }
+            if t.ready() && !requested {
+                t.send(Message::Request {
+                    mac: true,
+                    clipboard: false,
+                })?;
+                requested = true;
+            }
+            if !shown {
+                if let Some(frame) = t.peer.take() {
+                    assert!(frame.bytes[320] > 165);
+                    assert_eq!((frame.width, frame.height), (640, 384));
+                    t.send(Message::Presented(42))?;
+                    shown = true;
+                    eprintln!("Encrypted invite to first frame: {:?}", start.elapsed());
+                }
+            }
+            if t.ready() {
+                t.flush()?
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        host.join().unwrap()?;
+        assert!(shown);
+        for s in [state, viewer] {
+            let s = s.lock().unwrap();
+            assert!(s.invite.is_empty());
+            assert_eq!(s.route, "P2P");
+            eprintln!("Media backend: {}", s.hardware);
+        }
+        Ok(())
+    }
+}
