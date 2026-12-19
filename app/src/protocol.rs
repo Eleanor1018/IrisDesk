@@ -1,0 +1,178 @@
+//! The invitation key is unique to one connection. Authentication binds the role,
+//! message lane and version to the payload, even across signaling retries.
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::VecDeque;
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub enum Action {
+    Release,
+    Move(u16, u16),
+    Button(u16, u16, u8, bool),
+    Wheel(i32, i32),
+    Key(u16, bool),
+    Text(String),
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub enum Message {
+    Request {
+        mac: bool,
+        clipboard: bool,
+    },
+    Grant {
+        control: bool,
+        clipboard: bool,
+        screen: u64,
+    },
+    Presented(u64),
+    Input(u64, Action),
+    Clipboard(String),
+    Alive,
+    Bye,
+}
+
+pub struct Wire {
+    host: bool,
+    key: [u8; 32],
+    tx: [u64; 2],
+    rx: [u64; 2],
+    reliable: VecDeque<Vec<u8>>,
+    motion: Option<Vec<u8>>,
+}
+
+const INVALID: &str = "会话校验失败，请重新发起邀请";
+impl Wire {
+    pub fn new(host: bool, key: [u8; 32]) -> Self {
+        Self {
+            host,
+            key,
+            tx: [0; 2],
+            rx: [0; 2],
+            reliable: VecDeque::new(),
+            motion: None,
+        }
+    }
+    pub fn invitation(&self, code: &str) -> String {
+        format!("{code}.{}", B64.encode(self.key))
+    }
+    pub fn split(invite: &str) -> Result<(&str, [u8; 32]), String> {
+        let (code, key) = invite.rsplit_once('.').ok_or(INVALID)?;
+        let bytes = B64.decode(key).map_err(|_| INVALID)?;
+        Ok((code, bytes.try_into().map_err(|_| INVALID)?))
+    }
+    fn mac(&self, host: bool, fast: bool, body: &[u8]) -> Hmac<Sha256> {
+        let mut h = Hmac::new_from_slice(&self.key).expect("32 byte key");
+        h.update(b"IrisDesk/1");
+        h.update(&[host as u8, fast as u8]);
+        h.update(body);
+        h
+    }
+    pub fn enqueue(&mut self, message: Message) -> Result<(), String> {
+        let fast = matches!(message, Message::Input(_, Action::Move(..)));
+        if self.reliable.len() >= 256 {
+            return Err("控制通道阻塞，已停止会话".into());
+        }
+        let i = fast as usize;
+        self.tx[i] += 1;
+        let mut packet = self.tx[i].to_be_bytes().to_vec();
+        serde_json::to_writer(&mut packet, &message).map_err(|_| INVALID)?;
+        if packet.len() > 32768 - 32 {
+            return Err("消息过长".into());
+        }
+        packet.extend_from_slice(&self.mac(self.host, fast, &packet).finalize().into_bytes());
+        if fast {
+            self.motion = Some(packet)
+        } else {
+            if matches!(
+                message,
+                Message::Input(_, Action::Button(..) | Action::Release)
+            ) {
+                self.motion = None
+            }
+            self.reliable.push_back(packet);
+        }
+        Ok(())
+    }
+    pub fn flush(
+        &mut self,
+        mut send: impl FnMut(&[u8], bool) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        while let Some(msg) = self.reliable.front() {
+            if !send(msg, false)? {
+                return Ok(());
+            }
+            self.reliable.pop_front();
+        }
+        if let Some(msg) = self.motion.take() {
+            send(&msg, true)?;
+        }
+        Ok(())
+    }
+    pub fn read(&mut self, packet: &[u8], fast: bool) -> Result<Option<Message>, String> {
+        if !(41..=32768).contains(&packet.len()) {
+            return Err(INVALID.into());
+        }
+        let (body, tag) = packet.split_at(packet.len() - 32);
+        self.mac(!self.host, fast, body)
+            .verify_slice(tag)
+            .map_err(|_| INVALID)?;
+        let seq = u64::from_be_bytes(body[..8].try_into().unwrap());
+        let index = fast as usize;
+        if seq <= self.rx[index] {
+            return Ok(None);
+        }
+        if !fast && seq != self.rx[index] + 1 {
+            return Err(INVALID.into());
+        }
+        let msg = serde_json::from_slice(&body[8..]).map_err(|_| INVALID)?;
+        if matches!(msg, Message::Input(_, Action::Move(..))) != fast {
+            return Err(INVALID.into());
+        }
+        self.rx[index] = seq;
+        Ok(Some(msg))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_forgery_replay_and_reflection() {
+        let mut a = Wire::new(true, [2; 32]);
+        let mut b = Wire::new(false, [2; 32]);
+        a.enqueue(Message::Alive).unwrap();
+        let mut p = a.reliable[0].clone();
+        assert!(a.read(&p, false).is_err());
+        assert!(b.read(&p, true).is_err());
+        assert!(Wire::new(false, [3; 32]).read(&p, false).is_err());
+        assert_eq!(b.read(&p, false).unwrap(), Some(Message::Alive));
+        assert_eq!(b.read(&p, false).unwrap(), None);
+        p[8] ^= 1;
+        assert!(b.read(&p, false).is_err());
+    }
+    #[test]
+    fn preserves_backpressure_and_coalesces_movement() {
+        let mut a = Wire::new(true, [3; 32]);
+        let mut b = Wire::new(false, [3; 32]);
+        a.enqueue(Message::Presented(42)).unwrap();
+        for n in 0..100 {
+            a.enqueue(Message::Input(42, Action::Move(n, n))).unwrap()
+        }
+        a.flush(|_, _| Ok(false)).unwrap();
+        let mut out = vec![];
+        a.flush(|p, f| {
+            out.push(b.read(p, f)?.unwrap());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Message::Presented(42),
+                Message::Input(42, Action::Move(99, 99))
+            ]
+        );
+    }
+}
