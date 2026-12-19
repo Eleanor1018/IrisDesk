@@ -7,7 +7,7 @@
 1. 在两台电脑上打开 IrisDesk。局域网使用同一网络内的私有 IPv4。跨网络时，两端填写同一台[自托管信令服务器](crates/wan/README.md)的 WSS 地址。
 2. 在被控电脑上生成一次性邀请，通过可信渠道私下发给控制端。局域网邀请在 5 分钟后失效。
 3. 在控制端粘贴邀请并连接。如需同步纯文本剪贴板，在本次连接中主动申请。
-4. 核对被控端显示的连接方。默认只观看，键鼠控制和剪贴板分别授权。确认后才采集屏幕，控制端显示首帧后才能操作。
+4. 核对连接方和两端的六位核对码。若不一致，请拒绝。默认只观看，键鼠控制和剪贴板分别授权。确认后才采集屏幕，控制端显示首帧后才能操作。
 5. 在原生会话窗口按 F8 切换中文输入与键码直通，F11 切换全屏，F12 断开。也可以在本机管理窗口停止共享。
 
 | 平台 | 采集和操作要求 |
@@ -37,7 +37,7 @@ npm run web
 cargo run --locked -p irisdesk --features custom-protocol
 ```
 
-打包使用 `npm run tauri -- build --bundles app`。Windows 将目标换成 `nsis`，Linux 使用 `deb`。产物保存在 `target/release/bundle/`。本地调试版没有开发者证书或公证。跨机测试前须确认构建来源。
+打包使用 `npm run tauri -- build --bundles app`。macOS 运行 `scripts/dmg.sh` 可生成带本地临时签名的磁盘镜像。Windows 将打包目标换成 `nsis`，Linux 使用 `deb`。产物保存在 `target/release/bundle/`。本地调试版没有开发者证书或公证。跨机测试前须确认构建来源。
 
 ## 项目结构
 
