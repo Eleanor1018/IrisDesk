@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "name": "irisdesk",
+  "scripts": {
+    "native": "python3 scripts/native.py",
+    "web": "npm --prefix web run build",
+    "tauri": "cd app && tauri",
+    "package": "npm run web && npm run tauri -- build"
+  },
+  "devDependencies": { "@tauri-apps/cli": "^2" }
+}
