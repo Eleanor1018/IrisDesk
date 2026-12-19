@@ -22,6 +22,30 @@ const LOST: &str = "连接已中断，按键和权限已释放。请重新邀请
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const GRACE: Duration = Duration::from_secs(8);
 
+// A desktop can stop issuing damage notifications immediately. Give the
+// encoder a few more chances to restore detail after a small keyframe.
+struct Refresh {
+    frame: Frame,
+    captured: Instant,
+    sent: Instant,
+}
+
+impl Refresh {
+    fn next(slot: &mut Option<Self>, now: Instant, awaiting_ack: bool) -> Option<&Frame> {
+        if !awaiting_ack && now.duration_since(slot.as_ref()?.captured) >= Duration::from_secs(6) {
+            *slot = None;
+            return None;
+        }
+        let interval = Duration::from_millis(if awaiting_ack { 140 } else { 400 });
+        let sample = slot.as_mut()?;
+        if now.duration_since(sample.sent) < interval {
+            return None;
+        }
+        sample.sent = now;
+        Some(&sample.frame)
+    }
+}
+
 #[derive(PartialEq, Debug)]
 enum Step {
     Connecting,
@@ -47,8 +71,7 @@ struct Session {
     share_clipboard: bool,
     last_seen: Instant,
     deadline: Instant,
-    first: Option<Frame>,
-    last_upload: Instant,
+    refresh: Option<Refresh>,
     frames: u32,
     dimensions: (i32, i32),
 }
@@ -77,8 +100,7 @@ pub fn run(
         share_clipboard: false,
         last_seen: now,
         deadline: now,
-        last_upload: now,
-        first: None,
+        refresh: None,
         frames: 0,
         dimensions: (0, 0),
     };
@@ -259,7 +281,6 @@ impl Session {
             Message::Presented(screen)
                 if host && self.step == Step::Granted && screen == self.screen =>
             {
-                self.first = None;
                 self.activate();
             }
             Message::Input(screen, action) if host && self.control && screen == self.screen => {
@@ -326,17 +347,16 @@ impl Session {
                 return Err("屏幕尺寸变化，已停止共享".into());
             }
             self.transport.peer.frame(&self.transport.remote, &frame)?;
-            if self.step == Step::Granted {
-                self.first = Some(frame)
-            }
+            self.refresh = Some(Refresh {
+                frame,
+                captured: now,
+                sent: now,
+            });
             self.frames += 1;
-            self.last_upload = now;
-        } else if let Some(frame) = &self.first {
-            // A static desktop may stop issuing damage notifications immediately.
-            if now.saturating_duration_since(self.last_upload) >= Duration::from_millis(140) {
-                self.transport.peer.frame(&self.transport.remote, frame)?;
-                self.last_upload = now;
-            }
+        } else if let Some(frame) =
+            Refresh::next(&mut self.refresh, now, self.step == Step::Granted)
+        {
+            self.transport.peer.frame(&self.transport.remote, frame)?;
         }
         Ok(())
     }
@@ -366,5 +386,33 @@ impl Session {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn still_frame_retries_slow_after_ack_and_release_the_sample() {
+        let start = Instant::now();
+        let mut sample = Some(Refresh {
+            frame: Frame {
+                width: 2,
+                height: 2,
+                bytes: vec![128; 6].into(),
+            },
+            captured: start,
+            sent: start,
+        });
+        let mut due = |ms, pending| {
+            Refresh::next(&mut sample, start + Duration::from_millis(ms), pending).is_some()
+        };
+        assert!(!due(139, true));
+        assert!(due(140, true));
+        assert!(!due(539, false));
+        assert!(due(540, false));
+        assert!(!due(6000, false));
+        assert!(sample.is_none());
     }
 }
