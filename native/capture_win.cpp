@@ -1,0 +1,246 @@
+#if defined(_WIN32)
+// DXGI returns the unrotated surface, including on portrait displays.
+// https://learn.microsoft.com/windows/win32/direct3ddxgi/desktop-dup-api
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+#include <wtsapi32.h>
+#include <libyuv.h>
+
+#include <atomic>
+#include <chrono>
+#include <climits>
+#include <cwchar>
+#include <memory>
+#include <thread>
+#include <vector>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "Wtsapi32.lib")
+#endif
+
+namespace {
+using Microsoft::WRL::ComPtr;
+using Clock = std::chrono::steady_clock;
+using Callback = void (*)(void *, const unsigned char *, int, int);
+
+bool interactive_desktop() {
+  // Never attach the capture thread to another desktop or switch desktops.
+  HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  if (!desktop)
+    return false;
+  wchar_t name[64]{};
+  DWORD bytes = 0;
+  const bool normal = GetUserObjectInformationW(
+      desktop, UOI_NAME, name, sizeof(name), &bytes) &&
+      std::wcscmp(name, L"Default") == 0;
+  CloseDesktop(desktop);
+  if (!normal)
+    return false;
+
+  LPWSTR data = nullptr;
+  if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,
+                                   WTS_CURRENT_SESSION, WTSSessionInfoEx,
+                                   &data, &bytes))
+    return false;
+  auto *info = reinterpret_cast<WTSINFOEXW *>(data);
+  const bool unlocked = info && bytes >= sizeof(*info) && info->Level == 1 &&
+      info->Data.WTSInfoExLevel1.SessionState == WTSActive &&
+      info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK;
+  WTSFreeMemory(data);
+  return unlocked;
+}
+
+HMONITOR primary_monitor() {
+  return MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+
+struct Capture {
+  ComPtr<IDXGIFactory1> factory;
+  ComPtr<ID3D11Device> device;
+  ComPtr<ID3D11DeviceContext> context;
+  ComPtr<IDXGIOutputDuplication> duplication;
+  ComPtr<ID3D11Texture2D> staging;
+  HMONITOR monitor = nullptr;
+  libyuv::RotationMode rotation = libyuv::kRotate0;
+  std::vector<unsigned char> rotated;
+  std::vector<unsigned char> nv12;
+  int width = 0, height = 0;
+  std::atomic<bool> stopping{false};
+  std::atomic<int> status{0};
+  std::thread worker;
+
+  bool still_authorized() const {
+    return factory->IsCurrent() && primary_monitor() == monitor && interactive_desktop();
+  }
+
+  bool start_device(IDXGIAdapter1 *adapter, IDXGIOutput *output) {
+    ComPtr<IDXGIOutput1> output1;
+    if (FAILED(output->QueryInterface(IID_PPV_ARGS(output1.GetAddressOf()))) ||
+        FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+            device.GetAddressOf(), nullptr, context.GetAddressOf())) ||
+        FAILED(output1->DuplicateOutput(device.Get(), duplication.GetAddressOf())))
+      return false;
+    DXGI_OUTDUPL_DESC desc{};
+    duplication->GetDesc(&desc);
+    switch (desc.Rotation) {
+    case DXGI_MODE_ROTATION_IDENTITY: break;
+    case DXGI_MODE_ROTATION_ROTATE90: rotation = libyuv::kRotate90; break;
+    case DXGI_MODE_ROTATION_ROTATE180: rotation = libyuv::kRotate180; break;
+    case DXGI_MODE_ROTATION_ROTATE270: rotation = libyuv::kRotate270; break;
+    default: return false;
+    }
+    return true;
+  }
+
+  bool open() {
+    monitor = primary_monitor();
+    if (!monitor || !interactive_desktop() ||
+        FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
+      return false;
+    for (UINT i = 0;; ++i) {
+      ComPtr<IDXGIAdapter1> adapter;
+      if (FAILED(factory->EnumAdapters1(i, adapter.GetAddressOf())))
+        return false;
+      for (UINT j = 0;; ++j) {
+        ComPtr<IDXGIOutput> output;
+        HRESULT result = adapter->EnumOutputs(j, output.GetAddressOf());
+        if (result == DXGI_ERROR_NOT_FOUND)
+          break;
+        if (FAILED(result))
+          return false;
+        DXGI_OUTPUT_DESC desc{};
+        if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop &&
+            desc.Monitor == monitor)
+          return start_device(adapter.Get(), output.Get());
+      }
+    }
+  }
+
+  bool copy(IDXGIResource *resource) {
+    ComPtr<ID3D11Texture2D> texture;
+    if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(texture.GetAddressOf()))))
+      return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+        desc.Width < 2 || desc.Height < 2 || desc.Width > 16384 ||
+        desc.Height > 16384 || desc.Width * desc.Height > 40000000u ||
+        desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1)
+      return false;
+
+    if (!staging) {
+      desc.Usage = D3D11_USAGE_STAGING;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      desc.BindFlags = desc.MiscFlags = 0;
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
+        return false;
+    } else {
+      D3D11_TEXTURE2D_DESC current{};
+      staging->GetDesc(&current);
+      if (current.Width != desc.Width || current.Height != desc.Height)
+        return false;
+    }
+    context->CopyResource(staging.Get(), texture.Get());
+    return true;
+  }
+
+  bool convert() {
+    D3D11_TEXTURE2D_DESC desc{};
+    staging->GetDesc(&desc);
+    const int w = static_cast<int>(desc.Width);
+    const int h = static_cast<int>(desc.Height);
+    const bool swap = rotation == libyuv::kRotate90 || rotation == libyuv::kRotate270;
+    width = (swap ? h : w) & ~1;
+    height = (swap ? w : h) & ~1;
+    const auto area = static_cast<size_t>(width) * height;
+    nv12.resize(area * 3 / 2);
+    if (rotation != libyuv::kRotate0)
+      rotated.resize(static_cast<size_t>(w) * h * 4);
+
+    D3D11_MAPPED_SUBRESOURCE pixels{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &pixels)))
+      return false;
+    auto *bgra = static_cast<const unsigned char *>(pixels.pData);
+    bool ok = bgra && pixels.RowPitch >= desc.Width * 4 && pixels.RowPitch <= INT_MAX;
+    int pitch = static_cast<int>(pixels.RowPitch);
+    if (ok && rotation != libyuv::kRotate0) {
+      const int stride = (swap ? h : w) * 4;
+      ok = libyuv::ARGBRotate(bgra, pitch, rotated.data(), stride, w, h, rotation) == 0;
+      bgra = rotated.data();
+      pitch = stride;
+    }
+    // libyuv calls BGRA byte order ARGB on little-endian CPUs.
+    ok = ok && libyuv::ARGBToNV12(bgra, pitch, nv12.data(), width,
+                                   nv12.data() + area, width, width, height) == 0;
+    context->Unmap(staging.Get(), 0);
+    return ok;
+  }
+
+  bool run(int fps, Callback frame, void *user) {
+    const auto period = std::chrono::nanoseconds(1000000000LL / fps);
+    while (!stopping.load()) {
+      DXGI_OUTDUPL_FRAME_INFO info{};
+      ComPtr<IDXGIResource> image;
+      HRESULT result = duplication->AcquireNextFrame(50, &info, image.GetAddressOf());
+      if (result == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (!still_authorized())
+          return false;
+        continue;
+      }
+      if (FAILED(result))
+        return false;
+      // Include GPU readback and conversion in the frame budget.
+      const auto next = Clock::now() + period;
+      const bool copied = copy(image.Get());
+      image.Reset();
+      if (FAILED(duplication->ReleaseFrame()) || !copied || !convert())
+        return false;
+      if (!still_authorized())
+        return false;
+      if (stopping.load())
+        break;
+      frame(user, nv12.data(), width, height);
+      std::this_thread::sleep_until(next);
+    }
+    return true;
+  }
+};
+} // namespace
+
+extern "C" __declspec(dllexport) void *iris_capture_start(int fps, Callback frame, void *user) {
+  if (!frame || fps < 1 || fps > 144)
+    return nullptr;
+  try {
+    auto capture = std::make_unique<Capture>();
+    if (!capture->open())
+      return nullptr;
+    capture->worker = std::thread([self = capture.get(), fps, frame, user] {
+      try {
+        if (self->run(fps, frame, user))
+          return;
+      } catch (...) {
+        // Fail the session, including allocation failures during readback.
+      }
+      self->status.store(-1);
+    });
+    return capture.release();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" __declspec(dllexport) void iris_capture_stop(void *handle) {
+  std::unique_ptr<Capture> capture(static_cast<Capture *>(handle));
+  if (!capture)
+    return;
+  capture->stopping.store(true);
+  capture->worker.join();
+}
+
+extern "C" __declspec(dllexport) int iris_capture_status(void *handle) {
+  return handle ? static_cast<Capture *>(handle)->status.load() : -1;
+}
+#endif

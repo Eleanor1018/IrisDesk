@@ -15,9 +15,11 @@ target("iris_native")
         add_files("../../native/*.mm", {mxxflags = "-fobjc-arc"})
         add_frameworks("ScreenCaptureKit", "CoreGraphics", "Cocoa", "CoreFoundation")
     elseif is_plat("windows") then
-        add_syslinks("d3d11", "dxgi", "Shell32", "Advapi32", "Dnsapi", "Shlwapi",
+        add_defines("IRIS_VIEWER_EXPORTS")
+        add_files("../../native/iris_native.def")
+        add_syslinks("Wtsapi32", "d3d11", "dxgi", "Shell32", "Advapi32", "Dnsapi", "Shlwapi",
             "Crypt32", "ws2_32", "User32", "Strmiids", "Mfuuid", "Mfplat", "Mf", "Secur32", "Bcrypt")
     else
-        add_syslinks("X11", "dl")
+        add_syslinks("xcb", "systemd", "dl")
     end
 target_end()

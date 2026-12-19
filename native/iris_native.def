@@ -1,0 +1,11 @@
+LIBRARY iris_native
+EXPORTS
+    iris_create
+    iris_destroy
+    iris_direct
+    iris_login
+    iris_join
+    iris_signal
+    iris_minimums
+    iris_frame
+    iris_send
