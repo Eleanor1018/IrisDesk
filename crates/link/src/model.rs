@@ -9,9 +9,30 @@ pub struct Device {
 
 #[derive(Serialize, Clone)]
 pub struct SavedPeer {
+    pub online: bool,
+    pub access: Access,
     pub id: String,
     pub name: String,
     pub endpoint: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    #[default]
+    Ask,
+    View,
+    Control,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Presence {
+    #[default]
+    Off,
+    Connecting,
+    Online,
+    Offline,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -88,6 +109,8 @@ pub enum Phase {
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    pub directory: String,
+    pub presence: Presence,
     pub server: String,
     pub check_code: String,
     pub control_granted: bool,

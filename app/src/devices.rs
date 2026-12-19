@@ -1,7 +1,7 @@
 //! Public endpoint shortcuts and verified device keys are separate records.
 //! An entry grants no authority and cannot establish a session by itself.
 
-use crate::model::{Device, SavedPeer};
+use crate::model::{Access, Device, SavedPeer};
 use iris_protocol::valid_peer_id;
 use rusqlite::{params, Connection};
 use std::{
@@ -24,6 +24,14 @@ impl Devices {
         db.execute_batch(
             "PRAGMA trusted_schema = OFF;
              PRAGMA secure_delete = ON;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS directory(
+                 slot INTEGER PRIMARY KEY CHECK(slot=1), server TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS direct_access(
+                 peer TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
+                 permission TEXT NOT NULL CHECK(permission IN ('view','control'))
+             ) STRICT;
              CREATE TABLE IF NOT EXISTS devices (
                  name TEXT PRIMARY KEY NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
                  endpoint TEXT NOT NULL CHECK (length(endpoint) <= 250)
@@ -71,11 +79,20 @@ impl Devices {
     pub fn peers(&self) -> Result<Vec<SavedPeer>, String> {
         let db = self.connection()?;
         let mut statement = db
-            .prepare("SELECT id, name, endpoint FROM peers ORDER BY name COLLATE NOCASE")
+            .prepare(
+                "SELECT id, name, endpoint, permission FROM peers
+                      LEFT JOIN direct_access ON peer=id ORDER BY name COLLATE NOCASE",
+            )
             .map_err(|_| DB_ERROR)?;
         let rows = statement
             .query_map([], |r| {
                 Ok(SavedPeer {
+                    online: false,
+                    access: match r.get::<_, Option<String>>(3)?.as_deref() {
+                        Some("control") => Access::Control,
+                        Some("view") => Access::View,
+                        _ => Access::Ask,
+                    },
                     id: r.get(0)?,
                     name: r.get(1)?,
                     endpoint: r.get(2)?,
@@ -95,6 +112,73 @@ impl Devices {
         Ok(peers)
     }
 
+    pub fn directory(&self) -> Result<String, String> {
+        let value: String = self
+            .connection()?
+            .query_row(
+                "SELECT COALESCE((SELECT server FROM directory WHERE slot=1),'')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| DB_ERROR)?;
+        if value.is_empty() {
+            Ok(value)
+        } else {
+            iris_directory::endpoint(&value)
+        }
+    }
+
+    pub fn set_directory(&self, server: &str) -> Result<(), String> {
+        let address = if server.is_empty() {
+            String::new()
+        } else {
+            iris_directory::endpoint(&public_address(server)?)?
+        };
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(|_| DB_ERROR)?;
+        // Moving to a different service must not silently carry over unattended grants.
+        if tx.execute("INSERT INTO directory(slot,server) VALUES(1,?1) ON CONFLICT(slot) DO UPDATE SET server=excluded.server WHERE directory.server<>excluded.server",[address]).map_err(|_|DB_ERROR)? > 0 {
+            tx.execute("DELETE FROM direct_access",[]).map_err(|_|DB_ERROR)?;
+        }
+        tx.commit().map_err(|_| DB_ERROR.into())
+    }
+
+    pub fn access(&self, id: &str) -> Result<Access, String> {
+        self.peers()?
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| p.access)
+            .ok_or_else(|| "设备已移除".into())
+    }
+
+    pub fn set_access(&self, id: &str, access: Access) -> Result<(), String> {
+        let db = self.connection()?;
+        let Some(name) = (match access {
+            Access::Ask => None,
+            Access::View => Some("view"),
+            Access::Control => Some("control"),
+        }) else {
+            db.execute("DELETE FROM direct_access WHERE peer=?1", [id])
+                .map_err(|_| DB_ERROR)?;
+            return Ok(());
+        };
+        let count = db
+            .execute(
+                "INSERT INTO direct_access(peer,permission) SELECT ?1,?2
+            WHERE EXISTS(SELECT 1 FROM directory WHERE server<>'')
+            ON CONFLICT(peer) DO UPDATE SET permission=excluded.permission",
+                [id, name],
+            )
+            .map_err(|_| "设备已移除或无法保存权限")?;
+        if count == 0 {
+            return Err("请先启用在线目录".into());
+        }
+        Ok(())
+    }
+
+    pub fn ids(&self) -> Result<Vec<String>, String> {
+        Ok(self.peers()?.into_iter().map(|p| p.id).collect())
+    }
     pub fn check_target(&self, id: &str, endpoint: &str) -> Result<(), String> {
         // The saved endpoint is a shortcut. Choosing a different route for
         // this invitation must never replace the ID that Wire verifies.
@@ -219,6 +303,28 @@ mod tests {
 
     fn memory() -> Devices {
         Devices::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn permission_never_survives_removal_or_switching_directories() {
+        let db = memory();
+        let id = "a".repeat(64);
+        db.pin(&id, "家里", "").unwrap();
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
+        assert!(db.set_access(&id, Access::Control).is_err());
+        db.set_directory("wss://one.test").unwrap();
+        db.set_access(&id, Access::Control).unwrap();
+        db.set_directory("wss://one.test:443").unwrap();
+        assert_eq!(db.access(&id).unwrap(), Access::Control);
+        db.set_directory("wss://two.test").unwrap();
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
+        db.set_access(&id, Access::View).unwrap();
+        db.forget_peer(&id).unwrap();
+        db.pin(&id, "家里", "").unwrap();
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
+        db.set_access(&id, Access::View).unwrap();
+        db.set_directory("").unwrap();
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
     }
 
     #[test]
