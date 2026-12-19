@@ -1,0 +1,10 @@
+diff --git a/thirdparty/libyuv/xmake.lua b/thirdparty/libyuv/xmake.lua
+--- a/thirdparty/libyuv/xmake.lua
++++ b/thirdparty/libyuv/xmake.lua
+@@ -20,3 +20,5 @@
+     on_install("windows", "linux", "macosx", "iphoneos", "android", "harmony", "cross", "bsd", "mingw", function (package)
+-        local configs = {"-DUNIT_TEST=OFF"}
++        -- NV12 conversion needs no JPEG. Do not link the build host's libjpeg
++        -- into the Android binary when CMake finds it on PATH.
++        local configs = {"-DUNIT_TEST=OFF", "-DCMAKE_DISABLE_FIND_PACKAGE_JPEG=ON"}
+         if package:is_plat("harmony") then
