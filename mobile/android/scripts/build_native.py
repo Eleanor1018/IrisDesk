@@ -60,7 +60,7 @@ def build(rtc_only):
     run("xmake", "b", "-j", JOBS, "-y", "minirtc")
     if rtc_only:
         return
-    run("cargo", "build", "--release", "--locked", "--target", TARGET,
+    run("cargo", "build", "--release", "--locked", "-j", JOBS, "--target", TARGET,
         "-p", "iris-mobile", cwd=ROOT)
     # Cargo writes an external archive. Xmake does not own its dependency graph.
     archive = ROOT / "target" / TARGET / "release/libiris_mobile.a"
