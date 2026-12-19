@@ -8,7 +8,9 @@
 | [SDL 3.4.20](https://github.com/libsdl-org/SDL/tree/release-3.4.20) | NV12 纹理、Metal 和 Direct3D 11、窗口输入 | 直播画面走独立原生窗口，Mac 单独衔接 AppKit 的事件处理 |
 | [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) 和 [DXGI Desktop Duplication](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/DXGIDesktopDuplication) | 桌面采集 | 统一输出偶数尺寸、紧密排列的 NV12，使用 BT.601 视频范围 |
 | [Enigo](https://github.com/enigo-rs/enigo) 与 [keycode](https://crates.io/crates/keycode) | 系统输入与键码 | Windows 和 Linux 以 Enigo 注入，macOS 直接使用 Core Graphics |
-| [Snow](https://github.com/mcginty/snow) | Noise 加密握手与传输 | 仅用于局域网信令，密钥由一次性邀请分发 |
+| [Snow](https://github.com/mcginty/snow) | Noise 加密握手与传输 | 局域网一次性邀请握手，以及已配对设备的目录信封 |
+| [Axum](https://github.com/tokio-rs/axum) 与 [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) | 在线目录 WebSocket 与重连 | 只转发已配对设备的密封消息，不处理媒体 |
+| [coturn](https://github.com/coturn/coturn) 和 [Caddy](https://github.com/caddyserver/caddy) | 带临时凭据的中继与 WSS 反代 | 部署在自托管服务器，见[版本固定与限制](../deploy/README.md) |
 | [Tauri 2](https://v2.tauri.app/)、[React](https://react.dev/)、[Lucide](https://lucide.dev/) | 轻量管理界面 | 本地命令、偏好与低频状态 |
 | [XDG ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) 和 [PipeWire](https://docs.pipewire.org/) | Wayland 选屏及采集 | 只使用门户返回的受限连接和单一显示器 |
 | [keyring](https://docs.rs/keyring/3.6.3/keyring/) 与 [ed25519-dalek](https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/) | 可选设备身份及签名验证 | macOS Keychain、Windows 凭据管理器、Linux Secret Service。私钥不进入 WebView |
