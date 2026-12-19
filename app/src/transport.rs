@@ -368,6 +368,7 @@ mod tests {
         let host = thread::spawn(move || -> Result<(), String> {
             let mut t = Transport::new(&host_options, host_state, &flag)?;
             let mut authorized = false;
+            let mut presented = false;
             let mut next = start;
             let frame = scene.frame();
             while Instant::now() < deadline {
@@ -383,7 +384,8 @@ mod tests {
                             t.send(Message::grant(false, false, 42))?;
                             authorized = true;
                         }
-                        Message::Presented(42) if authorized => return Ok(()),
+                        Message::Presented(42) if authorized && !presented => presented = true,
+                        Message::Decoded(42, w, h) if presented && w > 0 && h > 0 => return Ok(()),
                         _ => return Err("unexpected message".into()),
                     }
                 }
@@ -396,7 +398,7 @@ mod tests {
                 }
                 thread::sleep(Duration::from_millis(4))
             }
-            Err("no presentation acknowledgement".into())
+            Err("no presentation acknowledgement and decoder size".into())
         });
         let invite = loop {
             let value = state.lock().unwrap().invite.clone();
@@ -426,6 +428,7 @@ mod tests {
                     control: false,
                     clipboard: false,
                     screen: 42,
+                    report_size: true,
                     ..
                 } = msg
                 {
@@ -450,6 +453,7 @@ mod tests {
                         }
                     }
                     t.send(Message::Presented(42))?;
+                    t.send(Message::Decoded(42, frame.width, frame.height))?;
                     shown = true;
                     eprintln!("Encrypted invite to first frame: {:?}", start.elapsed());
                 }
