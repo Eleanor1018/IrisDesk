@@ -114,9 +114,7 @@ pub unsafe extern "C" fn iris_mobile_status(
     capacity: usize,
 ) -> i32 {
     let Some(h) = handle else { return -1 };
-    let Ok(s) = h.state.status.lock() else {
-        return -1;
-    };
+    let s = h.state.status.lock().unwrap_or_else(|e| e.into_inner());
     let phase = match s.phase {
         Phase::Idle => "ended",
         Phase::Streaming => "streaming",

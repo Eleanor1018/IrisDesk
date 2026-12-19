@@ -22,7 +22,17 @@ pub(super) fn run(state: &State, options: Options, input: Receiver<Action>) -> R
     let mut heartbeat = Instant::now();
     let mut deadline = heartbeat + Duration::from_secs(50);
     let mut seen = heartbeat;
+    let mut previous = std::time::SystemTime::now();
     while !state.stop.load(Ordering::Acquire) {
+        let tick = std::time::SystemTime::now();
+        if tick.duration_since(previous).unwrap_or_default() > Duration::from_secs(2) {
+            // Never replay outstanding touch/key events after suspension.
+            if link.ready() {
+                link.goodbye()
+            }
+            return Err("应用已挂起，请重新连接".into());
+        }
+        previous = tick;
         pending.extend(link.poll()?);
         if pending.len() > 256 {
             return Err("消息队列已满".into());
