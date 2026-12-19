@@ -16,14 +16,16 @@ def run(*args):
     subprocess.run(args, cwd=TREE, check=True)
 
 
-def prepare():
+def prepare(desktop=True):
     TREE.mkdir(parents=True, exist_ok=True)
     if not (TREE / ".git").exists():
         run("git", "init", "--quiet")
     head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"],
                           capture_output=True, cwd=TREE, text=True).stdout.strip()
     if not head:
-        run("git", "fetch", "--depth=1", URL, REVISION)
+        cache = ROOT / ".native" / "minirtc"
+        source = cache.as_uri() if not desktop and (cache / ".git").exists() else URL
+        run("git", "fetch", "--depth=1", source, REVISION)
         run("git", "-c", "core.autocrlf=false", "checkout", "--detach", REVISION)
     elif head != REVISION:
         sys.exit("Unexpected checkout in .native/minirtc. Move it aside before building.")
@@ -33,6 +35,8 @@ def prepare():
                           cwd=TREE, stderr=subprocess.DEVNULL).returncode:
             run("git", "apply", patch)
         run("git", "apply", "--reverse", "--check", patch)
+    if not desktop:
+        return
     original = subprocess.check_output(["git", "show", "HEAD:xmake.lua"], cwd=TREE)
     recipe = original + (NATIVE / "bridge.lua").read_bytes()
     config = TREE / "xmake.lua"
@@ -54,6 +58,12 @@ def notices():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--prepare-mobile"]:
+        if len(sys.argv) != 3 or sys.argv[2] not in ("ios", "android"):
+            sys.exit("Expected --prepare-mobile ios or --prepare-mobile android")
+        TREE = ROOT / ".native" / sys.argv[2] / "minirtc"
+        prepare(desktop=False)
+        sys.exit(0)
     prepare()
     platform = []
     if sys.platform == "darwin":
