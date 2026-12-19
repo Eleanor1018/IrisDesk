@@ -1,0 +1,44 @@
+"""Prepare a private, pinned MiniRTC tree and build the replaceable native library."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+TREE = ROOT / ".native" / "minirtc"
+NATIVE = ROOT / "native"
+REVISION = "6bda65efdcaf49f95e30c7b12147d963dcdfd1c6"
+URL = "https://github.com/kunkundi/minirtc.git"
+
+
+def run(*args):
+    subprocess.run(args, cwd=TREE, check=True)
+
+
+def prepare():
+    TREE.mkdir(parents=True, exist_ok=True)
+    if not (TREE / ".git").exists():
+        run("git", "init", "--quiet")
+    head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"],
+                          capture_output=True, cwd=TREE, text=True).stdout.strip()
+    if not head:
+        run("git", "fetch", "--depth=1", URL, REVISION)
+        run("git", "checkout", "--detach", REVISION)
+    elif head != REVISION:
+        sys.exit("Unexpected checkout in .native/minirtc. Move it aside before building.")
+    patch = NATIVE / "require-srtp.patch"
+    if subprocess.run(["git", "apply", "--reverse", "--check", patch],
+                      cwd=TREE, stderr=subprocess.DEVNULL).returncode:
+        run("git", "apply", patch)
+    run("git", "apply", "--reverse", "--check", patch)
+    original = subprocess.check_output(["git", "show", "HEAD:xmake.lua"], cwd=TREE)
+    recipe = original + (NATIVE / "bridge.lua").read_bytes()
+    config = TREE / "xmake.lua"
+    if config.read_bytes() != recipe:
+        config.write_bytes(recipe)
+
+
+if __name__ == "__main__":
+    prepare()
+    run("xmake", "f", "-m", "release", "-y", "--USE_CUDA=false")
+    run("xmake", "b", "-y", "-j", os.environ.get("IRIS_JOBS", "6"), "iris_native")

@@ -1,0 +1,13 @@
+diff --git a/src/transport/ice_transport.cpp b/src/transport/ice_transport.cpp
+index 558f408..b9a6847 100644
+--- a/src/transport/ice_transport.cpp
++++ b/src/transport/ice_transport.cpp
+@@ -1598,7 +1598,7 @@ bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
+   }
+   const bool enable_srtp = enable_srtp_ && remote_has_fingerprint;
+   const bool audio_data_srtp = enable_srtp && *capability;
+-  if (direct_policy_.enabled() && (!enable_srtp || !audio_data_srtp)) {
++  if (!enable_srtp || !audio_data_srtp) {
+     if (direct_error_) direct_error_(MiniRtcDirectRequiredCryptoUnsupported);
+     return false;
+   }
