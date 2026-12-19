@@ -27,12 +27,12 @@
  *   Windows (C++17, MSVC / clang-cl / MinGW-w64):
  *     d3d11.lib dxgi.lib user32.lib yuv.lib (upstream libyuv 2025.8.14)
  *   Linux (C++17, X11):
- *     -lX11 -lXrandr -lyuv -lpthread (upstream libyuv 2025.8.14)
+ *     -lxcb -lsystemd -lyuv -lpthread (upstream libyuv 2025.8.14)
  *
  * Upstream references:
  *   - Apple ScreenCaptureKit (SCStream, SCShareableContent, macOS 14+)
  *   - Microsoft DXGI Desktop Duplication API (IDXGIOutputDuplication, D3D11)
- *   - X.Org Xlib & XRandR (XGetImage, XRRGetOutputPrimary)
+ *   - XCB GetImage + systemd-logind
  *   - Chromium libyuv 2025.8.14 (<libyuv.h>)
  */
 

@@ -1,0 +1,264 @@
+#if defined(__linux__) && !defined(__ANDROID__)
+// X11 root capture. XCB exposes GetImage protocol errors to this session
+// without installing process-wide Xlib handlers or exiting on disconnect.
+// Link libxcb, libsystemd (sd-bus), libyuv and pthread.
+#include "capture.h"
+
+#include <libyuv.h>
+#include <poll.h>
+#include <systemd/sd-bus.h>
+#include <xcb/xcb.h>
+#include <xcb/xcbext.h>
+
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using Callback = void (*)(void *, const unsigned char *, int, int);
+template <class T> using Owned = std::unique_ptr<T, decltype(&std::free)>;
+
+constexpr auto kLogin = "org.freedesktop.login1";
+constexpr auto kSession = "org.freedesktop.login1.Session";
+
+// Pin one logind session. A change to the active user must not silently
+// reassign this capture to the next session selected by /session/auto.
+class Session {
+  std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus_{nullptr, sd_bus_unref};
+  std::string path_ = "/org/freedesktop/login1/session/auto";
+
+  bool property(const char *name, bool expected) const {
+    int value = 0;
+    return sd_bus_get_property_trivial(bus_.get(), kLogin, path_.c_str(),
+                                       kSession, name, nullptr,
+                                       SD_BUS_TYPE_BOOLEAN, &value) >= 0 &&
+           (value != 0) == expected;
+  }
+
+  Owned<char> text(const char *name) const {
+    char *value = nullptr;
+    if (sd_bus_get_property_string(bus_.get(), kLogin, path_.c_str(), kSession,
+                                   name, nullptr, &value) < 0)
+      return {nullptr, std::free};
+    return {value, std::free};
+  }
+
+public:
+  bool open(std::string_view display) {
+    sd_bus *connection = nullptr;
+    if (sd_bus_open_system(&connection) < 0)
+      return false;
+    bus_.reset(connection);
+    if (sd_bus_set_method_call_timeout(connection, 150000) < 0)
+      return false;
+
+    auto id = text("Id");
+    char *encoded = nullptr;
+    if (!id || !*id ||
+        sd_bus_path_encode("/org/freedesktop/login1/session", id.get(),
+                           &encoded) < 0)
+      return false;
+    Owned<char> path(encoded, std::free);
+    path_ = path.get();
+    auto type = text("Type");
+    auto screen = text("Display");
+    if (!type || std::string_view(type.get()) != "x11" || !screen ||
+        !property("Remote", false))
+      return false;
+    // A single X display can have multiple numbered root screens.
+    std::string_view reported(screen.get());
+    if (!reported.empty() &&
+        reported.substr(0, reported.find('.')) != display.substr(0, display.find('.')))
+      return false;
+    return unlocked();
+  }
+
+  bool unlocked() const {
+    return property("Active", true) && property("LockedHint", false);
+  }
+};
+
+// GetImage in ZPixmap format uses the server's native pixel packing. Accept
+// little-endian 0x00RRGGBB or 0xAARRGGBB only (libyuv ARGB in memory).
+bool compatible(const xcb_setup_t *setup, const xcb_screen_t *screen) {
+  if (setup->image_byte_order != XCB_IMAGE_ORDER_LSB_FIRST ||
+      (screen->root_depth != 24 && screen->root_depth != 32))
+    return false;
+  bool packed = false;
+  for (auto f = xcb_setup_pixmap_formats_iterator(setup); f.rem; xcb_format_next(&f)) {
+    if (f.data->depth == screen->root_depth)
+      packed = f.data->bits_per_pixel == 32 && f.data->scanline_pad <= 32;
+  }
+  for (auto d = xcb_screen_allowed_depths_iterator(screen); d.rem; xcb_depth_next(&d)) {
+    if (d.data->depth != screen->root_depth)
+      continue;
+    for (auto v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v)) {
+      const auto &visual = *v.data;
+      if (visual.visual_id == screen->root_visual)
+        return packed && visual._class == XCB_VISUAL_CLASS_TRUE_COLOR &&
+               visual.red_mask == 0xff0000 && visual.green_mask == 0xff00 &&
+               visual.blue_mask == 0xff;
+    }
+  }
+  return false;
+}
+
+class Capture {
+  Session session_;
+  std::unique_ptr<xcb_connection_t, decltype(&xcb_disconnect)> connection_{
+      nullptr, xcb_disconnect};
+  xcb_screen_t root_{};
+  int width_ = 0, height_ = 0;
+  std::vector<uint8_t> nv12_;
+  std::atomic<bool> stopping_{false};
+  std::atomic<int> status_{0};
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  std::thread worker_;
+
+  // Keep stop responsive even when the X server stops answering requests.
+  template <class Reply>
+  Owned<Reply> receive(unsigned sequence, Clock::time_point deadline) {
+    auto *c = connection_.get();
+    pollfd fd{xcb_get_file_descriptor(c), POLLIN, 0};
+    while (!stopping_ && !xcb_connection_has_error(c) && Clock::now() < deadline) {
+      void *bytes = nullptr;
+      xcb_generic_error_t *error = nullptr;
+      if (xcb_poll_for_reply(c, sequence, &bytes, &error)) {
+        Owned<Reply> reply(static_cast<Reply *>(bytes), std::free);
+        if (error) {
+          std::free(error);
+          break;
+        }
+        return reply;
+      }
+      int result = poll(&fd, 1, 15);
+      if ((result < 0 && errno != EINTR) ||
+          (result > 0 && (fd.revents & (POLLERR | POLLHUP | POLLNVAL))))
+        break;
+    }
+    return {nullptr, std::free};
+  }
+
+  bool read_frame() {
+    if (!session_.unlocked() || stopping_)
+      return false;
+    auto *c = connection_.get();
+    auto image = xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, root_.root, 0, 0,
+                               width_, height_, UINT32_MAX);
+    auto geometry = xcb_get_geometry(c, root_.root);
+    if (xcb_flush(c) <= 0)
+      return false;
+    const auto deadline = Clock::now() + 750ms;
+    auto pixels = receive<xcb_get_image_reply_t>(image.sequence, deadline);
+    if (!pixels || pixels->depth != root_.root_depth ||
+        pixels->visual != root_.root_visual ||
+        pixels->length != static_cast<uint32_t>(width_ * height_))
+      return false;
+    auto size = receive<xcb_get_geometry_reply_t>(geometry.sequence, deadline);
+    if (!size || size->width != root_.width_in_pixels ||
+        size->height != root_.height_in_pixels || size->depth != root_.root_depth)
+      return false;
+    auto *y = nv12_.data();
+    auto *uv = y + width_ * height_;
+    return libyuv::ARGBToNV12(xcb_get_image_data(pixels.get()), width_ * 4,
+                              y, width_, uv, width_, width_, height_) == 0 &&
+           !xcb_connection_has_error(c) && session_.unlocked();
+  }
+
+  void run(int fps, Callback frame, void *user) noexcept {
+    try {
+      const auto period = std::chrono::nanoseconds(1000000000 / fps);
+      while (!stopping_) {
+        const auto next = Clock::now() + period;
+        if (!read_frame()) {
+          if (!stopping_)
+            status_ = -1;
+          return;
+        }
+        if (stopping_)
+          return;
+        frame(user, nv12_.data(), width_, height_);
+        std::unique_lock<std::mutex> lock(mutex_);
+        wake_.wait_until(lock, next, [this] { return stopping_.load(); });
+      }
+    } catch (...) {
+      status_ = -1;
+    }
+  }
+
+public:
+  bool start(int fps, Callback frame, void *user) {
+    if (!frame || fps < 1 || fps > 144 || std::getenv("WAYLAND_DISPLAY") ||
+        std::getenv("WAYLAND_SOCKET"))
+      return false;
+    const char *kind = std::getenv("XDG_SESSION_TYPE");
+    const char *display = std::getenv("DISPLAY");
+    if ((kind && std::string_view(kind) != "x11") || !display ||
+        display[0] != ':' || !session_.open(display))
+      return false;
+
+    int index = 0;
+    connection_.reset(xcb_connect(display, &index));
+    auto *c = connection_.get();
+    if (!c || xcb_connection_has_error(c) || index < 0)
+      return false;
+    const auto *setup = xcb_get_setup(c);
+    auto screens = xcb_setup_roots_iterator(setup);
+    while (screens.rem && index-- > 0)
+      xcb_screen_next(&screens);
+    if (!screens.rem || !compatible(setup, screens.data))
+      return false;
+    root_ = *screens.data;
+    width_ = root_.width_in_pixels & ~1;
+    height_ = root_.height_in_pixels & ~1;
+    if (width_ < 2 || height_ < 2 || width_ > 16384 || height_ > 16384 ||
+        width_ * height_ > 40000000)
+      return false;
+    nv12_.resize(width_ * height_ * 3 / 2);
+    worker_ = std::thread(&Capture::run, this, fps, frame, user);
+    return true;
+  }
+
+  int status() const { return status_.load(); }
+
+  ~Capture() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_ = true;
+    }
+    wake_.notify_one();
+    if (worker_.joinable())
+      worker_.join();
+  }
+};
+} // namespace
+
+extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
+  try {
+    auto capture = std::make_unique<Capture>();
+    return capture->start(fps, frame, user) ? capture.release() : nullptr;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" void iris_capture_stop(void *handle) {
+  delete static_cast<Capture *>(handle);
+}
+
+extern "C" int iris_capture_status(void *handle) {
+  return handle ? static_cast<Capture *>(handle)->status() : -1;
+}
+#endif
