@@ -1,0 +1,322 @@
+use super::{Frame, Latest};
+use crossbeam_channel::{bounded, Receiver, Sender};
+use iris_wan::Login;
+use std::{
+    ffi::{c_char, c_void, CString},
+    ptr::NonNull,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
+
+type Handle = *mut c_void;
+type Notify =
+    unsafe extern "C" fn(Handle, i32, i32, *const u8, usize, *const u8, usize, i32, i32) -> i32;
+type Exchange = unsafe extern "C" fn(i32, *const u8, usize, *mut u8, usize, Handle) -> i32;
+
+extern "C" {
+    fn iris_create(
+        user: Handle,
+        notify: Notify,
+        exchange: Option<Exchange>,
+        server: *const c_char,
+        login: *const c_char,
+        hardware: i32,
+        text: i32,
+        relay: i32,
+    ) -> Handle;
+    fn iris_destroy(p: Handle);
+    fn iris_login(p: Handle) -> i32;
+    fn iris_join(p: Handle, id: *const c_char) -> i32;
+    fn iris_direct(
+        p: Handle,
+        session: *const c_char,
+        local: *const c_char,
+        remote: *const c_char,
+        offer: i32,
+    ) -> i32;
+    fn iris_signal(p: Handle, msg: *const u8, n: usize) -> i32;
+    fn iris_send(p: Handle, id: *const u8, n: usize, msg: *const u8, len: usize, fast: i32) -> i32;
+    fn iris_frame(
+        p: Handle,
+        id: *const u8,
+        n: usize,
+        data: *const u8,
+        len: usize,
+        w: i32,
+        h: i32,
+    ) -> i32;
+    fn iris_minimums(p: Handle, id: *const u8, n: usize) -> i32;
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Connection(i32, String),
+    Signal(i32, String),
+    Message(Vec<u8>),
+    Outbound(Vec<u8>),
+    Data {
+        remote: String,
+        fast: bool,
+        bytes: Vec<u8>,
+    },
+    Stats {
+        remote: String,
+        relay: bool,
+        secure: bool,
+        rtt: i32,
+        backend: String,
+    },
+    Failed,
+}
+
+struct Context {
+    login: Mutex<Login>,
+    events: Sender<Event>,
+    failed: AtomicBool,
+    // Only accept decoded frames from the authenticated peer after approval.
+    remote: Mutex<Option<String>>,
+    latest: Latest,
+}
+
+unsafe fn borrow<'a>(p: *const u8, n: usize) -> &'a [u8] {
+    if p.is_null() || n == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(p, n)
+    }
+}
+
+unsafe extern "C" fn notify(
+    user: Handle,
+    kind: i32,
+    code: i32,
+    id: *const u8,
+    n: usize,
+    ptr: *const u8,
+    len: usize,
+    w: i32,
+    h: i32,
+) -> i32 {
+    let ctx = &*user.cast::<Context>();
+    let result = std::panic::catch_unwind(|| -> Option<()> {
+        if n > 256 || (kind != 1 && len > 262144) || (kind == 2 && len > 32768) {
+            return None;
+        }
+        let remote = std::str::from_utf8(borrow(id, n)).ok()?;
+        let bytes = borrow(ptr, len);
+        let event = match kind {
+            1 => {
+                if ctx.remote.lock().ok()?.as_deref() == Some(remote) {
+                    ctx.latest.put(Frame::copy(w, h, bytes)?);
+                }
+                return Some(());
+            }
+            2 => Event::Data {
+                remote: remote.into(),
+                fast: code != 0,
+                bytes: bytes.into(),
+            },
+            3 => Event::Stats {
+                remote: remote.into(),
+                relay: code == 1,
+                secure: h != 0,
+                rtt: w,
+                backend: String::from_utf8_lossy(bytes).into_owned(),
+            },
+            4 => Event::Connection(code, remote.into()),
+            5 => Event::Signal(code, remote.into()),
+            6 => Event::Message(bytes.into()),
+            7 => Event::Outbound(bytes.into()),
+            _ => Event::Failed,
+        };
+        ctx.events.try_send(event).ok()
+    });
+    if matches!(result, Ok(Some(()))) {
+        0
+    } else {
+        ctx.failed.store(true, Ordering::Release);
+        -1
+    }
+}
+
+unsafe extern "C" fn exchange(
+    stage: i32,
+    p: *const u8,
+    n: usize,
+    out: *mut u8,
+    cap: usize,
+    user: Handle,
+) -> i32 {
+    let ctx = &*user.cast::<Context>();
+    std::panic::catch_unwind(|| -> Option<i32> {
+        if n > 1024 * 1024 {
+            return None;
+        }
+        let reply = ctx.login.lock().ok()?.exchange(stage, borrow(p, n)).ok()?;
+        if reply.len() > cap {
+            return None;
+        }
+        if !reply.is_empty() {
+            if out.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(reply.as_ptr(), out, reply.len());
+        }
+        i32::try_from(reply.len()).ok()
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(-1)
+}
+
+fn check(code: i32) -> Result<(), String> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("MiniRTC 调用失败（{code}）"))
+    }
+}
+fn c(s: &str) -> Result<CString, String> {
+    CString::new(s).map_err(|_| "地址格式有误".into())
+}
+
+/// Owned solely by the session thread. The pinned callback allocation outlives DestroyPeer.
+pub struct Peer {
+    ptr: NonNull<c_void>,
+    ctx: Box<Context>,
+    pub events: Receiver<Event>,
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        unsafe { iris_destroy(self.ptr.as_ptr()) }
+    }
+}
+
+impl Peer {
+    pub fn new(
+        server: &str,
+        host: bool,
+        hardware: bool,
+        text: bool,
+        relay: bool,
+    ) -> Result<Self, String> {
+        let (events, rx) = bounded(512);
+        let login = Login::new(host)?;
+        let id = c(login.user_id())?;
+        let ctx = Box::new(Context {
+            login: Mutex::new(login),
+            events,
+            failed: AtomicBool::new(false),
+            remote: Mutex::new(None),
+            latest: Latest::default(),
+        });
+        let hook = if host && !server.is_empty() {
+            Some(exchange as Exchange)
+        } else {
+            None
+        };
+        let raw = unsafe {
+            iris_create(
+                std::ptr::from_ref(&*ctx).cast_mut().cast(),
+                notify,
+                hook,
+                c(server)?.as_ptr(),
+                id.as_ptr(),
+                hardware.into(),
+                text.into(),
+                relay.into(),
+            )
+        };
+        Ok(Self {
+            ptr: NonNull::new(raw).ok_or("无法创建 MiniRTC 实例")?,
+            ctx,
+            events: rx,
+        })
+    }
+    fn raw(&self) -> Handle {
+        self.ptr.as_ptr()
+    }
+    pub fn healthy(&self) -> bool {
+        !self.ctx.failed.load(Ordering::Acquire)
+    }
+    pub fn accept_frames(&self, id: &str) {
+        *self.ctx.remote.lock().unwrap() = Some(id.into())
+    }
+    pub fn take(&self) -> Option<Frame> {
+        self.ctx.latest.take()
+    }
+    pub fn direct(&self, sid: &str, local: &str, remote: &str, offer: bool) -> Result<(), String> {
+        check(unsafe {
+            iris_direct(
+                self.raw(),
+                c(sid)?.as_ptr(),
+                c(local)?.as_ptr(),
+                c(remote)?.as_ptr(),
+                offer.into(),
+            )
+        })
+    }
+    pub fn login(&self) -> Result<(), String> {
+        check(unsafe { iris_login(self.raw()) })
+    }
+    pub fn issue(&self, id: &str) -> Result<(), String> {
+        let msg = self.ctx.login.lock().unwrap().issue(id)?;
+        self.signal(&msg)
+    }
+    pub fn receive(&self, msg: &[u8]) -> Result<Option<String>, String> {
+        self.ctx.login.lock().unwrap().receive(msg)
+    }
+    pub fn join(&self, target: &str) -> Result<(), String> {
+        check(unsafe { iris_join(self.raw(), c(target)?.as_ptr()) })
+    }
+    pub fn signal(&self, msg: &[u8]) -> Result<(), String> {
+        check(unsafe { iris_signal(self.raw(), msg.as_ptr(), msg.len()) })
+    }
+    pub fn text_quality(&self, id: &str) -> Result<(), String> {
+        check(unsafe { iris_minimums(self.raw(), id.as_ptr(), id.len()) })
+    }
+    pub fn send(&self, id: &str, msg: &[u8], fast: bool) -> Result<bool, String> {
+        let rc = unsafe {
+            iris_send(
+                self.raw(),
+                id.as_ptr(),
+                id.len(),
+                msg.as_ptr(),
+                msg.len(),
+                fast.into(),
+            )
+        };
+        if rc == -3 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+    pub fn frame(&self, id: &str, f: &Frame) -> Result<(), String> {
+        check(unsafe {
+            iris_frame(
+                self.raw(),
+                id.as_ptr(),
+                id.len(),
+                f.bytes.as_ptr(),
+                f.bytes.len(),
+                f.width,
+                f.height,
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn create_destroy_without_connecting() {
+        for i in 0..100 {
+            let peer = Peer::new("", i % 2 == 0, false, true, false).unwrap();
+            assert!(peer.healthy());
+        }
+    }
+}
