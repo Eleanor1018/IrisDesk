@@ -1,6 +1,7 @@
 """Prepare a private, pinned MiniRTC tree and build the replaceable native library."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -39,6 +40,19 @@ def prepare():
         config.write_bytes(recipe)
 
 
+def notices():
+    output = NATIVE / "out" / "notices"
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md", "thirdparty/webrtc/LICENSE",
+                 "thirdparty/webrtc/PATENTS", "src/inih/LICENSE"):
+        target = output / "MiniRTC" / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copyfile(TREE / name, target)
+    shutil.copyfile(ROOT / "docs" / "dependencies.md", output / "dependencies.md")
+    shutil.copyfile(NATIVE / "bridge.lua", output / "bridge.lua")
+    for patch in NATIVE.glob("*.patch"):
+        shutil.copyfile(patch, output / patch.name)
+
+
 if __name__ == "__main__":
     prepare()
     platform = []
@@ -47,3 +61,4 @@ if __name__ == "__main__":
         platform.append("--target_minver=14.0")
     run("xmake", "f", "-m", "release", "-y", "--USE_CUDA=false", *platform)
     run("xmake", "b", "-y", "-j", os.environ.get("IRIS_JOBS", "6"), "iris_native")
+    notices()
