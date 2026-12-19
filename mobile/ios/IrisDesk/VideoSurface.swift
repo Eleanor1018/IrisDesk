@@ -1,0 +1,43 @@
+import UIKit
+import QuartzCore
+
+@MainActor final class VideoSurface: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+    var videoSize: CGSize = .zero
+
+    var contentRect: CGRect {
+        let size = bounds.size
+        guard size.width > 0, size.height > 0, videoSize.width > 0, videoSize.height > 0 else { return .zero }
+        let scale = min(size.width / videoSize.width, size.height / videoSize.height)
+        let width = videoSize.width * scale
+        let height = videoSize.height * scale
+        return CGRect(x: bounds.origin.x + (size.width - width) * 0.5, y: bounds.origin.y + (size.height - height) * 0.5, width: width, height: height)
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configure()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let rawScale = window?.screen.scale ?? traitCollection.displayScale
+        let scale: CGFloat = rawScale > 0 ? rawScale : 1
+        if metalLayer.contentsScale != scale { metalLayer.contentsScale = scale }
+        let size = bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        let drawableSize = CGSize(width: max(1, (size.width * scale).rounded()), height: max(1, (size.height * scale).rounded()))
+        if metalLayer.drawableSize != drawableSize { metalLayer.drawableSize = drawableSize }
+    }
+
+    private func configure() {
+        isMultipleTouchEnabled = true
+        backgroundColor = .black
+    }
+}
