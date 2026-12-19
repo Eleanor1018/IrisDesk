@@ -1,0 +1,10 @@
+/target/
+**/target/
+/.native/
+/native/out/
+/web/node_modules/
+/web/dist/
+/app/gen/
+*.log
+.DS_Store
+.env*
