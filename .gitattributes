@@ -1,0 +1,4 @@
+# Upstream MiniRTC is checked out with core.autocrlf=false on every platform.
+*.patch text eol=lf
+*.sh text eol=lf
+*.lua text eol=lf
