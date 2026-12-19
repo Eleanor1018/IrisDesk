@@ -31,6 +31,11 @@ static_assert(std::is_standard_layout<IrisEvent>::value, "IrisEvent must be stan
 static_assert(std::is_trivially_copyable<IrisEvent>::value, "IrisEvent must be trivially copyable");
 static_assert(sizeof(IrisEvent::text) == 256, "IrisEvent::text must be 256 bytes");
 
+#if defined(__APPLE__)
+extern "C" void* iris_apple_keys_attach(void*, void*, int (*)(void*, int, int, bool, bool));
+extern "C" void iris_apple_keys_detach(void*);
+#endif
+
 namespace {
 
 constexpr std::uint64_t kViewerMagic = 0x4952495356494557ULL; // "IRISVIEW"
@@ -59,6 +64,10 @@ struct IrisViewer {
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* texture = nullptr;
     SDL_WindowID windowID = 0;
+#if defined(__APPLE__)
+    void* appleKeys = nullptr;
+    bool appleInputOverflow = false;
+#endif
 
     int maxTextureSize = kMaxDimension;
     int textureWidth = 0;
@@ -432,6 +441,35 @@ bool is_local_hotkey(SDL_Scancode sc, SDL_Keymod mod) noexcept {
     }
     return sc == SDL_SCANCODE_F8 || sc == SDL_SCANCODE_F11 || sc == SDL_SCANCODE_F12;
 }
+
+#if defined(__APPLE__)
+// Enqueue before interpretKeyEvents so the existing batch filter can associate
+// each raw key with its following composition/commit. No nested AppKit pump.
+int dispatch_apple_key(void* context, int usb, int modifiers, bool down, bool repeat) {
+    IrisViewer* v = validate_handle(context);
+    if (!v || SDL_GetKeyboardFocus() != v->window) return 0;
+    SDL_Event event{};
+    event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    event.key.windowID = v->windowID;
+    event.key.scancode = static_cast<SDL_Scancode>(usb);
+    event.key.down = down;
+    event.key.repeat = repeat;
+    event.key.mod = static_cast<SDL_Keymod>(
+        ((modifiers & 1) ? SDL_KMOD_CTRL : 0) |
+        ((modifiers & 2) ? SDL_KMOD_SHIFT : 0) |
+        ((modifiers & 4) ? SDL_KMOD_ALT : 0) |
+        ((modifiers & 8) ? SDL_KMOD_GUI : 0));
+    if (!SDL_PushEvent(&event)) {
+        // A lost key-up can leave a modifier pressed. Terminate the session.
+        v->appleInputOverflow = true;
+        return 1;
+    }
+    const bool functionKey = (usb >= SDL_SCANCODE_F1 && usb <= SDL_SCANCODE_F12) ||
+                             (usb >= SDL_SCANCODE_F13 && usb <= SDL_SCANCODE_F24);
+    const bool shortcut = (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0;
+    return down && !shortcut && !functionKey && SDL_TextInputActive(v->window) ? 2 : 1;
+}
+#endif
 
 // Keys forwarded as scancodes even in Text/IME mode (when no IME composition is active).
 bool is_text_mode_control_key(SDL_Scancode sc) noexcept {
@@ -883,6 +921,17 @@ IRIS_VIEWER_API void* iris_view_open(int width, int height) {
         SDL_RenderClear(renderer);
         SDL_RenderPresent(renderer);
 
+#if defined(__APPLE__)
+        void* cocoa = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                             SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+        viewer->appleKeys = iris_apple_keys_attach(cocoa, viewer, dispatch_apple_key);
+        if (!viewer->appleKeys) {
+            delete viewer;
+            SDL_DestroyRenderer(renderer);
+            SDL_DestroyWindow(window);
+            return nullptr;
+        }
+#endif
         g_live_viewers.insert(viewer);
         g_viewers_by_window_id[wid] = viewer;
         return viewer;
@@ -958,14 +1007,22 @@ IRIS_VIEWER_API int iris_view_poll(void* handle, IrisEvent* out) {
             return 0;
         }
 
+#if defined(__APPLE__)
+        if (v->appleInputOverflow) {
+            out->kind = IRIS_EVENT_CLOSE;
+            return 1;
+        }
+#endif
         if (v->pendingEvents.empty()) {
             // First consume any events already posted by the host OS/Tauri event loop.
             drain_sdl_event_queue();
+#if !defined(__APPLE__)
             if (v->pendingEvents.empty()) {
                 // Single non-blocking pump for standalone loops or Linux X11/Wayland sockets.
                 SDL_PumpEvents();
                 drain_sdl_event_queue();
             }
+#endif
         }
 
         if (v->pendingEvents.empty()) {
@@ -1011,6 +1068,9 @@ IRIS_VIEWER_API void iris_view_close(void* handle) {
             return;
         }
 
+#if defined(__APPLE__)
+        iris_apple_keys_detach(v->appleKeys);
+#endif
         g_live_viewers.erase(v);
         if (v->windowID != 0) {
             auto it = g_viewers_by_window_id.find(v->windowID);
