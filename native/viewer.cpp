@@ -159,9 +159,8 @@ SDL_Renderer* create_preferred_renderer(SDL_Window* window) noexcept {
 }
 
 SDL_Texture* create_nv12_texture(SDL_Renderer* renderer, int width, int height) noexcept {
-    const SDL_Colorspace colorspace =
-        (width >= 1280 || height >= 720) ? SDL_COLORSPACE_BT709_LIMITED
-                                         : SDL_COLORSPACE_BT601_LIMITED;
+    // All capture adapters output video-range BT.601, including HD desktops.
+    const SDL_Colorspace colorspace = SDL_COLORSPACE_BT601_LIMITED;
 
     if (SDL_PropertiesID props = SDL_CreateProperties()) {
         SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
@@ -456,6 +455,8 @@ bool is_text_mode_control_key(SDL_Scancode sc) noexcept {
         case SDL_SCANCODE_LEFT:
         case SDL_SCANCODE_DOWN:
         case SDL_SCANCODE_UP:
+        case SDL_SCANCODE_LSHIFT:
+        case SDL_SCANCODE_RSHIFT:
         case SDL_SCANCODE_LCTRL:
         case SDL_SCANCODE_RCTRL:
         case SDL_SCANCODE_LGUI:

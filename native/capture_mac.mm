@@ -95,7 +95,7 @@ bool query_physical_display_state(CGDirectDisplayID display_id,
 bool is_session_locked_or_off_console() {
     CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
     if (dict == nullptr) {
-        return false;
+        return true;
     }
     bool unavailable = false;
     CFTypeRef locked_val = CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
@@ -305,16 +305,16 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             return;
         }
 
-        if (!check_display_unchanged() || is_session_locked_or_off_console()) {
-            fail_session();
-            return;
-        }
-
         const auto now = SteadyClock::now();
         if (ready && sent_first_frame) {
             if (now + pacing_jitter < next_emit_time) {
                 return;
             }
+        }
+
+        if (!check_display_unchanged() || is_session_locked_or_off_console()) {
+            fail_session();
+            return;
         }
 
         CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sample_buffer);
