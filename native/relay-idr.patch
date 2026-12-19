@@ -1,0 +1,57 @@
+--- a/src/transport/ice_transport_controller.h
++++ b/src/transport/ice_transport_controller.h
+@@ -776,7 +776,8 @@
+ 
+   int MaxUpgradePixels(const StreamContext& context, int64_t now_ms,
+                        size_t refresh_budget) const;
+-  bool HasFullDesktopRate(const StreamContext& context, int64_t now_ms) const;
++  bool HasFullDesktopRate(const StreamContext& context, int64_t now_ms,
++                          bool idr_budget = false) const;
+   bool CanRetryLargeResize(const StreamContext& context, int64_t now_ms) const;
+   size_t UpgradeKeyframeBudget(const StreamContext& context, int64_t now_ms,
+                                const PacedSender::VideoBacklog& queue) const;
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -976,19 +976,26 @@
+ }
+ 
+ bool IceTransportController::HasFullDesktopRate(const StreamContext& context,
+-                                                 int64_t now_ms) const {
+-  if (relay_path_state_.load() != 0 || !resolution_adapter_ ||
++                                                 int64_t now_ms, bool idr_budget) const {
++  const int path = relay_path_state_.load();
++  using Window = VideoAdaptationPolicy::UpgradeWindow;
++  const bool bootstrap =
++      int64_t(context.source_width) * context.source_height <= Window::kBootstrapPixels;
++  // Relay may borrow the direct IDR allowance only after a full healthy
++  // window at the media ceiling. Keep startup and failed probes unchanged.
++  if (path != 0 &&
++      (path != 1 || !idr_budget || video_codec_type_ != VideoCodecType::H264 ||
++       !bootstrap || context.resolution_upgrade_probe_failure_count != 0))
++    return false;
++  if (!resolution_adapter_ ||
+       !resolution_adapter_->IsHighDetailBalancedDesktop() ||
+       context.source_width <= 0 || context.source_height <= 0 ||
+       context.resolution_upgrade_network_blocked || is_congested_.load() ||
+       cwnd_reduce_ratio_ > 0.01) return false;
+   const int ceiling = resolution_adapter_->MaxMediaBitrate(context.source_width,
+                                                            context.source_height);
+-  // Through the bootstrap size the mapping hold already spans two
+-  // delivery buckets. Keep the longer motion window for larger desktops.
+-  using Window = VideoAdaptationPolicy::UpgradeWindow;
+-  const int window_ms = int64_t(context.source_width) * context.source_height <=
+-                                Window::kBootstrapPixels
++  // Only a direct bootstrap can rely on the shorter mapping hold.
++  const int window_ms = path == 0 && bootstrap
+       ? VideoAdaptationPolicy::kBandwidthMappingIncreaseStabilityMs
+       : Window::kWindowMs;
+   return context.fec_protection.media_bitrate_bps >= ceiling &&
+@@ -1002,7 +1009,7 @@
+   // or refresh can still fit inside the shared pacer's admission window.
+   if (!queue.keyframe_ssrc &&
+       std::max(queue.remaining, queue.oldest) <= TimeDelta::Millis(20) &&
+-      HasFullDesktopRate(context, now_ms))
++      HasFullDesktopRate(context, now_ms, /*idr_budget=*/true))
+     bytes *= 2;
+   return std::min(bytes, RemainingFrameBudget(queue));
+ }

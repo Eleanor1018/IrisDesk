@@ -27,7 +27,7 @@ def prepare():
         run("git", "-c", "core.autocrlf=false", "checkout", "--detach", REVISION)
     elif head != REVISION:
         sys.exit("Unexpected checkout in .native/minirtc. Move it aside before building.")
-    for name in ("require-srtp.patch", "verify-channel.patch"):
+    for name in ("require-srtp.patch", "verify-channel.patch", "relay-idr.patch"):
         patch = NATIVE / name
         if subprocess.run(["git", "apply", "--reverse", "--check", patch],
                           cwd=TREE, stderr=subprocess.DEVNULL).returncode:
