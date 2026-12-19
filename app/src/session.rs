@@ -1,0 +1,354 @@
+//! One serial owner for one invitation. No input or capture capability is shared
+//! with Tauri commands. Dropping the session releases keys before joining capture.
+use crate::{
+    clipboard::Clipboard,
+    model::{Approval, Options, Phase, Shared},
+    native::{Capture, Feedback, Frame, View},
+    protocol::{Action, Message},
+    transport::Transport,
+};
+use crossbeam_channel::Receiver;
+use iris_input::Input;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+const UNEXPECTED: &str = "会话消息与当前授权状态不符";
+const LOST: &str = "连接已中断，按键和权限已释放。请重新邀请";
+const HEARTBEAT: Duration = Duration::from_secs(1);
+const GRACE: Duration = Duration::from_secs(8);
+
+#[derive(PartialEq, Debug)]
+enum Step {
+    Connecting,
+    Requested,
+    Approving,
+    Starting,
+    Granted,
+    Active,
+}
+
+struct Session {
+    input: Option<Input>,
+    capture: Option<Capture>,
+    clipboard: Option<Clipboard>,
+    view: Option<View>,
+    transport: Transport,
+    options: Options,
+    status: Shared,
+    step: Step,
+    screen: u64,
+    control: bool,
+    remote_mac: bool,
+    share_clipboard: bool,
+    last_seen: Instant,
+    deadline: Instant,
+    first: Option<Frame>,
+    last_upload: Instant,
+    frames: u32,
+    dimensions: (i32, i32),
+}
+
+pub fn run(
+    app: tauri::AppHandle,
+    options: Options,
+    status: Shared,
+    stop: Arc<AtomicBool>,
+    commands: Receiver<Approval>,
+) -> Result<(), String> {
+    let transport = Transport::new(&options, status.clone(), &stop)?;
+    let now = Instant::now();
+    let mut session = Session {
+        input: None,
+        capture: None,
+        clipboard: None,
+        view: None,
+        transport,
+        options,
+        status,
+        step: Step::Connecting,
+        screen: 0,
+        control: false,
+        remote_mac: false,
+        share_clipboard: false,
+        last_seen: now,
+        deadline: now,
+        last_upload: now,
+        first: None,
+        frames: 0,
+        dimensions: (0, 0),
+    };
+    let result = session.drive(app, &stop, commands);
+    session.input.take();
+    if session.transport.ready() {
+        let _ = session.transport.send(Message::Bye);
+        let _ = session.transport.flush();
+    }
+    result
+}
+
+impl Session {
+    fn phase(&self, phase: Phase, text: &str) {
+        self.status.lock().unwrap().set(phase, text)
+    }
+    fn drive(
+        &mut self,
+        app: tauri::AppHandle,
+        stop: &AtomicBool,
+        commands: Receiver<Approval>,
+    ) -> Result<(), String> {
+        let mut clipboard_at = Instant::now();
+        let mut stats_at = Instant::now();
+        let mut heartbeat = Instant::now();
+        let mut check_at = Instant::now();
+        let mut pending = Vec::new();
+        let mut started = false;
+        while !stop.load(Ordering::Acquire) {
+            pending.extend(self.transport.poll()?);
+            if pending.len() > 256 {
+                return Err(UNEXPECTED.into());
+            }
+            if self.transport.ready() {
+                let now = Instant::now();
+                if !started {
+                    started = true;
+                    self.last_seen = now;
+                    self.deadline = now + Duration::from_secs(120);
+                    if !self.options.host() {
+                        self.transport.send(Message::Request {
+                            mac: cfg!(target_os = "macos"),
+                            clipboard: self.options.clipboard,
+                        })?;
+                        self.step = Step::Requested;
+                    }
+                }
+                if now.saturating_duration_since(self.last_seen) > GRACE {
+                    return Err(LOST.into());
+                }
+                if self.step != Step::Active && now > self.deadline {
+                    return Err("未按时确认或收到首帧，已断开".into());
+                }
+                if let Some(c) = &self.capture {
+                    if now >= check_at {
+                        c.check()?;
+                        check_at = now + Duration::from_millis(200)
+                    }
+                }
+                for msg in pending.drain(..) {
+                    if stop.load(Ordering::Acquire) || msg == Message::Bye {
+                        return Ok(());
+                    }
+                    self.last_seen = now;
+                    self.receive(msg, &app)?;
+                }
+                if let Ok(approval) = commands.try_recv() {
+                    self.approve(approval)?;
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                if self.options.host() {
+                    self.upload(now)?
+                } else if !self.present()? {
+                    return Ok(());
+                }
+                if now >= heartbeat {
+                    self.transport.send(Message::Alive)?;
+                    heartbeat = now + HEARTBEAT;
+                }
+                if self.step == Step::Active && now >= clipboard_at {
+                    if let Some(text) = self.clipboard.as_mut().and_then(Clipboard::poll) {
+                        self.transport.send(Message::Clipboard(text))?
+                    }
+                    clipboard_at = now + Duration::from_millis(450);
+                }
+                if now.duration_since(stats_at) >= HEARTBEAT {
+                    let mut s = self.status.lock().unwrap();
+                    s.fps = (self.frames as f32 / now.duration_since(stats_at).as_secs_f32())
+                        .round() as u32;
+                    (s.width, s.height) = self.dimensions;
+                    self.frames = 0;
+                    stats_at = now;
+                }
+                self.transport.flush()?;
+            }
+            std::thread::sleep(Duration::from_millis(if self.view.is_some() {
+                6
+            } else {
+                4
+            }));
+        }
+        Ok(())
+    }
+    fn approve(&mut self, approval: Approval) -> Result<(), String> {
+        if !self.options.host() || self.step != Step::Approving {
+            return Err(UNEXPECTED.into());
+        }
+        self.step = Step::Starting;
+        self.phase(Phase::Connecting, "已批准，正在启动主屏幕采集");
+        if approval.control {
+            let mut input = Input::new()?;
+            input.set_remote_mac(self.remote_mac);
+            self.input = Some(input);
+        }
+        self.control = approval.control;
+        self.share_clipboard &= approval.clipboard;
+        if self.share_clipboard {
+            self.clipboard = Some(Clipboard::new()?)
+        }
+        if self.options.text() {
+            self.transport.peer.text_quality(&self.transport.remote)?
+        }
+        self.capture = Some(Capture::start(self.options.text())?);
+        self.deadline = Instant::now() + Duration::from_secs(20);
+        Ok(())
+    }
+    fn receive(&mut self, msg: Message, app: &tauri::AppHandle) -> Result<(), String> {
+        let host = self.options.host();
+        match msg {
+            Message::Alive => {}
+            Message::Request { mac, clipboard } if host && self.step == Step::Connecting => {
+                self.step = Step::Approving;
+                self.remote_mac = mac;
+                self.share_clipboard = clipboard;
+                self.phase(
+                    Phase::Approval,
+                    if clipboard {
+                        "对方申请同步纯文本剪贴板"
+                    } else {
+                        "对方未申请剪贴板同步"
+                    },
+                );
+            }
+            Message::Grant {
+                control,
+                clipboard,
+                screen,
+            } if !host && self.step == Step::Requested => {
+                if clipboard && !self.options.clipboard {
+                    return Err(UNEXPECTED.into());
+                }
+                self.screen = screen;
+                self.control = control;
+                if clipboard {
+                    self.clipboard = Some(Clipboard::new()?)
+                }
+                self.view = Some(View::new(app.clone(), self.options.pixel_perfect));
+                self.transport.peer.accept_frames(&self.transport.remote);
+                self.step = Step::Granted;
+                self.deadline = Instant::now() + Duration::from_secs(20);
+                self.phase(Phase::Connecting, "对方已批准，正在等待首帧");
+            }
+            Message::Presented(screen)
+                if host && self.step == Step::Granted && screen == self.screen =>
+            {
+                self.first = None;
+                self.activate();
+            }
+            Message::Input(screen, action) if host && self.control && screen == self.screen => {
+                // Cursor packets can overtake the reliable first-presentation ACK.
+                if self.step != Step::Active {
+                    return Ok(());
+                }
+                self.inject(action)?;
+            }
+            Message::Clipboard(text) if self.step == Step::Active => {
+                self.clipboard.as_mut().ok_or(UNEXPECTED)?.apply(&text)?;
+            }
+            _ => return Err(UNEXPECTED.into()),
+        }
+        Ok(())
+    }
+    fn activate(&mut self) {
+        self.step = Step::Active;
+        self.phase(
+            Phase::Streaming,
+            match (self.options.host(), self.control) {
+                (true, true) => "正在共享主屏幕，对方可以使用键鼠",
+                (true, false) => "正在共享主屏幕，对方只能观看",
+                (false, true) => "已连接，可使用键鼠控制",
+                (false, false) => "已连接，仅观看",
+            },
+        );
+    }
+    fn inject(&mut self, action: Action) -> Result<(), String> {
+        let input = self.input.as_mut().ok_or(UNEXPECTED)?;
+        match action {
+            Action::Release => {
+                input.release_all();
+                Ok(())
+            }
+            Action::Move(x, y) => input.motion(x, y),
+            Action::Button(x, y, b, d) => input.button(x, y, b, d),
+            Action::Wheel(x, y) => input.scroll(x, y),
+            Action::Key(code, d) => input.key(code, d),
+            Action::Text(text) => input.text(&text),
+        }
+    }
+    fn upload(&mut self, now: Instant) -> Result<(), String> {
+        let Some(capture) = &self.capture else {
+            return Ok(());
+        };
+        if let Some(frame) = capture.take() {
+            let dims = (frame.width, frame.height);
+            if self.step == Step::Starting {
+                self.dimensions = dims;
+                self.screen = rand::random();
+                self.transport.send(Message::Grant {
+                    screen: self.screen,
+                    control: self.control,
+                    clipboard: self.share_clipboard,
+                })?;
+                self.phase(Phase::Streaming, "正在共享主屏幕，等待对方显示首帧");
+                self.step = Step::Granted;
+            }
+            if self.dimensions != dims {
+                return Err("屏幕尺寸变化，已停止共享".into());
+            }
+            self.transport.peer.frame(&self.transport.remote, &frame)?;
+            if self.step == Step::Granted {
+                self.first = Some(frame)
+            }
+            self.frames += 1;
+            self.last_upload = now;
+        } else if let Some(frame) = &self.first {
+            // A static desktop may stop issuing damage notifications immediately.
+            if now.saturating_duration_since(self.last_upload) >= Duration::from_millis(140) {
+                self.transport.peer.frame(&self.transport.remote, frame)?;
+                self.last_upload = now;
+            }
+        }
+        Ok(())
+    }
+    fn present(&mut self) -> Result<bool, String> {
+        let Some(view) = &self.view else {
+            return Ok(true);
+        };
+        let next = self.transport.peer.take();
+        if let Some(f) = &next {
+            self.frames += 1;
+            self.dimensions = (f.width, f.height);
+        }
+        view.tick(next)?;
+        let events = view.events.clone();
+        for e in events.try_iter() {
+            match e {
+                Feedback::Close => return Ok(false),
+                Feedback::Error => return Err("无法显示远程画面".into()),
+                Feedback::Presented => {
+                    self.transport.send(Message::Presented(self.screen))?;
+                    self.activate();
+                }
+                Feedback::Input(a) if self.control && self.step == Step::Active => {
+                    self.transport.send(Message::Input(self.screen, a))?
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+}
