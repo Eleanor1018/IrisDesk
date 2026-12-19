@@ -23,14 +23,15 @@ def prepare():
                           capture_output=True, cwd=TREE, text=True).stdout.strip()
     if not head:
         run("git", "fetch", "--depth=1", URL, REVISION)
-        run("git", "checkout", "--detach", REVISION)
+        run("git", "-c", "core.autocrlf=false", "checkout", "--detach", REVISION)
     elif head != REVISION:
         sys.exit("Unexpected checkout in .native/minirtc. Move it aside before building.")
-    patch = NATIVE / "require-srtp.patch"
-    if subprocess.run(["git", "apply", "--reverse", "--check", patch],
-                      cwd=TREE, stderr=subprocess.DEVNULL).returncode:
-        run("git", "apply", patch)
-    run("git", "apply", "--reverse", "--check", patch)
+    for name in ("require-srtp.patch", "verify-channel.patch"):
+        patch = NATIVE / name
+        if subprocess.run(["git", "apply", "--reverse", "--check", patch],
+                          cwd=TREE, stderr=subprocess.DEVNULL).returncode:
+            run("git", "apply", patch)
+        run("git", "apply", "--reverse", "--check", patch)
     original = subprocess.check_output(["git", "show", "HEAD:xmake.lua"], cwd=TREE)
     recipe = original + (NATIVE / "bridge.lua").read_bytes()
     config = TREE / "xmake.lua"
