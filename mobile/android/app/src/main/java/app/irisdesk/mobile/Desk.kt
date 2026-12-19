@@ -63,16 +63,22 @@ internal class Connection(
 ) {
     val lan = invite.startsWith("iris-lan-v1.")
 
-    fun error(): String? = when {
-        lan && !LAN.matches(invite) -> "请完整粘贴局域网邀请"
-        !lan && !WAN.matches(invite) -> "请完整粘贴外网邀请"
+    // The Rust core checks the encoded key, endpoint and invitation again.
+    fun error(): String? = inviteError(invite) ?: when {
         !lan && !validServer(server) -> "请填写电脑当前使用的 WSS 服务器地址"
-        else -> null // The shared Rust core performs the authoritative checks.
+        else -> null
     }
 
-    private companion object {
-        val LAN = Regex("""iris-lan-v1[.][a-zA-Z0-9_-]{51}""")
-        val WAN = Regex("""WAN1-[0-9]{9}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}[.][a-zA-Z0-9_-]{43}""")
+    companion object {
+        private val LAN = Regex("""iris-lan-v1[.][a-zA-Z0-9_-]{51}""")
+        private val WAN = Regex("""WAN1-[0-9]{9}-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}[.][a-zA-Z0-9_-]{43}""")
+
+        fun inviteError(input: String): String? = when {
+            LAN.matches(input) || WAN.matches(input) -> null
+            input.startsWith("iris-lan-v1.") -> "请完整粘贴局域网邀请"
+            input.startsWith("WAN1-") -> "请完整粘贴外网邀请"
+            else -> "请粘贴完整邀请，仅输入 IP 或短码无效"
+        }
 
         fun validServer(raw: String): Boolean {
             if (raw.length !in 7..250) return false
