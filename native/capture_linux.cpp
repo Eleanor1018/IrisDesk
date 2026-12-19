@@ -3,6 +3,7 @@
 // without installing process-wide Xlib handlers or exiting on disconnect.
 // Link libxcb, libsystemd (sd-bus), libyuv and pthread.
 #include "capture.h"
+#include "capture_linux.hpp"
 
 #include <libyuv.h>
 #include <poll.h>
@@ -23,71 +24,62 @@
 #include <thread>
 #include <vector>
 
-namespace {
+namespace iris::linux_capture {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-using Callback = void (*)(void *, const unsigned char *, int, int);
 template <class T> using Owned = std::unique_ptr<T, decltype(&std::free)>;
 
 constexpr auto kLogin = "org.freedesktop.login1";
 constexpr auto kSession = "org.freedesktop.login1.Session";
 
-// Pin one logind session. A change to the active user must not silently
-// reassign this capture to the next session selected by /session/auto.
-class Session {
-  std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus_{nullptr, sd_bus_unref};
-  std::string path_ = "/org/freedesktop/login1/session/auto";
+bool Session::property(const char *name, bool expected) const {
+  int value = 0;
+  return sd_bus_get_property_trivial(bus_.get(), kLogin, path_.c_str(),
+                                     kSession, name, nullptr,
+                                     SD_BUS_TYPE_BOOLEAN, &value) >= 0 &&
+         (value != 0) == expected;
+}
 
-  bool property(const char *name, bool expected) const {
-    int value = 0;
-    return sd_bus_get_property_trivial(bus_.get(), kLogin, path_.c_str(),
-                                       kSession, name, nullptr,
-                                       SD_BUS_TYPE_BOOLEAN, &value) >= 0 &&
-           (value != 0) == expected;
-  }
+std::optional<std::string> Session::text(const char *name) const {
+  char *value = nullptr;
+  if (sd_bus_get_property_string(bus_.get(), kLogin, path_.c_str(), kSession,
+                                 name, nullptr, &value) < 0)
+    return {};
+  Owned<char> result(value, std::free);
+  return result.get();
+}
 
-  Owned<char> text(const char *name) const {
-    char *value = nullptr;
-    if (sd_bus_get_property_string(bus_.get(), kLogin, path_.c_str(), kSession,
-                                   name, nullptr, &value) < 0)
-      return {nullptr, std::free};
-    return {value, std::free};
-  }
+bool Session::open(std::string_view kind, std::string_view display) {
+  sd_bus *connection = nullptr;
+  if (sd_bus_open_system(&connection) < 0)
+    return false;
+  bus_.reset(connection);
+  if (sd_bus_set_method_call_timeout(connection, 150000) < 0)
+    return false;
 
-public:
-  bool open(std::string_view display) {
-    sd_bus *connection = nullptr;
-    if (sd_bus_open_system(&connection) < 0)
-      return false;
-    bus_.reset(connection);
-    if (sd_bus_set_method_call_timeout(connection, 150000) < 0)
-      return false;
-
-    auto id = text("Id");
-    char *encoded = nullptr;
-    if (!id || !*id ||
-        sd_bus_path_encode("/org/freedesktop/login1/session", id.get(),
-                           &encoded) < 0)
-      return false;
-    Owned<char> path(encoded, std::free);
-    path_ = path.get();
-    auto type = text("Type");
-    auto screen = text("Display");
-    if (!type || std::string_view(type.get()) != "x11" || !screen ||
-        !property("Remote", false))
-      return false;
+  auto id = text("Id");
+  char *encoded = nullptr;
+  if (!id || id->empty() ||
+      sd_bus_path_encode("/org/freedesktop/login1/session", id->c_str(),
+                         &encoded) < 0)
+    return false;
+  Owned<char> path(encoded, std::free);
+  path_ = path.get();
+  if (text("Type") != kind || !property("Remote", false))
+    return false;
+  if (kind == "x11") {
     // A single X display can have multiple numbered root screens.
-    std::string_view reported(screen.get());
-    if (!reported.empty() &&
-        reported.substr(0, reported.find('.')) != display.substr(0, display.find('.')))
+    auto reported = text("Display");
+    if (!reported || (!reported->empty() &&
+        reported->substr(0, reported->find('.')) != display.substr(0, display.find('.'))))
       return false;
-    return unlocked();
   }
+  return unlocked();
+}
 
-  bool unlocked() const {
-    return property("Active", true) && property("LockedHint", false);
-  }
-};
+bool Session::unlocked() const {
+  return property("Active", true) && property("LockedHint", false);
+}
 
 // GetImage in ZPixmap format uses the server's native pixel packing. Accept
 // little-endian 0x00RRGGBB or 0xAARRGGBB only (libyuv ARGB in memory).
@@ -114,7 +106,7 @@ bool compatible(const xcb_setup_t *setup, const xcb_screen_t *screen) {
   return false;
 }
 
-class Capture {
+class X11 final : public Capture {
   Session session_;
   std::unique_ptr<xcb_connection_t, decltype(&xcb_disconnect)> connection_{
       nullptr, xcb_disconnect};
@@ -200,13 +192,8 @@ class Capture {
 
 public:
   bool start(int fps, Callback frame, void *user) {
-    if (!frame || fps < 1 || fps > 144 || std::getenv("WAYLAND_DISPLAY") ||
-        std::getenv("WAYLAND_SOCKET"))
-      return false;
-    const char *kind = std::getenv("XDG_SESSION_TYPE");
     const char *display = std::getenv("DISPLAY");
-    if ((kind && std::string_view(kind) != "x11") || !display ||
-        display[0] != ':' || !session_.open(display))
+    if (!display || display[0] != ':' || !session_.open("x11", display))
       return false;
 
     int index = 0;
@@ -227,13 +214,13 @@ public:
         width_ * height_ > 40000000)
       return false;
     nv12_.resize(width_ * height_ * 3 / 2);
-    worker_ = std::thread(&Capture::run, this, fps, frame, user);
+    worker_ = std::thread(&X11::run, this, fps, frame, user);
     return true;
   }
 
-  int status() const { return status_.load(); }
+  int status() const override { return status_.load(); }
 
-  ~Capture() {
+  ~X11() override {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stopping_ = true;
@@ -243,12 +230,28 @@ public:
       worker_.join();
   }
 };
-} // namespace
+} // namespace iris::linux_capture
+
+using namespace iris::linux_capture;
+
+// The same conservative policy is consulted before approval and again at
+// capture start. Never fall back to XWayland if the portal cannot be opened.
+extern "C" int iris_capture_view_only(void) {
+  const char *kind = std::getenv("XDG_SESSION_TYPE");
+  return std::getenv("WAYLAND_DISPLAY") || std::getenv("WAYLAND_SOCKET") ||
+         (kind && std::string_view(kind) != "x11") || !std::getenv("DISPLAY");
+}
 
 extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
   try {
-    auto capture = std::make_unique<Capture>();
-    return capture->start(fps, frame, user) ? capture.release() : nullptr;
+    if (!frame || fps < 1 || fps > 144)
+      return nullptr;
+    if (iris_capture_view_only())
+      return nullptr;
+    auto capture = std::make_unique<X11>();
+    if (!capture->start(fps, frame, user))
+      return nullptr;
+    return static_cast<Capture *>(capture.release());
   } catch (...) {
     return nullptr;
   }
