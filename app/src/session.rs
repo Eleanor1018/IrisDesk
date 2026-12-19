@@ -258,7 +258,14 @@ impl Session {
                 self.step = Step::Approving;
                 self.remote_mac = mac;
                 self.share_clipboard = clipboard;
-                self.status.lock().unwrap().request(clipboard, check)?;
+                let mut status = self.status.lock().unwrap();
+                status.peer_id = self
+                    .transport
+                    .wire
+                    .verified_peer()
+                    .unwrap_or_default()
+                    .to_owned();
+                status.request(clipboard, check)?;
             }
             Message::Grant {
                 control,
@@ -269,6 +276,12 @@ impl Session {
                 if clipboard && !self.options.clipboard {
                     return Err(UNEXPECTED.into());
                 }
+                self.status.lock().unwrap().peer_id = self
+                    .transport
+                    .wire
+                    .verified_peer()
+                    .unwrap_or_default()
+                    .to_owned();
                 self.screen = screen;
                 self.control = control;
                 if clipboard {

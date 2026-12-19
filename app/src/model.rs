@@ -1,4 +1,4 @@
-use crate::devices::Device;
+use crate::devices::{Device, SavedPeer};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -95,10 +95,18 @@ pub struct Status {
     pub height: i32,
     pub hardware: String,
     pub devices: Vec<Device>,
+    pub peer_id: String,
+    pub peers: Vec<SavedPeer>,
 }
 pub type Shared = Arc<Mutex<Status>>;
 
 impl Status {
+    pub fn verified_endpoint(&self, id: &str) -> Result<&str, String> {
+        if self.phase != Phase::Streaming || id.is_empty() || self.peer_id != id {
+            return Err("当前会话未核验该设备".into());
+        }
+        Ok(&self.server)
+    }
     pub fn show_check(&mut self, check: u32) -> Result<(), String> {
         if check >= 1_000_000 {
             return Err("连接核对码无效".into());
@@ -148,6 +156,19 @@ pub struct Approval {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_active_peers_can_be_remembered() {
+        let mut s = Status {
+            peer_id: "a".repeat(64),
+            ..Default::default()
+        };
+        assert!(s.verified_endpoint(&s.peer_id).is_err());
+        s.set(Phase::Streaming, "");
+        assert!(s.verified_endpoint(&s.peer_id).is_ok());
+        assert!(s.verified_endpoint(&"b".repeat(64)).is_err());
+        s.peer_id.clear();
+        assert!(s.verified_endpoint("").is_err());
+    }
     #[test]
     fn no_stale_approval_or_unsolicited_clipboard() {
         let mut s = Status::default();

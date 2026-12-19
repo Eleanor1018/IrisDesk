@@ -58,6 +58,7 @@ impl Controller {
 fn status(service: State<Controller>, devices: State<Devices>) -> Result<Status, String> {
     let mut s = service.status.lock().unwrap().clone();
     s.devices = devices.list()?;
+    s.peers = devices.peers()?;
     Ok(s)
 }
 #[tauri::command]
@@ -67,6 +68,8 @@ fn start(
     service: State<Controller>,
 ) -> Result<(), String> {
     options.validate()?;
+    app.state::<Devices>()
+        .check_target(&options.expected_peer, &options.server)?;
     let mut guard = service.current.lock().unwrap();
     if guard.as_ref().is_some_and(|r| !r.task.is_finished()) {
         return Err("请先结束当前会话".into());
@@ -140,6 +143,30 @@ fn forget(name: String, devices: State<Devices>) -> Result<(), String> {
     devices.forget(&name)
 }
 
+#[tauri::command]
+fn pin_peer(
+    peer_id: String,
+    name: String,
+    service: State<Controller>,
+    devices: State<Devices>,
+) -> Result<(), String> {
+    let server = service
+        .status
+        .lock()
+        .unwrap()
+        .verified_endpoint(&peer_id)?
+        .to_owned();
+    devices.pin(&peer_id, &name, &server)
+}
+#[tauri::command]
+fn rename_peer(peer_id: String, name: String, devices: State<Devices>) -> Result<(), String> {
+    devices.rename_peer(&peer_id, &name)
+}
+#[tauri::command]
+fn forget_peer(peer_id: String, devices: State<Devices>) -> Result<(), String> {
+    devices.forget_peer(&peer_id)
+}
+
 fn main() {
     let mut context = tauri::generate_context!();
     let smoke = cfg!(debug_assertions) && std::env::args().any(|v| v == "--window-smoke");
@@ -164,7 +191,15 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            status, start, approve, stop, remember, forget
+            status,
+            start,
+            approve,
+            stop,
+            remember,
+            forget,
+            pin_peer,
+            rename_peer,
+            forget_peer
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {

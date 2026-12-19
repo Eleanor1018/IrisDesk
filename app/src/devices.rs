@@ -1,7 +1,8 @@
-//! The address book stores aliases and public signaling endpoints only.
+//! Public endpoint shortcuts and verified device keys are separate records.
 //! An entry grants no authority and cannot establish a session by itself.
 
-use rusqlite::Connection;
+use iris_protocol::valid_peer_id;
+use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::{
     path::Path,
@@ -14,6 +15,13 @@ const BAD_URL: &str = "地址簿只能保存不含凭据或邀请码的 WSS 地�
 
 #[derive(Serialize, Clone)]
 pub struct Device {
+    pub name: String,
+    pub endpoint: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct SavedPeer {
+    pub id: String,
     pub name: String,
     pub endpoint: String,
 }
@@ -31,6 +39,11 @@ impl Devices {
              PRAGMA secure_delete = ON;
              CREATE TABLE IF NOT EXISTS devices (
                  name TEXT PRIMARY KEY NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
+                 endpoint TEXT NOT NULL CHECK (length(endpoint) <= 250)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS peers (
+                 id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 64),
+                 name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(name) BETWEEN 1 AND 40),
                  endpoint TEXT NOT NULL CHECK (length(endpoint) <= 250)
              ) STRICT;",
         )
@@ -66,6 +79,86 @@ impl Devices {
             }
         }
         Ok(devices)
+    }
+
+    pub fn peers(&self) -> Result<Vec<SavedPeer>, String> {
+        let db = self.connection()?;
+        let mut statement = db
+            .prepare("SELECT id, name, endpoint FROM peers ORDER BY name COLLATE NOCASE")
+            .map_err(|_| DB_ERROR)?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok(SavedPeer {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    endpoint: r.get(2)?,
+                })
+            })
+            .map_err(|_| DB_ERROR)?;
+        let mut peers = Vec::new();
+        for row in rows {
+            let peer = row.map_err(|_| DB_ERROR)?;
+            if valid_peer_id(&peer.id)
+                && alias(&peer.name).is_ok_and(|name| name == peer.name)
+                && peer_address(&peer.endpoint).is_ok_and(|address| address == peer.endpoint)
+            {
+                peers.push(peer);
+            }
+        }
+        Ok(peers)
+    }
+
+    pub fn check_target(&self, id: &str, endpoint: &str) -> Result<(), String> {
+        if !id.is_empty()
+            && !self
+                .peers()?
+                .iter()
+                .any(|p| p.id == id && p.endpoint == endpoint)
+        {
+            return Err("设备或服务器已变更，请重新选择".into());
+        }
+        Ok(())
+    }
+
+    pub fn pin(&self, id: &str, name: &str, endpoint: &str) -> Result<(), String> {
+        if !valid_peer_id(id) {
+            return Err("无法保存此设备".into());
+        }
+        let address = peer_address(endpoint)?;
+        let name = alias(name)?;
+        let count = self
+            .connection()?
+            .execute(
+                "INSERT INTO peers (id, name, endpoint) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+                params![id, name, address],
+            )
+            .map_err(|_| DB_ERROR)?;
+        if count == 0 {
+            return Err("设备或名称已存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn rename_peer(&self, id: &str, name: &str) -> Result<(), String> {
+        let name = alias(name)?;
+        let count = self
+            .connection()?
+            .execute(
+                "UPDATE OR IGNORE peers SET name = ?1 WHERE id = ?2",
+                [name, id],
+            )
+            .map_err(|_| DB_ERROR)?;
+        if count != 1 {
+            return Err("名称已被使用或设备已移除".into());
+        }
+        Ok(())
+    }
+
+    pub fn forget_peer(&self, id: &str) -> Result<(), String> {
+        self.connection()?
+            .execute("DELETE FROM peers WHERE id = ?1", [id])
+            .map_err(|_| DB_ERROR)?;
+        Ok(())
     }
 
     pub fn remember(&self, name: &str, endpoint: &str) -> Result<(), String> {
@@ -111,6 +204,13 @@ fn alias(name: &str) -> Result<&str, String> {
     Ok(name)
 }
 
+fn peer_address(endpoint: &str) -> Result<String, String> {
+    if endpoint.is_empty() {
+        return Ok(String::new());
+    }
+    public_address(endpoint)
+}
+
 fn public_address(endpoint: &str) -> Result<String, String> {
     let address = iris_wan::endpoint(endpoint)?;
     // WSS reverse proxy routes are allowed, but never persist URL-encoded
@@ -132,6 +232,29 @@ mod tests {
 
     fn memory() -> Devices {
         Devices::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn recognition_never_overwrites_a_device_or_accepts_another_endpoint() {
+        let db = memory();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        db.remember("Office", "wss://server.test").unwrap();
+        db.pin(&a, "Office", "").unwrap();
+        assert!(db.pin(&b, "office", "").is_err());
+        assert!(db.pin(&a, "new name", "wss://server.test").is_err());
+        assert!(db.pin(&b, "injected", "wss://x.test/?secret").is_err());
+        assert!(db.pin("invalid", "foo", "").is_err());
+        db.pin(&b, "Studio", "wss://server.test").unwrap();
+        assert!(db.rename_peer(&b, "Office").is_err());
+        db.rename_peer(&a, "书房").unwrap();
+        assert!(db.check_target(&a, "wss://server.test:443").is_err());
+        db.check_target(&a, "").unwrap();
+        db.check_target(&b, "wss://server.test:443").unwrap();
+        db.forget_peer(&a).unwrap();
+        assert!(db.check_target(&a, "").is_err());
+        assert_eq!(db.peers().unwrap().len(), 1);
+        assert_eq!(db.list().unwrap().len(), 1);
     }
 
     #[test]
