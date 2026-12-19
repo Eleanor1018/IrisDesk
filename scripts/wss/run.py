@@ -1,0 +1,194 @@
+"""Run one command against verified WSS on a clean, loopback-only CrossDesk.
+
+Usage:
+  python3 run.py -- cargo test ...
+  python3 run.py --wrong-host -- cargo test ...
+  python3 run.py --untrusted -- cargo test ...
+  python3 run.py --turn -- cargo test ...
+  python3 run.py --check  # certificates only, no network activity
+"""
+import argparse
+import contextlib
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2] / ".native" / "fixtures"
+IP = "127.0.0.1"
+
+
+def certificates(directory, wrong_host, untrusted):
+    def openssl(*args):
+        proc = subprocess.run(["openssl", *args], cwd=directory,
+                              env={"PATH": os.environ["PATH"], "HOME": str(directory)},
+                              capture_output=True, text=True)
+        if proc.returncode:
+            raise RuntimeError(proc.stderr.strip())
+
+    def generate_ca(name):
+        openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-noenc", "-sha256",
+                "-days", "1", "-subj", f"/CN=IrisDesk Temporary {name} CA",
+                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                "-addext", "subjectKeyIdentifier=hash",
+                "-keyout", f"{name}.key", "-out", f"{name}.crt")
+
+    generate_ca("fixture")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-noenc", "-subj", "/CN=localhost",
+            "-keyout", "api.crossdesk.cn.key", "-out", "localhost.csr")
+    san = "DNS:localhost" if wrong_host else "DNS:localhost,IP:127.0.0.1"
+    (directory / "extensions").write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid:always\n"
+        f"subjectAltName={san}\n"
+    )
+    openssl("x509", "-req", "-sha256", "-days", "1", "-set_serial", "2",
+            "-in", "localhost.csr", "-CA", "fixture.crt", "-CAkey", "fixture.key",
+            "-extfile", "extensions", "-out", "api.crossdesk.cn_bundle.crt")
+    openssl("verify", "-x509_strict", "-purpose", "sslserver", "-CAfile", "fixture.crt",
+            "-verify_hostname" if wrong_host else "-verify_ip",
+            "localhost" if wrong_host else IP, "api.crossdesk.cn_bundle.crt")
+    (directory / "fixture.key").unlink()
+    if untrusted:
+        generate_ca("unrelated")
+        (directory / "unrelated.key").unlink()
+        return directory / "unrelated.crt"
+    return directory / "fixture.crt"
+
+
+def wait_for_tls(server, directory, wrong_host):
+    log = directory / "startup.log"
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        startup = log.read_text(errors="replace")
+        if server.poll() is not None:
+            raise RuntimeError("CrossDesk stopped before listening. " + startup[-1000:])
+        found = re.search(r"Signal server listening on port \[(\d+)\]", startup)
+        if found:
+            port = int(found.group(1))
+            if not 0 < port <= 65535:
+                raise RuntimeError("Invalid port assigned")
+            # Independently check the chain and hostname of the fixture itself.
+            ctx = ssl.create_default_context(cafile=str(directory / "fixture.crt"))
+            with socket.create_connection((IP, port), timeout=4) as sock:
+                with ctx.wrap_socket(sock, server_hostname="localhost" if wrong_host else IP):
+                    return port
+        time.sleep(.05)
+    raise RuntimeError("Timed out waiting for the local WSS listener")
+
+
+def terminate(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+@contextlib.contextmanager
+def relay(args):
+    if not args.turn or args.check:
+        yield {"CROSSDESK_ICE_SERVERS": "[]"}
+        return
+    secret = secrets.token_hex(32)
+    proc = subprocess.Popen([ROOT / "loopback-turn"], env={"COTURN_AUTH_SECRET": secret},
+                            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        if not select.select([proc.stdout], [], [], 10)[0]:
+            raise RuntimeError("Local TURN server startup timed out")
+        match = re.fullmatch(r"PORT (\d+)", proc.stdout.readline().strip())
+        if not match or not 0 < int(match[1]) <= 65535:
+            raise RuntimeError("Local TURN server failed to bind loopback")
+        endpoint = f"turn:{IP}:{match[1]}?transport=tcp"
+        print(f"Isolated TURN/TCP ready at {endpoint}", flush=True)
+        yield {"CROSSDESK_ICE_SERVERS": json.dumps([{"urls": [endpoint]}]),
+               "COTURN_AUTH_SECRET": secret, "COTURN_CREDENTIAL_TTL_SECONDS": "120"}
+    finally:
+        terminate(proc)
+        summary = proc.stdout.read().strip()
+        print(summary, flush=True)
+    if not re.search(r"forwarded=[1-9][0-9]*", summary):
+        raise RuntimeError("No TURN packets were forwarded")
+
+
+def run(args, ice):
+    with tempfile.TemporaryDirectory(prefix="session-", dir=ROOT) as temp:
+        directory = Path(temp)
+        ca = certificates(directory, args.wrong_host, args.untrusted)
+        if args.check:
+            print("Ephemeral certificate chain verified. No server started.")
+            return 0
+        server_env = {**ice, "HOME": temp, "TMPDIR": temp, "PATH": "/usr/bin:/bin",
+                      "CROSSDESK_MAX_CONNECTIONS": "128",
+                      "CROSSDESK_AUTH_WORKERS": "2", "CROSSDESK_AUTH_TIMEOUT_SECONDS": "60"}
+        with (directory / "startup.log").open("w") as output:
+            server = subprocess.Popen([ROOT / "loopback-server", "0", temp], cwd=temp,
+                                      env=server_env, stdin=subprocess.DEVNULL, stdout=output,
+                                      stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                port = wait_for_tls(server, directory, args.wrong_host)
+                url = f"wss://{IP}:{port}"
+                print(f"CrossDesk local fixture ready at {url}", flush=True)
+                client = dict(os.environ, IRIS_WSS_URL=url, SSL_CERT_FILE=str(ca))
+                client.pop("IRIS_FORCE_TURN", None)
+                if args.turn:
+                    client["IRIS_FORCE_TURN"] = "1"
+                return subprocess.run(args.command, env=client).returncode
+            finally:
+                terminate(server)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument("--wrong-host", action="store_true")
+    variants.add_argument("--untrusted", action="store_true")
+    variants.add_argument("--turn", action="store_true")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.command[:1] == ["--"]:
+        args.command.pop(0)
+    if not args.command and not args.check:
+        parser.error("pass the test command after --")
+    if os.name != "posix":
+        parser.error("this test fixture currently requires macOS or Linux")
+    ROOT.mkdir(parents=True, exist_ok=True)
+    if not args.check:
+        binaries = ["loopback-server"] + (["loopback-turn"] if args.turn else [])
+        if not all(os.access(ROOT / binary, os.X_OK) for binary in binaries):
+            parser.error("run python3 scripts/wss/build.py" + (" --turn" if args.turn else ""))
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        with relay(args) as ice:
+            return run(args, ice)
+    except KeyboardInterrupt:
+        return 130
+    except RuntimeError as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
