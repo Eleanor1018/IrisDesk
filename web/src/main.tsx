@@ -1,17 +1,16 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import './styles/tokens.css';
-import './styles/global.css';
 import { App } from './App';
+import { applyTheme, loadPreferences } from './lib/storage';
+import './styles/app.css';
 
-const rootEl = document.getElementById('root');
+applyTheme(loadPreferences().theme);
 
-if (!rootEl) {
-  throw new Error('Root container #root is missing.');
+const rootElement = document.getElementById('root');
+if (rootElement) {
+  createRoot(rootElement).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
 }
-
-createRoot(rootEl).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);

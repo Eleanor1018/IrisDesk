@@ -1,264 +1,835 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ActionFeedback, NavTab, NetworkMode } from './types/console';
-import { isSessionActive } from './utils/validation';
-import { useBackendStatus, type ActionResult } from './hooks/useBackendStatus';
-import { useHotkeys } from './hooks/useHotkeys';
-import { usePreferences } from './hooks/usePreferences';
-import { useTheme } from './hooks/useTheme';
-import { IrisBackdrop } from './components/art/IrisBackdrop';
-import { ActiveSessionBar } from './components/ActiveSessionBar';
-import { ApprovalModal } from './components/ApprovalModal';
-import { CapsuleNav } from './components/CapsuleNav';
-import { DevicesView } from './views/DevicesView';
-import { DiagnosticsView } from './views/DiagnosticsView';
-import { HomeView } from './views/HomeView';
-import { SettingsView } from './views/SettingsView';
+import type { FormEvent } from 'react';
+import {
+  AlertCircle,
+  Check,
+  ChevronDown,
+  ClipboardPaste,
+  Eye,
+  EyeOff,
+  Globe,
+  Monitor,
+  Moon,
+  Plus,
+  Radio,
+  Server,
+  Settings,
+  Square,
+  Sun,
+  Trash2,
+  Wifi,
+  X,
+} from 'lucide-react';
+import {
+  INITIAL_IDLE_STATUS,
+  approveConnection,
+  fetchStatus,
+  forgetDevice,
+  formatBackendError,
+  isDesktopRuntime,
+  rememberDevice,
+  startSession,
+  stopSession,
+} from './api/backend';
+import type { Phase, QualityMode, SavedDevice, Status } from './api/backend';
+import { ApprovalDialog } from './components/ApprovalDialog';
+import { SessionPanel } from './components/SessionPanel';
+import { IrisMark, Segmented, Switch } from './components/UiParts';
+import {
+  applyTheme,
+  formatServerHost,
+  isValidWssUrl,
+  loadPreferences,
+  pasteText,
+  resolveTheme,
+  savePreferences,
+} from './lib/storage';
+import type { Preferences, ThemeMode } from './lib/storage';
 
-function toFeedback(result: ActionResult): ActionFeedback | null {
-  if (result.ok) return null;
-  return {
-    tone: result.isPreview ? 'preview' : 'error',
-    message: result.message,
-  };
-}
+type TabKey = 'connect' | 'devices' | 'settings';
+
+const COMPACT_PHASE: Record<Phase, string> = {
+  idle: '就绪',
+  starting: '启动中',
+  waiting: '等待连接',
+  connecting: '连接中',
+  approval: '待确认',
+  streaming: '已连接',
+  error: '异常',
+};
+
+const QUALITY_OPTIONS: readonly { value: QualityMode; label: string }[] = [
+  { value: 'text', label: '清晰' },
+  { value: 'smooth', label: '流畅' },
+];
+
+const THEME_OPTIONS: readonly { value: ThemeMode; label: string }[] = [
+  { value: 'system', label: '系统' },
+  { value: 'light', label: '浅色' },
+  { value: 'dark', label: '深色' },
+];
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('home');
-  const [viewerMode, setViewerMode] = useState<NetworkMode>('lan');
-  const [viewerServer, setViewerServer] = useState<string>('');
-  const [hostMode, setHostMode] = useState<NetworkMode>('lan');
-  const [hostServer, setHostServer] = useState<string>('');
-  const [toast, setToast] = useState<string | null>(null);
+  const desktop = isDesktopRuntime();
+  const [tab, setTab] = useState<TabKey>('connect');
+  const [prefs, setPrefs] = useState<Preferences>(() => loadPreferences());
+  const [status, setStatus] = useState<Status>(INITIAL_IDLE_STATUS);
+  const [statusStale, setStatusStale] = useState(false);
+  const [serverUrl, setServerUrl] = useState('');
+  const [viewerInvite, setViewerInvite] = useState('');
+  const [viewerInviteShown, setViewerInviteShown] = useState(false);
+  const [viewerClipboard, setViewerClipboard] = useState(false);
+  const [deviceMenuOpen, setDeviceMenuOpen] = useState(false);
+  const [newDeviceName, setNewDeviceName] = useState('');
+  const [newDeviceEndpoint, setNewDeviceEndpoint] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [pollError, setPollError] = useState('');
+  const [approvalError, setApprovalError] = useState('');
+  const [approvalDraft, setApprovalDraft] = useState<{
+    id: string;
+    control: boolean;
+    clipboard: boolean;
+  }>({ id: '', control: false, clipboard: false });
 
+  const statusSeqRef = useRef(0);
+  const appliedSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const inviteInputRef = useRef<HTMLInputElement | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
+  const pickerRef = useRef<HTMLDivElement | null>(null);
 
-  const { preference: themePreference, resolved: resolvedTheme, setPreference, toggleLightDark } =
-    useTheme();
-  const { preferences, updatePreferences, resetPreferences } = usePreferences();
-  const backend = useBackendStatus();
-
-  const activeSession = isSessionActive(backend.status.phase);
-
-  const showToast = useCallback((message: string) => {
-    setToast(message);
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-      toastTimerRef.current = null;
-    }, 2600);
+  const updatePrefs = useCallback((patch: Partial<Preferences>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      savePreferences(next);
+      return next;
+    });
   }, []);
 
   useEffect(() => {
-    return () => {
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
+    applyTheme(prefs.theme);
+    if (prefs.theme !== 'system' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => applyTheme('system');
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [prefs.theme]);
+
+  const refreshStatus = useCallback(
+    async (silent: boolean): Promise<Status | null> => {
+      if (!desktop) return INITIAL_IDLE_STATUS;
+      const seq = ++statusSeqRef.current;
+      try {
+        const next = await fetchStatus();
+        if (!mountedRef.current || seq < appliedSeqRef.current) return null;
+        appliedSeqRef.current = seq;
+        setStatus(next);
+        setStatusStale(false);
+        setPollError('');
+        return next;
+      } catch (err) {
+        if (!mountedRef.current || seq < appliedSeqRef.current) return null;
+        setStatusStale(true);
+        const msg = formatBackendError(err);
+        if (silent) {
+          setPollError(msg);
+        } else {
+          setActionError(msg);
+        }
+        return null;
+      }
+    },
+    [desktop],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    if (!desktop) {
+      return () => {
+        mountedRef.current = false;
+      };
+    }
+    let active = true;
+    let timer: number | null = null;
+    const tick = async () => {
+      if (!active) return;
+      await refreshStatus(true);
+      if (active) {
+        timer = window.setTimeout(() => {
+          void tick();
+        }, 500);
       }
     };
-  }, []);
+    void tick();
+    return () => {
+      active = false;
+      mountedRef.current = false;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [desktop, refreshStatus]);
 
-  const handleStopWithToast = useCallback(async () => {
-    const res = await backend.stop();
-    if (!res.ok) {
-      showToast(res.message);
-      return toFeedback(res);
+  useEffect(() => {
+    if (!deviceMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (pickerRef.current && !pickerRef.current.contains(ev.target as Node)) {
+        setDeviceMenuOpen(false);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setDeviceMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [deviceMenuOpen]);
+
+  useEffect(() => {
+    setApprovalError('');
+  }, [status.approvalId, status.phase]);
+
+  const handleStop = useCallback(async () => {
+    setBusy(true);
+    setActionError('');
+    setApprovalError('');
+    try {
+      await stopSession();
+      await refreshStatus(false);
+    } catch (err) {
+      setActionError(formatBackendError(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
-    showToast('远程会话已终止。');
-    return null;
-  }, [backend, showToast]);
+  }, [refreshStatus]);
 
-  useHotkeys(activeSession && backend.busyAction !== 'stop', handleStopWithToast);
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'F12' && !ev.repeat && desktop && status.phase !== 'idle') {
+        ev.preventDefault();
+        void handleStop();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [desktop, handleStop, status.phase]);
 
-  const handleStartViewer = useCallback(
-    async (invite: string, server: string, clipboard: boolean) => {
-      const res = await backend.start({
+  function validateServer(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (!isValidWssUrl(trimmed)) {
+      setActionError('请输入有效的 wss:// 服务器地址。');
+      return null;
+    }
+    return trimmed;
+  }
+
+  async function handleConnect(ev: FormEvent) {
+    ev.preventDefault();
+    const invite = viewerInvite.trim();
+    if (!invite) {
+      setActionError('请输入邀请码。');
+      inviteInputRef.current?.focus();
+      return;
+    }
+    const server = validateServer(serverUrl);
+    if (server === null) return;
+    setBusy(true);
+    setActionError('');
+    try {
+      await startSession({
         role: 'viewer',
         invite,
         server,
-        quality: preferences.quality,
-        hardware: preferences.hardware,
-        relay: Boolean(server) && preferences.forceTurn,
-        pixelPerfect: preferences.pixelPerfect,
-        clipboard,
+        quality: prefs.quality,
+        hardware: prefs.hardware,
+        relay: Boolean(server) && prefs.relay,
+        pixelPerfect: prefs.pixelPerfect,
+        clipboard: viewerClipboard,
       });
-      return toFeedback(res);
-    },
-    [backend, preferences],
-  );
+      setViewerInvite('');
+      setViewerInviteShown(false);
+      setViewerClipboard(false);
+      await refreshStatus(false);
+    } catch (err) {
+      setActionError(formatBackendError(err, invite));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }
 
-  const handleStartHost = useCallback(
-    async (server: string) => {
-      const res = await backend.start({
+  async function handleShare() {
+    const server = validateServer(serverUrl);
+    if (server === null) return;
+    setBusy(true);
+    setActionError('');
+    try {
+      await startSession({
         role: 'host',
         invite: '',
         server,
-        quality: preferences.quality,
-        hardware: preferences.hardware,
-        relay: Boolean(server) && preferences.forceTurn,
-        pixelPerfect: preferences.pixelPerfect,
+        quality: prefs.quality,
+        hardware: prefs.hardware,
+        relay: Boolean(server) && prefs.relay,
+        pixelPerfect: prefs.pixelPerfect,
         clipboard: false,
       });
-      return toFeedback(res);
-    },
-    [backend, preferences],
-  );
+      await refreshStatus(false);
+    } catch (err) {
+      setActionError(formatBackendError(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }
 
-  const handleUseForViewer = useCallback(
-    (endpoint: string) => {
-      setViewerMode('custom');
-      setViewerServer(endpoint);
-      setActiveTab('home');
-      showToast('已填入信令地址，请粘贴对方的邀请。');
-      window.setTimeout(() => {
-        inviteInputRef.current?.focus();
-      }, 40);
-    },
-    [showToast],
-  );
+  async function handlePasteInvite() {
+    setActionError('');
+    const text = await pasteText();
+    if (text === null) {
+      setActionError('无法读取剪贴板，请直接粘贴。');
+      inviteInputRef.current?.focus();
+      return;
+    }
+    setViewerInvite(text.trim());
+  }
 
-  const handleUseForHost = useCallback(
-    (endpoint: string) => {
-      setHostMode('custom');
-      setHostServer(endpoint);
-      setActiveTab('home');
-      showToast('已填入共享端的信令地址。');
-    },
-    [showToast],
-  );
+  async function handleApprove() {
+    const expectedId = status.approvalId.trim();
+    if (!expectedId || statusStale) {
+      setApprovalError('连接状态已过期，请稍后重试。');
+      return;
+    }
+    const draftControl = approvalDraft.id === expectedId ? approvalDraft.control : false;
+    const draftClipboard = approvalDraft.id === expectedId ? approvalDraft.clipboard : false;
 
-  const handleRemember = useCallback(
-    async (name: string, endpoint: string) => {
-      const res = await backend.remember(name, endpoint);
-      return toFeedback(res);
-    },
-    [backend],
-  );
+    setBusy(true);
+    setApprovalError('');
+    try {
+      const fresh = await refreshStatus(false);
+      if (
+        !fresh ||
+        fresh.phase !== 'approval' ||
+        fresh.role !== 'host' ||
+        fresh.approvalId.trim() !== expectedId
+      ) {
+        setApprovalError('请求已失效或变更，请重新确认。');
+        return;
+      }
+      await approveConnection(
+        expectedId,
+        draftControl,
+        fresh.clipboardRequested && draftClipboard,
+      );
+      await refreshStatus(false);
+    } catch (err) {
+      setApprovalError(formatBackendError(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }
 
-  const handleForget = useCallback(
-    async (name: string) => {
-      const res = await backend.forget(name);
-      return toFeedback(res);
-    },
-    [backend],
-  );
+  async function handleAddDevice(ev: FormEvent) {
+    ev.preventDefault();
+    const name = newDeviceName.trim();
+    const endpoint = newDeviceEndpoint.trim();
+    if (!name) {
+      setActionError('请输入设备名称。');
+      return;
+    }
+    if (!isValidWssUrl(endpoint)) {
+      setActionError('请输入有效的 wss:// 服务器地址。');
+      return;
+    }
+    setBusy(true);
+    setActionError('');
+    try {
+      await rememberDevice(name, endpoint);
+      setNewDeviceName('');
+      setNewDeviceEndpoint('');
+      await refreshStatus(false);
+    } catch (err) {
+      setActionError(formatBackendError(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }
+
+  async function handleRemoveDevice(name: string) {
+    setBusy(true);
+    setActionError('');
+    try {
+      await forgetDevice(name);
+      await refreshStatus(false);
+    } catch (err) {
+      setActionError(formatBackendError(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }
+
+  function handleSelectDevice(device: SavedDevice) {
+    setServerUrl(device.endpoint);
+    setDeviceMenuOpen(false);
+    setActionError('');
+    setTab('connect');
+  }
+
+  function toggleQuickTheme() {
+    const current = resolveTheme(prefs.theme);
+    updatePrefs({ theme: current === 'dark' ? 'light' : 'dark' });
+  }
+
+  const isSessionActive = status.phase !== 'idle' && status.phase !== 'error';
+  const showApprovalModal = status.phase === 'approval' && status.role === 'host';
+  const approvalControl =
+    approvalDraft.id === status.approvalId ? approvalDraft.control : false;
+  const approvalClipboard =
+    approvalDraft.id === status.approvalId && status.clipboardRequested
+      ? approvalDraft.clipboard
+      : false;
+  const backendErrorText =
+    status.phase === 'error' ? formatBackendError(status.message || '连接已中断。') : '';
+  const bannerMessage = backendErrorText || actionError || pollError;
+  const resolvedDark = resolveTheme(prefs.theme) === 'dark';
 
   return (
-    <div className="app-shell">
-      <IrisBackdrop />
+    <>
+      <div className="app-shell">
+        <header className="topbar">
+          <div className="brand">
+            <IrisMark size={30} />
+            <span className="brand-name">IrisDesk</span>
+          </div>
 
-      <CapsuleNav
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        phase={backend.status.phase}
-        isDesktop={backend.isDesktop}
-        savedCount={backend.status.devices.length}
-        resolvedTheme={resolvedTheme}
-        onToggleTheme={toggleLightDark}
-      />
+          <nav className="nav-pills" aria-label="主导航">
+            <button
+              type="button"
+              className={tab === 'connect' ? 'nav-pill is-active' : 'nav-pill'}
+              onClick={() => setTab('connect')}
+            >
+              <Monitor size={15} />
+              <span>连接</span>
+            </button>
+            <button
+              type="button"
+              className={tab === 'devices' ? 'nav-pill is-active' : 'nav-pill'}
+              onClick={() => setTab('devices')}
+            >
+              <Server size={15} />
+              <span>设备</span>
+            </button>
+            <button
+              type="button"
+              className={tab === 'settings' ? 'nav-pill is-active' : 'nav-pill'}
+              onClick={() => setTab('settings')}
+            >
+              <Settings size={15} />
+              <span>设置</span>
+            </button>
+          </nav>
 
-      <main className="main-content">
-        {activeSession && activeTab !== 'home' ? (
-          <ActiveSessionBar
-            status={backend.status}
-            stopping={backend.busyAction === 'stop'}
-            onStop={() => void handleStopWithToast()}
-            onGoHome={() => setActiveTab('home')}
-          />
-        ) : null}
+          <div className="topbar-end">
+            {status.phase !== 'idle' ? (
+              <div className="live-chip">
+                <button
+                  type="button"
+                  className="live-chip-state"
+                  onClick={() => setTab('connect')}
+                >
+                  <span
+                    className={
+                      status.phase === 'streaming'
+                        ? 'status-dot is-live'
+                        : status.phase === 'error'
+                          ? 'status-dot is-err'
+                          : 'status-dot is-pulse'
+                    }
+                  />
+                  <span>{COMPACT_PHASE[status.phase]}</span>
+                </button>
+                <button
+                  type="button"
+                  className="live-chip-stop"
+                  disabled={busy}
+                  aria-label="停止会话"
+                  onClick={() => void handleStop()}
+                >
+                  <Square size={11} fill="currentColor" />
+                </button>
+              </div>
+            ) : null}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="切换外观"
+              onClick={toggleQuickTheme}
+            >
+              {resolvedDark ? <Sun size={18} /> : <Moon size={18} />}
+            </button>
+          </div>
+        </header>
 
-        {activeTab === 'home' ? (
-          <HomeView
-            status={backend.status}
-            isDesktop={backend.isDesktop}
-            preferences={preferences}
-            busyAction={backend.busyAction}
-            viewerMode={viewerMode}
-            viewerServer={viewerServer}
-            hostMode={hostMode}
-            hostServer={hostServer}
-            inviteInputRef={inviteInputRef}
-            onViewerModeChange={setViewerMode}
-            onViewerServerChange={setViewerServer}
-            onHostModeChange={setHostMode}
-            onHostServerChange={setHostServer}
-            onStartViewer={handleStartViewer}
-            onStartHost={handleStartHost}
-            onStopSession={handleStopWithToast}
-            onOpenDevices={() => setActiveTab('devices')}
-          />
-        ) : null}
+        <main className="app-body">
+          <div className="stage">
+            {bannerMessage ? (
+              <div className="error-banner" role="alert">
+                <div className="error-banner-text">
+                  <AlertCircle size={17} />
+                  <span>{bannerMessage}</span>
+                </div>
+                {status.phase === 'error' ? (
+                  <button
+                    type="button"
+                    className="btn btn-text-danger"
+                    disabled={busy}
+                    onClick={() => void handleStop()}
+                  >
+                    停止
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="icon-btn-sm"
+                    aria-label="关闭提示"
+                    onClick={() => {
+                      setActionError('');
+                      setPollError('');
+                    }}
+                  >
+                    <X size={15} />
+                  </button>
+                )}
+              </div>
+            ) : null}
 
-        {activeTab === 'devices' ? (
-          <DevicesView
-            devices={backend.status.devices}
-            busyAction={backend.busyAction}
-            onRemember={handleRemember}
-            onForget={handleForget}
-            onUseForViewer={handleUseForViewer}
-            onUseForHost={handleUseForHost}
-          />
-        ) : null}
+            {tab === 'connect' ? (
+              isSessionActive ? (
+                <SessionPanel
+                  status={status}
+                  serverUrl={serverUrl}
+                  busy={busy}
+                  onStop={() => void handleStop()}
+                  onCopyError={setActionError}
+                />
+              ) : (
+                <div className="connect-stage">
+                  <div className="server-bar" ref={pickerRef}>
+                    <div className="server-leading">
+                      {serverUrl.trim() ? <Globe size={17} /> : <Wifi size={17} />}
+                      <label htmlFor="server-url-input" className="server-label">
+                        服务器
+                      </label>
+                    </div>
+                    <input
+                      id="server-url-input"
+                      type="text"
+                      className="server-input"
+                      value={serverUrl}
+                      onChange={(ev) => setServerUrl(ev.target.value)}
+                      placeholder="局域网 · wss://..."
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    {serverUrl ? (
+                      <button
+                        type="button"
+                        className="icon-btn-sm"
+                        aria-label="清空服务器"
+                        onClick={() => setServerUrl('')}
+                      >
+                        <X size={15} />
+                      </button>
+                    ) : null}
+                    {status.devices.length > 0 ? (
+                      <button
+                        type="button"
+                        className="picker-btn"
+                        aria-expanded={deviceMenuOpen}
+                        onClick={() => setDeviceMenuOpen((open) => !open)}
+                      >
+                        <span>设备</span>
+                        <ChevronDown size={14} />
+                      </button>
+                    ) : null}
+                    {deviceMenuOpen ? (
+                      <div className="picker-menu" role="menu">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={!serverUrl.trim() ? 'picker-item is-selected' : 'picker-item'}
+                          onClick={() => {
+                            setServerUrl('');
+                            setDeviceMenuOpen(false);
+                          }}
+                        >
+                          <span>局域网</span>
+                          {!serverUrl.trim() ? <Check size={14} /> : null}
+                        </button>
+                        {status.devices.map((dev) => {
+                          const selected = serverUrl.trim() === dev.endpoint;
+                          return (
+                            <button
+                              key={`${dev.name}:${dev.endpoint}`}
+                              type="button"
+                              role="menuitem"
+                              className={selected ? 'picker-item is-selected' : 'picker-item'}
+                              onClick={() => handleSelectDevice(dev)}
+                            >
+                              <span className="picker-item-copy">
+                                <strong>{dev.name}</strong>
+                                <small>{dev.endpoint}</small>
+                              </span>
+                              {selected ? <Check size={14} /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
 
-        {activeTab === 'diagnostics' ? (
-          <DiagnosticsView
-            status={backend.status}
-            isDesktop={backend.isDesktop}
-            lastSyncedAt={backend.lastSyncedAt}
-            pollError={backend.pollError}
-            onRefresh={() => void backend.refreshNow()}
-          />
-        ) : null}
+                  <div className="action-grid">
+                    <form className="hero-card" onSubmit={(ev) => void handleConnect(ev)}>
+                      <div className="card-head">
+                        <div className="icon-badge is-primary">
+                          <Monitor size={20} />
+                        </div>
+                        <h1 className="card-title">远程连接</h1>
+                      </div>
 
-        {activeTab === 'settings' ? (
-          <SettingsView
-            preferences={preferences}
-            themePreference={themePreference}
-            activeSession={activeSession}
-            onUpdatePreferences={updatePreferences}
-            onResetPreferences={() => {
-              resetPreferences();
-              showToast('已恢复默认传输参数。');
-            }}
-            onChangeTheme={setPreference}
-          />
-        ) : null}
-      </main>
+                      <div className="card-fields">
+                        <label htmlFor="viewer-invite-input" className="field-caption">
+                          邀请码
+                        </label>
+                        <div className="invite-field">
+                          <input
+                            ref={inviteInputRef}
+                            id="viewer-invite-input"
+                            type={viewerInviteShown ? 'text' : 'password'}
+                            className="invite-input"
+                            value={viewerInvite}
+                            onChange={(ev) => setViewerInvite(ev.target.value)}
+                            placeholder="输入邀请码"
+                            autoComplete="off"
+                            spellCheck={false}
+                          />
+                          <button
+                            type="button"
+                            className="icon-btn-sm"
+                            aria-label={viewerInviteShown ? '隐藏邀请码' : '显示邀请码'}
+                            onClick={() => setViewerInviteShown((shown) => !shown)}
+                          >
+                            {viewerInviteShown ? <EyeOff size={16} /> : <Eye size={16} />}
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn-sm"
+                            aria-label="粘贴邀请码"
+                            onClick={() => void handlePasteInvite()}
+                          >
+                            <ClipboardPaste size={16} />
+                          </button>
+                        </div>
 
-      <footer className="hotkey-footer" aria-label="快捷键提示">
-        <div className="hotkey-footer__group">
-          <span>远程窗口</span>
-          <span className="hotkey-pill">
-            <kbd className="kbd">F8</kbd> 切换输入法
-          </span>
-          <span className="hotkey-pill">
-            <kbd className="kbd">F11</kbd> 切换全屏
-          </span>
-        </div>
-        <span className="hotkey-pill">
-          管理窗口或远程窗口 <kbd className="kbd">F12</kbd> 结束会话
-        </span>
-      </footer>
+                        <div className="inline-toggle">
+                          <span className="setting-label">请求剪贴板</span>
+                          <Switch
+                            checked={viewerClipboard}
+                            onChange={setViewerClipboard}
+                            disabled={busy}
+                            ariaLabel="请求剪贴板"
+                          />
+                        </div>
+                      </div>
 
-      {backend.status.phase === 'approval' && backend.status.role === 'host' ? (
-        <ApprovalModal
-          key={backend.status.approvalId}
-          status={backend.status}
-          busyAction={backend.busyAction}
-          pollError={backend.pollError}
-          onApprove={async (id, control, clipboard) =>
-            toFeedback(await backend.approve(id, control, clipboard))
+                      <button
+                        type="submit"
+                        className="btn btn-filled btn-block"
+                        disabled={busy || !viewerInvite.trim()}
+                      >
+                        连接
+                      </button>
+                    </form>
+
+                    <section className="hero-card hero-card-share">
+                      <div className="card-head">
+                        <div className="icon-badge is-tertiary">
+                          <Radio size={20} />
+                        </div>
+                        <h2 className="card-title">共享本机</h2>
+                      </div>
+
+                      <div className="share-visual">
+                        <div className="share-halo">
+                          <IrisMark size={44} />
+                        </div>
+                        <span className="target-pill">
+                          {serverUrl.trim() ? <Globe size={13} /> : <Wifi size={13} />}
+                          <span>{formatServerHost(serverUrl)}</span>
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="btn btn-tonal btn-block"
+                        disabled={busy}
+                        onClick={() => void handleShare()}
+                      >
+                        生成邀请码
+                      </button>
+                    </section>
+                  </div>
+                </div>
+              )
+            ) : null}
+
+            {tab === 'devices' ? (
+              <section className="panel-card">
+                <form className="device-form" onSubmit={(ev) => void handleAddDevice(ev)}>
+                  <input
+                    type="text"
+                    className="m3-input"
+                    value={newDeviceName}
+                    onChange={(ev) => setNewDeviceName(ev.target.value)}
+                    placeholder="名称"
+                    autoComplete="off"
+                  />
+                  <input
+                    type="text"
+                    className="m3-input m3-input-mono"
+                    value={newDeviceEndpoint}
+                    onChange={(ev) => setNewDeviceEndpoint(ev.target.value)}
+                    placeholder="wss://..."
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button
+                    type="submit"
+                    className="btn btn-filled"
+                    disabled={busy || !newDeviceName.trim() || !newDeviceEndpoint.trim()}
+                  >
+                    <Plus size={16} />
+                    <span>保存</span>
+                  </button>
+                </form>
+
+                {status.devices.length === 0 ? (
+                  <div className="empty-state">
+                    <Server size={24} />
+                    <span>暂无设备</span>
+                  </div>
+                ) : (
+                  <ul className="device-list">
+                    {status.devices.map((dev) => {
+                      const active = serverUrl.trim() === dev.endpoint;
+                      return (
+                        <li
+                          key={`${dev.name}:${dev.endpoint}`}
+                          className={active ? 'device-row is-active' : 'device-row'}
+                        >
+                          <button
+                            type="button"
+                            className="device-select"
+                            onClick={() => handleSelectDevice(dev)}
+                          >
+                            <span className="device-name">{dev.name}</span>
+                            <span className="device-url">{dev.endpoint}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn-sm is-danger"
+                            disabled={busy}
+                            aria-label={`删除 ${dev.name}`}
+                            onClick={() => void handleRemoveDevice(dev.name)}
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </section>
+            ) : null}
+
+            {tab === 'settings' ? (
+              <section className="panel-card settings-list">
+                <div className="setting-row">
+                  <span className="setting-label">画质</span>
+                  <Segmented
+                    value={prefs.quality}
+                    options={QUALITY_OPTIONS}
+                    ariaLabel="画质"
+                    onChange={(quality) => updatePrefs({ quality })}
+                  />
+                </div>
+                <div className="setting-row">
+                  <span className="setting-label">硬件加速</span>
+                  <Switch
+                    checked={prefs.hardware}
+                    ariaLabel="硬件加速"
+                    onChange={(hardware) => updatePrefs({ hardware })}
+                  />
+                </div>
+                <div className="setting-row">
+                  <span className="setting-label">强制中继</span>
+                  <Switch
+                    checked={prefs.relay}
+                    ariaLabel="强制中继"
+                    onChange={(relay) => updatePrefs({ relay })}
+                  />
+                </div>
+                <div className="setting-row">
+                  <span className="setting-label">像素对齐</span>
+                  <Switch
+                    checked={prefs.pixelPerfect}
+                    ariaLabel="像素对齐"
+                    onChange={(pixelPerfect) => updatePrefs({ pixelPerfect })}
+                  />
+                </div>
+                <div className="setting-row">
+                  <span className="setting-label">外观</span>
+                  <Segmented
+                    value={prefs.theme}
+                    options={THEME_OPTIONS}
+                    ariaLabel="外观"
+                    onChange={(theme) => updatePrefs({ theme })}
+                  />
+                </div>
+              </section>
+            ) : null}
+          </div>
+        </main>
+      </div>
+
+      {showApprovalModal ? (
+        <ApprovalDialog
+          peer={status.peer}
+          approvalId={status.approvalId}
+          clipboardRequested={status.clipboardRequested}
+          allowControl={approvalControl}
+          allowClipboard={approvalClipboard}
+          onToggleControl={(control) =>
+            setApprovalDraft({
+              id: status.approvalId,
+              control,
+              clipboard: approvalClipboard,
+            })
           }
-          onRefuse={async () => toFeedback(await backend.stop())}
+          onToggleClipboard={(clipboard) =>
+            setApprovalDraft({
+              id: status.approvalId,
+              control: approvalControl,
+              clipboard,
+            })
+          }
+          onApprove={() => void handleApprove()}
+          onReject={() => void handleStop()}
+          busy={busy}
+          stale={statusStale}
+          error={approvalError}
         />
       ) : null}
-
-      {toast ? (
-        <div className="toast-banner" role="status" aria-live="polite">
-          {toast}
-        </div>
-      ) : null}
-    </div>
+    </>
   );
 }
