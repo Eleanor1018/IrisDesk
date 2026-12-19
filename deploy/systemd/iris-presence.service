@@ -1,0 +1,21 @@
+[Unit]
+Description=IrisDesk authenticated device presence
+
+[Service]
+DynamicUser=yes
+PrivateNetwork=yes
+Environment=IRIS_BIND=127.0.0.1:9099
+Environment=IRIS_TRUST_PROXY=1
+ExecStart=/opt/irisdesk/bin/iris-presence
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_UNIX
+LimitCORE=0
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

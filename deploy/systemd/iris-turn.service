@@ -1,0 +1,26 @@
+[Unit]
+Description=IrisDesk authenticated TURN and STUN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+RuntimeDirectory=iris-turn
+RuntimeDirectoryMode=0700
+LoadCredential=turnserver.conf:/etc/irisdesk/turnserver.conf
+ExecStart=/opt/irisdesk/bin/turnserver -c %d/turnserver.conf
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+LimitNOFILE=16384
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

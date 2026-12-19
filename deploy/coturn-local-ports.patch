@@ -1,0 +1,62 @@
+--- a/src/server/ns_turn_ioalib.h
++++ b/src/server/ns_turn_ioalib.h
+@@ -299,6 +299,8 @@
+ void set_ioa_socket_sub_session(ioa_socket_handle s, tcp_connection *tc);
+ int register_callback_on_ioa_socket(ioa_engine_handle e, ioa_socket_handle s, int event_type, ioa_net_event_handler cb,
+                                     void *ctx, int clean_preexisting);
++bool ioa_local_relay_allowed(ioa_engine_handle e, const ioa_addr *peer);
++
+ int send_data_from_ioa_socket_nbh(ioa_socket_handle s, ioa_addr *dest_addr, ioa_network_buffer_handle nbh, int ttl,
+                                   int tos, int *skip);
+ void close_ioa_socket(ioa_socket_handle s);
+--- a/src/apps/relay/ns_ioalib_engine_impl.c
++++ b/src/apps/relay/ns_ioalib_engine_impl.c
+@@ -4300,6 +4300,22 @@
+   return rc;
+ }
+
++/* A NAT public/private mapping implicitly whitelists the relay's own
++ * address. Restrict it to this instance's allocated UDP ports. */
++bool ioa_local_relay_allowed(ioa_engine_handle e, const ioa_addr *peer) {
++  if (!e || !e->tp || !e->relay_addrs || !peer) {
++    return false;
++  }
++  for (size_t i = 0; i < e->relays_number; ++i) {
++    if (addr_eq_no_port(&e->relay_addrs[i], peer)) {
++      const int port = addr_get_port(peer);
++      return port > 0 &&
++             turnipports_is_allocated(e->tp, STUN_ATTRIBUTE_TRANSPORT_UDP_VALUE, peer, (uint16_t)port) == 1;
++    }
++  }
++  return true;
++}
++
+ int send_data_from_ioa_socket_nbh(ioa_socket_handle s, ioa_addr *dest_addr, ioa_network_buffer_handle nbh, int ttl,
+                                   int tos, int *skip) {
+   int ret = -1;
+@@ -4332,6 +4348,13 @@
+     }
+
+     if (ioa_socket_tobeclosed(s) || !s->e) {
++      break;
++    }
++
++    /* TURN permissions are IP-wide. Recheck the destination for every
++     * send indication and channel write, including after peer teardown. */
++    if ((s->sat == RELAY_SOCKET || s->sat == RELAY_RTCP_SOCKET) &&
++        s->st == UDP_SOCKET && !ioa_local_relay_allowed(s->e, dest_addr)) {
+       break;
+     }
+
+--- a/src/server/ns_turn_server.c
++++ b/src/server/ns_turn_server.c
+@@ -377,6 +377,9 @@
+       return 0;
+     }
+
++    if (!ioa_local_relay_allowed(server->e, peer_addr)) {
++      return 0;
++    }
+     if (server->ip_whitelist) {
+       // White listing of addr ranges
+       for (int i = server->ip_whitelist->ranges_number - 1; i >= 0; --i) {

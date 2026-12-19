@@ -1,0 +1,58 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+	default_sni @PUBLIC_IP@
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 5s
+			idle 60s
+		}
+	}
+	log default {
+		output discard
+	}
+}
+
+https://:443 {
+	bind @BIND_IP@
+	tls {$CREDENTIALS_DIRECTORY}/fullchain.pem {$CREDENTIALS_DIRECTORY}/privkey.pem
+	header -Server
+
+	@presence {
+		method GET
+		path /iris-@TOKEN@/iris/presence
+		header_regexp Upgrade (?i)^websocket$
+	}
+	handle @presence {
+		rewrite * /iris/presence
+		reverse_proxy unix//run/irisdesk/presence.sock {
+			header_up X-Iris-Client-IP {remote_host}
+			header_up -Referer
+		}
+	}
+
+	@signal {
+		method GET
+		path /iris-@TOKEN@
+		header_regexp Upgrade (?i)^websocket$
+	}
+	handle @signal {
+		rewrite * /
+		reverse_proxy unix//run/irisdesk/signal.sock {
+			header_up Host iris-signal.internal
+			header_up -Referer
+			transport http {
+				versions 1.1
+				tls
+				tls_server_name iris-signal.internal
+				tls_trust_pool file {$CREDENTIALS_DIRECTORY}/signal-ca.pem
+			}
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

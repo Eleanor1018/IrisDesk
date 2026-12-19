@@ -1,0 +1,27 @@
+[Unit]
+Description=IrisDesk isolated CrossDesk signaling server
+
+[Service]
+User=iris-signal
+Group=iris-signal
+PrivateNetwork=yes
+WorkingDirectory=/opt/irisdesk/bin
+EnvironmentFile=/etc/irisdesk/crossdesk.env
+ExecStart=/opt/irisdesk/bin/crossdesk_server 9099
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/crossdesk/db /var/log/crossdesk
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0077
+LimitCORE=0
+LimitNOFILE=8192
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

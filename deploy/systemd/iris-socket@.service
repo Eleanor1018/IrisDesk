@@ -1,0 +1,16 @@
+[Unit]
+Description=IrisDesk local bridge to %i
+BindsTo=iris-%i.service
+After=iris-%i.service
+JoinsNamespaceOf=iris-%i.service
+
+[Service]
+DynamicUser=yes
+PrivateNetwork=yes
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:9099
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_INET AF_UNIX
+LimitCORE=0

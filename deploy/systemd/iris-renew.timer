@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the short-lived IrisDesk certificate every six hours
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:12:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=IrisDesk private socket for %i
+
+[Socket]
+ListenStream=/run/irisdesk/%i.sock
+SocketUser=iris-edge
+SocketGroup=iris-edge
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Renew IrisDesk short-lived IP certificate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/irisdesk/acme/bin/certbot renew --quiet --no-random-sleep-on-renew --cert-name irisdesk --config-dir /etc/irisdesk/acme --work-dir /var/lib/irisdesk/acme --logs-dir /var/log/irisdesk/acme --deploy-hook "/usr/bin/systemctl restart iris-edge.service"
+UMask=0077
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/irisdesk/acme /var/lib/irisdesk/acme /var/log/irisdesk/acme
+NoNewPrivileges=yes
+LimitCORE=0
