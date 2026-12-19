@@ -15,7 +15,7 @@ pub struct Proof {
     signature: String,
 }
 
-pub struct DeviceKey(SigningKey);
+pub struct DeviceKey(pub(super) SigningKey);
 
 impl DeviceKey {
     pub fn from_seed(seed: &[u8; 32]) -> Self {

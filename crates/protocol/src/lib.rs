@@ -1,6 +1,8 @@
 //! The invitation key is unique to one connection. Authentication binds the role,
 //! message lane and version to the payload, even across signaling retries.
 #![forbid(unsafe_code)]
+#[cfg(feature = "directory")]
+mod directory;
 mod identity;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use hmac::{Hmac, Mac};
