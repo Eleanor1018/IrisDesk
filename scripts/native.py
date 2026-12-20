@@ -31,7 +31,7 @@ def prepare(desktop=True):
         sys.exit("Unexpected checkout in .native/minirtc. Move it aside before building.")
     for name in ("require-srtp.patch", "verify-channel.patch", "relay-idr.patch",
                  "relay-startup.patch", "relay-nomination.patch", "secure-ready-stats.patch",
-                 "turn-drain.patch"):
+                 "turn-drain.patch", "pending-turn.patch"):
         patch = NATIVE / name
         if subprocess.run(["git", "apply", "--reverse", "--check", patch],
                           cwd=TREE, stderr=subprocess.DEVNULL).returncode:
