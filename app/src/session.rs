@@ -175,7 +175,7 @@ pub fn run(
             session.step.can_resume(call.recovering(), automatic)
         })
         && !stop.load(Ordering::Acquire)
-        && (session.network_lost || session.transport.interrupted())
+        && session.network_lost
     {
         return Ok(Exit::Network);
     }
@@ -215,6 +215,7 @@ impl Session<'_> {
         let mut check_at = Instant::now();
         let mut pending = Vec::new();
         let mut started = false;
+        let mut probing = false;
         let mut last_tick = SystemTime::now();
         while !stop.load(Ordering::Acquire) {
             // On macOS Instant can pause during sleep. Check elapsed wall time
@@ -228,8 +229,14 @@ impl Session<'_> {
                 }
                 self.transport.resume()?;
             }
-            pending.extend(self.transport.poll()?);
+            let messages = self.transport.poll().inspect_err(|_| {
+                self.network_lost = self.transport.interrupted();
+            })?;
+            pending.extend(messages);
             if let Some(call) = self.call.as_mut() {
+                if !self.transport.ready() {
+                    call.check_deadline(Instant::now())?;
+                }
                 call.publish(self.transport.take_private_invite(), self.transport.ready());
             }
             if pending.len() > 256 {
@@ -242,7 +249,12 @@ impl Session<'_> {
             }
             // Poll before honoring a directory hint: rejection, identity,
             // TLS and close events must win even if a new Dial is queued.
-            if pending.is_empty() && self.call.as_deref_mut().is_some_and(Call::retry_requested) {
+            if pending.is_empty()
+                && self
+                    .call
+                    .as_deref_mut()
+                    .is_some_and(|call| call.retry_requested(self.step == Step::Active))
+            {
                 self.network_lost = true;
                 return Err(LOST.into());
             }
@@ -274,15 +286,25 @@ impl Session<'_> {
                     }
                 }
                 // Never execute stale input after liveness expires.
-                if now.saturating_duration_since(self.last_seen) > GRACE {
+                let silent = now.saturating_duration_since(self.last_seen);
+                if silent > GRACE {
                     self.network_lost = true;
                     return Err(LOST.into());
+                }
+                // Revalidate a possibly stale presence socket while media still
+                // has time to recover. This check alone never restarts a call.
+                if self.step == Step::Active && silent >= HEARTBEAT * 3 && !probing {
+                    if let Some(call) = &self.call {
+                        call.recheck_directory();
+                        probing = true;
+                    }
                 }
                 for msg in pending.drain(..) {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
                     self.last_seen = now;
+                    probing = false;
                     self.receive(msg, &app)?;
                 }
                 if let Ok(approval) = commands.try_recv() {

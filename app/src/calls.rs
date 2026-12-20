@@ -189,8 +189,10 @@ fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
             }
         }
     }
-    // A retry after a local stop or an app restart must never start a capture.
-    if letter.note != Note::Dial || letter.round != 0 {
+    // End may have been lost with the previous directory socket. Answer a
+    // stale offer or retry so the other side can stop instead of waiting for
+    // a new invitation. Never respond to terminal messages or start capture.
+    if matches!(letter.note, Note::Busy | Note::End) {
         return;
     }
     let Ok(route) = app.state::<Hub>().route(peer) else {
@@ -201,7 +203,10 @@ fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
     }
     let sender = route.sender.clone();
     let id = letter.call;
-    if !matches!(app.state::<Devices>().claim_call(peer, &id), Ok(true)) {
+    if letter.round != 0
+        || letter.note != Note::Dial
+        || !matches!(app.state::<Devices>().claim_call(peer, &id), Ok(true))
+    {
         sender.send(
             peer,
             Letter {
@@ -289,8 +294,10 @@ impl Recovery {
         })
     }
 
-    fn requested(&self, msg: &Letter) -> bool {
-        self.attempts != 0 && self.round.checked_add(1) == Some(msg.round) && msg.note == Note::Dial
+    fn requested(&self, msg: &Letter, active: bool) -> bool {
+        (active || self.attempts != 0)
+            && self.round.checked_add(1) == Some(msg.round)
+            && msg.note == Note::Dial
     }
 
     fn presented(&mut self) {
@@ -335,7 +342,7 @@ impl Call {
         )
     }
 
-    fn send(&self, note: Note) {
+    fn send(&self, note: Note) -> bool {
         self.route.sender.send(
             &self.route.peer,
             Letter {
@@ -343,7 +350,7 @@ impl Call {
                 round: self.recovery.round,
                 note,
             },
-        );
+        )
     }
     pub fn check_key(&self, key: Option<&iris_protocol::DeviceKey>) -> Result<(), String> {
         if key.is_none_or(|key| key.id() != self.route.local) {
@@ -413,15 +420,17 @@ impl Call {
             now + self.recovery.backoff()
         };
         while !stop.load(Ordering::Acquire) && Instant::now() < end {
-            // Only on a failed recovery can a host prompt the viewer to
-            // redial. A nonzero Dial cannot create a call, and the host still
-            // waits for a matching Dial before creating an invitation.
-            if self.pending_dial.is_none()
-                && (!options.host() || self.recovery.attempts > 1)
-                && Instant::now() >= dial
-            {
-                self.send(Note::Dial);
-                dial = Instant::now() + Duration::from_secs(2);
+            // Either side may notice the old route is gone first. A host's
+            // hint cannot start a call or take the place of a viewer's Dial.
+            if self.pending_dial.is_none() && Instant::now() >= dial {
+                // While offline nothing is queued. Notice mutual presence
+                // without spending a full redial interval.
+                dial = Instant::now()
+                    + if self.send(Note::Dial) {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_millis(150)
+                    };
             }
             if let Some(msg) = self
                 .pending_dial
@@ -433,7 +442,7 @@ impl Call {
                 }
                 // A host can fail before it has published any offer. The viewer
                 // still owns the next Dial and must never reuse the old invite.
-                if !options.host() && self.recovery.requested(&msg) {
+                if !options.host() && self.recovery.requested(&msg, false) {
                     self.advance()?;
                     dial = Instant::now() + self.recovery.backoff();
                     continue;
@@ -457,19 +466,32 @@ impl Call {
 
     pub fn advance(&mut self) -> Result<(), String> {
         self.offer = None;
-        self.recovery.advance(Instant::now())
+        self.recovery.advance(Instant::now())?;
+        self.route.sender.recheck();
+        Ok(())
     }
 
     pub fn recovering(&self) -> bool {
         self.recovery.attempts != 0
     }
 
+    pub fn check_deadline(&self, now: Instant) -> Result<(), String> {
+        if self.recovery.deadline.is_some_and(|end| now >= end) {
+            return Err(RECOVERY_LIMIT.into());
+        }
+        Ok(())
+    }
+
+    pub fn recheck_directory(&self) {
+        self.route.sender.recheck();
+    }
+
     pub fn presented(&mut self) {
         self.recovery.presented();
     }
 
-    pub fn retry_requested(&mut self) -> bool {
-        if !self.recovering() {
+    pub fn retry_requested(&mut self, active: bool) -> bool {
+        if !active && !self.recovering() {
             return false;
         }
         // Keep a matching Dial for prepare() instead of waiting for a resend.
@@ -477,7 +499,7 @@ impl Call {
             .rx
             .try_iter()
             .take(16)
-            .find(|msg| msg.call == self.id && self.recovery.requested(msg));
+            .find(|msg| msg.call == self.id && self.recovery.requested(msg, active));
         self.pending_dial.is_some()
     }
 }
@@ -515,20 +537,24 @@ mod tests {
             round: 1,
             note: Note::Dial,
         };
-        assert!(!recovery.requested(&msg));
+        assert!(!recovery.requested(&msg, false));
+        assert!(recovery.requested(&msg, true));
         recovery.advance(Instant::now()).unwrap();
         for round in [0, 1, 3, u32::MAX] {
             msg.round = round;
-            assert!(!recovery.requested(&msg));
+            assert!(!recovery.requested(&msg, false));
+            assert!(!recovery.requested(&msg, true));
         }
         msg.round = 2;
         for note in [Note::End, Note::Busy, Note::Offer(String::new())] {
             msg.note = note;
-            assert!(!recovery.requested(&msg));
+            assert!(!recovery.requested(&msg, false));
+            assert!(!recovery.requested(&msg, true));
         }
         msg.note = Note::Dial;
-        assert!(recovery.requested(&msg));
+        assert!(recovery.requested(&msg, false));
         recovery.presented();
-        assert!(!recovery.requested(&msg));
+        assert!(!recovery.requested(&msg, false));
+        assert!(recovery.requested(&msg, true));
     }
 }
