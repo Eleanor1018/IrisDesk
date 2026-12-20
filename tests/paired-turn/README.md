@@ -23,6 +23,14 @@ cargo fetch --locked --manifest-path server/Cargo.toml
 python3 tests/paired-turn/verify.py
 ```
 
+以下附加用例在真实中继断开后，让测试副本中的一端在首次重连时报告一次网络故障。`host` 在发布邀请前失败，`viewer` 在加入前失败，`host-after-offer` 在邀请发出后立即失败，考验主控收到旧邀请与新轮次通知时的处理。双方必须在同一呼叫内协调下一轮 `Dial`，重新核验身份、授权、首帧和输入。
+
+```sh
+python3 tests/paired-turn/verify.py --fail-once host
+python3 tests/paired-turn/verify.py --fail-once viewer
+python3 tests/paired-turn/verify.py --fail-once host-after-offer
+```
+
 验收使用 Cargo 离线构建，默认将源码副本、编译产物和证书放在临时目录。反复运行可用 `--target-dir ./target` 保留编译缓存。首次准备完成后，运行无需云服务、真实设备、辅助功能、真实键鼠输入、屏幕录制或系统信任库变更。
 
 ## 验收标准
