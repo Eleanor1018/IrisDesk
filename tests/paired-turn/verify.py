@@ -128,22 +128,41 @@ class Network:
         self.connections = {"TURN": set(), "signal": set(), "presence": set()}
         self.offline = False
         self.retired = set()
+        self.discarded = 0
+
+    def discard(self, writer):
+        if writer not in self.retired:
+            return False
+        self.discarded += 1
+        return True
+
+    def blocked(self, kind):
+        return self.offline and (self.handover != "directory" or kind == "presence")
 
     async def interrupt(self):
         groups = self.connections if self.handover else {"TURN": self.connections["TURN"]}
+        if self.handover == "directory":
+            groups = {"presence": self.connections["presence"]}
         if not all(groups.values()):
             raise RuntimeError("Expected open connections on every affected path")
         self.offline = bool(self.handover)
         for name, streams in groups.items():
             print(f"Interrupting {len(streams)} {name} connections", flush=True)
             for front, back in list(streams):
-                if self.handover == "stall":
+                if self.handover in ("stall", "jitter"):
                     # Simulate an old NAT binding that silently drops traffic.
                     self.retired.update([front, back])
                 else:
                     front.transport.abort()
                     back.transport.abort()
-        if self.offline:
+        if self.handover == "jitter":
+            await asyncio.sleep(1.2)
+            self.retired.clear()
+            self.offline = False
+            if not self.discarded:
+                raise RuntimeError("No traffic discarded during jitter")
+            print("Original route available again", flush=True)
+        elif self.offline:
             await asyncio.sleep(4)
             self.source = self.replacement or IP
             self.offline = False
@@ -152,7 +171,7 @@ class Network:
 
 async def copy_stream(reader, writer, network):
     while chunk := await reader.read(65536):
-        if writer in network.retired:
+        if network.discard(writer):
             continue
         writer.write(chunk)
         await writer.drain()
@@ -181,7 +200,7 @@ async def delayed_stream(reader, writer, network):
             if not chunk:
                 return
             await asyncio.sleep(max(0, due - loop.time()))
-            if writer not in network.retired:
+            if not network.discard(writer):
                 writer.write(chunk)
                 await writer.drain()
     finally:
@@ -193,12 +212,12 @@ async def bridge(reader, writer, port, network, kind, *, header=b"", tls=None):
     upstream = None
     streams = network.connections[kind]
     try:
-        if network.offline:
+        if network.blocked(kind):
             return
         source = network.source
         other, upstream = await asyncio.open_connection(
             IP, port, ssl=tls, local_addr=(source, 0))
-        if network.offline or network.source != source:
+        if network.blocked(kind) or network.source != source:
             return
         if network.replacement and upstream.get_extra_info("sockname")[0] == network.replacement:
             network.reopened.add(kind)
@@ -234,6 +253,7 @@ async def run_client(binary, repo, temp, ca, wss, network):
     variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     env[variable] = str(repo / "native/out")
     env["IRIS_FIXTURE_STOP"] = network.stop or ""
+    env["IRIS_FIXTURE_HANDOVER"] = network.handover or ""
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
@@ -321,8 +341,8 @@ def main():
     parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
                                                 "initial-host", "initial-viewer", "allocation"],
                         help="simulate one failure during initial ICE or recovery")
-    parser.add_argument("--handover", choices=["drop", "stall"],
-                        help="lose TURN, signaling and presence at once, then reopen a fresh path")
+    parser.add_argument("--handover", choices=["drop", "stall", "directory", "jitter"],
+                        help="replace all routes, disconnect only presence, or briefly drop traffic")
     parser.add_argument("--replacement-source", type=ipaddress.IPv4Address,
                         help="a second local IPv4 source to bind on new loopback upstream sockets")
     parser.add_argument("--slow-turn", action="store_true",
@@ -330,6 +350,8 @@ def main():
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
+    if options.handover in ("directory", "jitter") and (options.fail_once or options.replacement_source):
+        parser.error("continuity tests require the original route and no additional failure")
     if options.stop_offline and (options.handover != "drop" or options.fail_once
                                  or options.replacement_source):
         parser.error("--stop-offline requires --handover drop without another fault or source change")
@@ -364,8 +386,11 @@ def main():
             if not network.rejected:
                 raise RuntimeError("No initial TURN connections were rejected")
             print(f"PASS retried after {network.rejected} rejected TURN connections")
-    print("PASS paired TURN offline stop" if options.stop_offline
-          else "PASS paired TURN interruption and recovery")
+    if options.handover in ("directory", "jitter"):
+        print("PASS paired TURN stream continuity")
+    else:
+        print("PASS paired TURN offline stop" if options.stop_offline
+              else "PASS paired TURN interruption and recovery")
 
 
 if __name__ == "__main__":

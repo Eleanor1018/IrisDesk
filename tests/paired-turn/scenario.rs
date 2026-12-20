@@ -9,7 +9,7 @@ fn wait(
     name: &str,
     host: &AppHandle,
     viewer: &AppHandle,
-    check: impl Fn(&Status, &Status) -> bool,
+    mut check: impl FnMut(&Status, &Status) -> bool,
 ) {
     let start = Instant::now();
     loop {
@@ -93,6 +93,29 @@ fn main() -> Result<(), String> {
         if round == 1 {
             interrupted = Some(Instant::now());
             std::fs::write("cut-turn", b"").unwrap();
+            let fault = std::env::var("IRIS_FIXTURE_HANDOVER").unwrap_or_default();
+            if matches!(fault.as_str(), "directory" | "jitter") {
+                let mut saw_offline = false;
+                // Observe beyond the full media grace window. A route must
+                // recover in place, with the same authorization and capture.
+                wait("single continuous stream", &host, &viewer, |h, v| {
+                    saw_offline |= !h.peers[0].online && !v.peers[0].online;
+                    assert!(h.phase == Phase::Streaming && v.phase == Phase::Streaming);
+                    assert!(h.control_granted && v.control_granted);
+                    assert!(h.route == "TURN" && v.route == "TURN");
+                    assert_eq!(STARTS.load(SeqCst), 1);
+                    assert_eq!(PRESENTED.load(SeqCst), 1);
+                    assert_eq!(CAPTURES.load(SeqCst), 1);
+                    assert_eq!(INPUTS.load(SeqCst), 1);
+                    interrupted.unwrap().elapsed() >= Duration::from_secs(9)
+                        && h.peers[0].online
+                        && v.peers[0].online
+                        && v.fps > 0
+                });
+                assert!(fault != "directory" || saw_offline);
+                assert_eq!(*RECEIVED.lock().unwrap(), expected);
+                break;
+            }
             wait(
                 "both peers released old capture and input",
                 &host,

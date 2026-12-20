@@ -60,14 +60,25 @@ python3 tests/paired-turn/verify.py --handover stall --replacement-source "$(ipc
 
 用 `--handover drop --stop-offline host` 或 `--handover drop --stop-offline viewer` 检查离线期间主动结束的情况。两端的旧输入和采集都退出且双方目录都离线后，指定的一端停止。重新上线后双方都必须退出原呼叫，总共只能有一次采集和一次首帧确认。
 
+## 验证串流连续性
+
+`directory` 只中断在线目录 4 秒，要求双方先看到目录离线，再恢复互见。信令和中继照常传输。`jitter` 将三类连接的流量丢弃 1.2 秒，保留原套接字并恢复转发。代理会核对故障期间确有数据被丢弃。
+
+```sh
+python3 tests/paired-turn/verify.py --handover directory
+python3 tests/paired-turn/verify.py --handover jitter
+```
+
+这两种测试不更换源地址，不叠加其他故障。连续观察至少 9 秒，须保持同一场串流、一次采集、一次首帧确认、原键鼠权限和输入记录。主控应再次收到画面。随后撤权，双方都应退出。成功时输出 `PASS paired TURN stream continuity`。
+
 验收使用 Cargo 离线构建，默认将源码副本、编译产物和证书放在临时目录。反复运行可用 `--target-dir ./target` 保留编译缓存。首次准备完成后，运行无需云服务、真实设备、辅助功能、真实键鼠输入、屏幕录制或系统信任库变更。
 
 ## 验收标准
 
 1. 在线目录确认双方互见。主控用 `dial_peer` 拨号，强制 TURN。两端进入串流，主控解码出带移动色块的合成帧并确认显示。
 2. 仅允许首帧确认后的 6 个操作，包含按键、中文、鼠标和释放事件。模拟输入只写入内存。剪贴板未授权，若尝试初始化则测试失败。
-3. TCP 连接中断后，双方进入重连，旧采集和输入对象全部释放。双方沿 TURN 重新建立连接，再次确认画面与输入，身份一致且旧会话资源未复用。
-4. 被控端将权限改为每次询问后，双方会话停止。Pion 报告实际转发数大于零，脚本以退出码 0 和 `PASS paired TURN interruption and recovery` 结束。
+3. 中继确实断开且没有主动停止时，双方进入重连，旧采集和输入对象全部释放。双方沿 TURN 重新建立连接，再次确认画面与输入，身份一致且旧会话资源未复用。
+4. 被控端将权限改为每次询问后，双方会话停止。Pion 报告实际转发数大于零，脚本以退出码 0 和对应测试的 `PASS` 消息结束。
 
 ## 范围
 
