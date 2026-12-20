@@ -95,14 +95,15 @@ public:
     if (pw_core_add_listener(core_, &core_hook_, &core_events_, this) < 0)
       return false;
 
-    const auto serial = std::to_string(portal.serial);
+    const auto serial = std::to_string(portal.monitor.serial);
     auto *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY,
                                     "Capture", PW_KEY_MEDIA_ROLE, "Screen", nullptr);
     if (!props)
       return false;
     // Newer portals provide a non-reusable serial. Older ones provide only
     // a node id scoped to their restricted PipeWire remote.
-    if (portal.serial && pw_properties_set(props, PW_KEY_TARGET_OBJECT, serial.c_str()) < 0) {
+    if (portal.monitor.serial &&
+        pw_properties_set(props, PW_KEY_TARGET_OBJECT, serial.c_str()) < 0) {
       pw_properties_free(props);
       return false;
     }
@@ -147,7 +148,7 @@ public:
                                              PW_STREAM_FLAG_MAP_BUFFERS |
                                              PW_STREAM_FLAG_DONT_RECONNECT);
     return params && pw_stream_connect(stream_, PW_DIRECTION_INPUT,
-                                        portal.serial ? PW_ID_ANY : portal.node,
+                                        portal.monitor.serial ? PW_ID_ANY : portal.monitor.node,
                                         flags, &params, 1) >= 0;
   }
 
@@ -159,13 +160,15 @@ public:
 
 class Wayland final : public Capture {
   std::atomic<bool> stopping_{false};
-  std::atomic<int> status_{0};
+  // -1 terminated, 0 starting / view only, 1 control and first frame ready.
+  std::atomic<int> state_{0};
+  PortalQueue pending_;
   std::thread worker_;
 
-  void run(int fps, Callback frame, void *user) {
+  void run(int fps, Callback frame, void *user, bool control) {
     Session desktop;
     Portal portal(stopping_, desktop);
-    if (stopping_ || !desktop.open("wayland") || !portal.select_monitor())
+    if (stopping_ || !desktop.open("wayland") || !portal.select_monitor(control))
       return;
     Stream stream;
     // Publish revocation before the stream and the portal start tearing down.
@@ -173,7 +176,7 @@ class Wayland final : public Capture {
     struct RevokeOnExit {
       std::atomic<int> &status;
       ~RevokeOnExit() { status.store(-1); }
-    } revoke{status_};
+    } revoke{state_};
     if (!stream.open(portal, fps))
       return;
     auto next = Clock::now();
@@ -189,23 +192,26 @@ class Wayland final : public Capture {
         check = now + 100ms;
       }
       if (publish && !stopping_) {
+        if (control)
+          state_ = 1;
         frame(user, pixels.bytes.data(), pixels.width(), pixels.height());
         pixels.pending = false;
         next = now + period;
       }
+      if (control && !stopping_ && !pending_.drain(portal))
+        return;
     }
   }
 
 public:
-  Wayland(int fps, Callback frame, void *user)
-      : worker_([this, fps, frame, user] {
+  Wayland(int fps, Callback frame, void *user, bool control)
+      : worker_([this, fps, frame, user, control] {
           try {
-            run(fps, frame, user);
+            run(fps, frame, user, control);
           } catch (...) {
             // Never unwind through a native callback or a worker entry point.
           }
-          if (!stopping_)
-            status_ = -1;
+          state_ = -1;
         }) {}
 
   ~Wayland() override {
@@ -213,12 +219,16 @@ public:
     worker_.join();
   }
 
-  int status() const override { return status_.load(); }
+  int status() const override { return state_ < 0 ? -1 : 0; }
+
+  bool input(const PortalEvent &event) override {
+    return state_ == 1 && !stopping_ && pending_.push(event);
+  }
 };
 } // namespace
 
-std::unique_ptr<Capture> start_wayland(int fps, Callback frame, void *user) {
-  return std::make_unique<Wayland>(fps, frame, user);
+std::unique_ptr<Capture> start_wayland(int fps, Callback frame, void *user, bool control) {
+  return std::make_unique<Wayland>(fps, frame, user, control);
 }
 } // namespace iris::linux_capture
 #endif

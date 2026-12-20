@@ -49,6 +49,25 @@ void iris_capture_stop(void* handle);
 
 int iris_capture_status(void* handle); // 0 healthy/starting, -1 error or lost permission/secure desktop.
 
+#if defined(__linux__) && !defined(__ANDROID__)
+/* Legacy probe: nonzero means this desktop requires the Wayland portal.
+ * iris_capture_start() alone never requests input permission. */
+int iris_capture_view_only(void);
+
+/* control=1 requests keyboard + pointer on the same non-persistent portal
+ * session as the selected monitor. No frame is delivered on partial consent.
+ * Like iris_capture_start(), portal selection completes asynchronously. */
+void* iris_capture_start_wayland(
+    int fps,
+    void (*frame)(void* user, const unsigned char* nv12, int width, int height),
+    void* user, int control);
+
+/* Serial with stop. Returns 0 if queued; -1 on rejection. Delivery errors
+ * invalidate the capture. Uses viewer.h event kinds 2..7, except KEY takes
+ * (Linux evdev keycode, down) and TEXT takes a single Unicode scalar in a. */
+int iris_capture_input(void* handle, int kind, int a, int b, int c, int d);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

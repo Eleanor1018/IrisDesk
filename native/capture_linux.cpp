@@ -4,6 +4,7 @@
 // Link libxcb, libsystemd (sd-bus), libyuv and pthread.
 #include "capture.h"
 #include "capture_linux.hpp"
+#include "portal_input_linux.hpp"
 
 #include <libyuv.h>
 #include <poll.h>
@@ -242,12 +243,32 @@ extern "C" int iris_capture_view_only(void) {
          (kind && std::string_view(kind) != "x11") || !std::getenv("DISPLAY");
 }
 
+extern "C" void *iris_capture_start_wayland(int fps, Callback frame, void *user,
+                                            int control) {
+  try {
+    if (!frame || fps < 1 || fps > 144 || (control != 0 && control != 1) ||
+        !iris_capture_view_only())
+      return nullptr;
+    return start_wayland(fps, frame, user, control != 0).release();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" int iris_capture_input(void *handle, int kind, int a, int b, int c, int d) {
+  try {
+    return handle && static_cast<Capture *>(handle)->input({kind, a, b, c, d}) ? 0 : -1;
+  } catch (...) {
+    return -1;
+  }
+}
+
 extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
   try {
     if (!frame || fps < 1 || fps > 144)
       return nullptr;
     if (iris_capture_view_only())
-      return start_wayland(fps, frame, user).release();
+      return iris_capture_start_wayland(fps, frame, user, 0);
     auto capture = std::make_unique<X11>();
     if (!capture->start(fps, frame, user))
       return nullptr;

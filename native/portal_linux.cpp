@@ -2,6 +2,7 @@
 #include "portal_linux.hpp"
 
 #include <fcntl.h>
+#include <linux/input-event-codes.h>
 #include <systemd/sd-id128.h>
 
 namespace iris::linux_capture {
@@ -11,6 +12,7 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kPortal = "org.freedesktop.portal.Desktop";
 constexpr auto kPath = "/org/freedesktop/portal/desktop";
 constexpr auto kCast = "org.freedesktop.portal.ScreenCast";
+constexpr auto kDesktop = "org.freedesktop.portal.RemoteDesktop";
 constexpr auto kRequest = "org.freedesktop.portal.Request";
 constexpr auto kSession = "org.freedesktop.portal.Session";
 
@@ -30,19 +32,24 @@ bool dictionary(sd_bus_message *m, Visit visit) {
   return more == 0 && sd_bus_message_exit_container(m) >= 0;
 }
 
-bool monitor(sd_bus_message *m, uint32_t &node, uint64_t &serial) {
+bool read_monitor(sd_bus_message *m, Monitor &monitor) {
   if (sd_bus_message_enter_container(m, 'v', "a(ua{sv})") <= 0 ||
       sd_bus_message_enter_container(m, 'a', "(ua{sv})") <= 0 ||
       sd_bus_message_enter_container(m, 'r', "ua{sv}") <= 0 ||
-      sd_bus_message_read(m, "u", &node) <= 0 || !node || node == UINT32_MAX)
+      sd_bus_message_read(m, "u", &monitor.node) <= 0 ||
+      !monitor.node || monitor.node == UINT32_MAX)
     return false;
   const bool valid = dictionary(m, [&](std::string_view key) {
-    if (key == "source_type") {
-      uint32_t type = 0;
-      return sd_bus_message_read(m, "v", "u", &type) > 0 && type == 1;
-    }
+    if (key == "source_type")
+      return !monitor.source && sd_bus_message_read(m, "v", "u", &monitor.source) > 0 &&
+             monitor.source == 1;
+    if (key == "size")
+      return !monitor.width && sd_bus_message_read(m, "v", "(ii)", &monitor.width,
+                                                    &monitor.height) > 0 &&
+             monitor.width > 0 && monitor.height > 0;
     if (key == "pipewire-serial")
-      return sd_bus_message_read(m, "v", "t", &serial) > 0 && serial != 0;
+      return !monitor.serial && sd_bus_message_read(m, "v", "t", &monitor.serial) > 0 &&
+             monitor.serial != 0;
     return sd_bus_message_skip(m, "v") > 0;
   });
   return valid && sd_bus_message_exit_container(m) >= 0 &&
@@ -105,7 +112,7 @@ bool Portal::connect_bus() {
 }
 
 bool Portal::active() {
-  while (!stopping_ && !closed_) {
+  while (!closed_ && (releasing_ ? Clock::now() < deadline_ : !stopping_)) {
     int count = sd_bus_process(bus_.get(), nullptr);
     if (count <= 0)
       return count == 0;
@@ -114,9 +121,10 @@ bool Portal::active() {
 }
 
 template <typename... Args>
-Portal::Message Portal::call(const char *method, const char *signature, Args... args) {
+Portal::Message Portal::call(const char *interface, const char *method,
+                            const char *signature, Args... args) {
   sd_bus_message *raw = nullptr;
-  if (!active() || sd_bus_call_method(bus_.get(), owner_.c_str(), kPath, kCast,
+  if (!active() || sd_bus_call_method(bus_.get(), owner_.c_str(), kPath, interface,
                                       method, nullptr, &raw, signature, args...) < 0)
     return {nullptr, sd_bus_message_unref};
   return {raw, sd_bus_message_unref};
@@ -149,14 +157,17 @@ bool Portal::wait(Message handle) {
   return false;
 }
 
-bool Portal::select_monitor() {
+bool Portal::select_monitor(bool control) {
   deadline_ = Clock::now() + 110s;
   sd_id128_t id;
   char token[SD_ID128_STRING_MAX];
   if (!connect_bus() || sd_id128_randomize(&id) < 0)
     return false;
   sd_id128_to_string(id, token);
-  if (!wait(call("CreateSession", "a{sv}", 2u, "handle_token", "s", token,
+  // In a combined session RemoteDesktop owns creation and Start. ScreenCast
+  // supplies only SelectSources and OpenPipeWireRemote on that same handle.
+  const auto *session_api = control ? kDesktop : kCast;
+  if (!wait(call(session_api, "CreateSession", "a{sv}", 2u, "handle_token", "s", token,
                  "session_handle_token", "s", token)))
     return false;
   auto *m = response_.get();
@@ -173,7 +184,12 @@ bool Portal::select_monitor() {
       }) || session_.empty())
     return false;
 
-  // MONITOR only. No restore token, no persistence, no RemoteDesktop devices.
+  // No restore token, persistence, clipboard or touch device.
+  const auto devices = std::string(token) + "_devices";
+  if (control && !wait(call(kDesktop, "SelectDevices", "oa{sv}", session_.c_str(),
+                            2u, "handle_token", "s", devices.c_str(), "types", "u",
+                            Monitor::keyboard_and_pointer)))
+    return false;
   const auto select = std::string(token) + "_select";
   const auto start = std::string(token) + "_start";
   if (!active())
@@ -183,27 +199,66 @@ bool Portal::select_monitor() {
       bus_.get(), owner_.c_str(), kPath, kCast, "AvailableCursorModes",
       nullptr, 'u', &modes) >= 0 && (modes & 2u);
   // sd-bus consumes exactly the declared number of dictionary entries.
-  if (!wait(call("SelectSources", "oa{sv}", session_.c_str(), embed ? 4u : 3u,
+  if (!wait(call(kCast, "SelectSources", "oa{sv}", session_.c_str(), embed ? 4u : 3u,
                  "handle_token", "s", select.c_str(), "types", "u", 1u,
                  "multiple", "b", 0, "cursor_mode", "u", 2u)) ||
-      !wait(call("Start", "osa{sv}", session_.c_str(), "", 1u,
+      !wait(call(session_api, "Start", "osa{sv}", session_.c_str(), "", 1u,
                  "handle_token", "s", start.c_str())))
     return false;
 
   m = response_.get();
-  return dictionary(m, [&](std::string_view key) {
-           return key == "streams" ? !node && monitor(m, node, serial)
-                                   : sd_bus_message_skip(m, "v") > 0;
-         }) && node && active() && desktop_.unlocked();
+  uint32_t granted = 0;
+  if (!dictionary(m, [&](std::string_view key) {
+        if (key == "streams")
+          return !monitor.node && read_monitor(m, monitor);
+        if (key == "devices")
+          return control && !granted && sd_bus_message_read(m, "v", "u", &granted) > 0 &&
+                 granted == Monitor::keyboard_and_pointer;
+        return sd_bus_message_skip(m, "v") > 0;
+      }) || !monitor.node || !active() || !desktop_.unlocked() ||
+      (control && !monitor.can_control(granted)))
+    return false;
+  control_ = control;
+  return true;
 }
 
 int Portal::open_remote() {
-  auto reply = call("OpenPipeWireRemote", "oa{sv}", session_.c_str(), 0u);
+  auto reply = call(kCast, "OpenPipeWireRemote", "oa{sv}", session_.c_str(), 0u);
   int fd = -1;
-  if (!reply || sd_bus_message_read(reply.get(), "h", &fd) <= 0 || fd < 0)
+  if (!reply || sd_bus_message_read(reply.get(), "h", &fd) <= 0 || fd < 0 ||
+      (control_ && sd_bus_set_method_call_timeout(bus_.get(), 200000) < 0))
     return -1;
   // The message owns its descriptor. PipeWire consumes the duplicate.
   return fcntl(fd, F_DUPFD_CLOEXEC, 3);
+}
+
+// Use the portal's D-Bus input path exclusively. Once ConnectToEIS is used
+// Notify* calls would be invalid. A rejected call ends this capture.
+template <typename... Args>
+bool Portal::notify(const char *method, const char *signature, Args... args) {
+  if (!control_ || !desktop_.unlocked() || !active())
+    return false;
+  return sd_bus_call_method(bus_.get(), owner_.c_str(), kPath, kDesktop,
+                            method, nullptr, nullptr, signature, session_.c_str(),
+                            0u, args...) >= 0;
+}
+
+bool Portal::motion(uint32_t stream, double x, double y) {
+  return notify("NotifyPointerMotionAbsolute", "oa{sv}udd", stream, x, y);
+}
+
+bool Portal::change(int kind, int code, bool down) {
+  const auto state = static_cast<uint32_t>(down);
+  if (kind == IRIS_EVENT_BUTTON) {
+    static constexpr int buttons[] = {0, BTN_LEFT, BTN_RIGHT, BTN_MIDDLE};
+    return notify("NotifyPointerButton", "oa{sv}iu", buttons[code], state);
+  }
+  return notify(kind == IRIS_EVENT_KEY ? "NotifyKeyboardKeycode" : "NotifyKeyboardKeysym",
+                "oa{sv}iu", code, state);
+}
+
+bool Portal::axis(uint32_t axis, int steps) {
+  return notify("NotifyPointerAxisDiscrete", "oa{sv}ui", axis, steps);
 }
 
 void Portal::close(const std::string &path, const char *interface) {
@@ -219,6 +274,13 @@ void Portal::close(const std::string &path, const char *interface) {
 }
 
 Portal::~Portal() {
+  // Only send key/button ups while the original session is still live and
+  // unlocked. On revocation the compositor owns virtual device teardown.
+  if (control_ && !closed_) {
+    releasing_ = true;
+    deadline_ = Clock::now() + 200ms;
+    input_.release(*this);
+  }
   close(pending_, kRequest);
   close(session_, kSession);
 }
