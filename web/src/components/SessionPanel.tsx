@@ -98,13 +98,42 @@ export function SessionPanel({
     !isStreaming &&
     status.phase !== 'idle' &&
     status.phase !== 'error';
+  const isLiveStreaming = isStreaming && !isReconnecting;
+  const routeInfo = formatRouteInfo(status.route);
+  const hardwareLabel = status.hardware.trim();
+  const rttText = formatRttMs(status.rtt);
+  const fpsText =
+    Number.isFinite(status.fps) && status.fps > 0 ? `${Math.round(status.fps)} fps` : '';
+  const resolutionText =
+    Number.isFinite(status.width) &&
+    Number.isFinite(status.height) &&
+    status.width > 0 &&
+    status.height > 0
+      ? `${Math.round(status.width)} × ${Math.round(status.height)}`
+      : '';
+  const connectTiming = formatTimingMs(status.connectMs);
+  const recoveryTiming = formatTimingMs(status.recoveryMs);
+  const timingCount = (connectTiming ? 1 : 0) + (recoveryTiming ? 1 : 0);
+  const hardwareSpanClass =
+    timingCount === 0
+      ? 'diag-span'
+      : timingCount === 1
+        ? 'diag-span-3'
+        : 'diag-span-2';
   const hasDiagnostics =
-    Boolean(status.route.trim()) ||
-    Boolean(status.hardware.trim()) ||
-    status.rtt > 0 ||
-    status.fps > 0 ||
-    (status.width > 0 && status.height > 0);
-  const showDiag = diagToggle ?? isStreaming;
+    Boolean(routeInfo.label) ||
+    Boolean(hardwareLabel) ||
+    Boolean(rttText) ||
+    Boolean(fpsText) ||
+    Boolean(resolutionText) ||
+    Boolean(connectTiming) ||
+    Boolean(recoveryTiming);
+  const showDiagBlock = !isReconnecting && (isStreaming || hasDiagnostics);
+  const showDiag = diagToggle ?? isLiveStreaming;
+  const collapsedSummary =
+    !showDiag && isLiveStreaming
+      ? [routeInfo.label, rttText].filter(Boolean).join(' · ')
+      : '';
 
   useEffect(() => {
     mountedRef.current = true;
@@ -379,7 +408,7 @@ export function SessionPanel({
         </div>
       ) : null}
 
-      {isStreaming || hasDiagnostics ? (
+      {showDiagBlock ? (
         <div className="diag-block">
           <button
             type="button"
@@ -391,33 +420,58 @@ export function SessionPanel({
               <Activity size={15} />
               <span>连接详情</span>
             </span>
-            {showDiag ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            <span className="diag-trigger-right">
+              {collapsedSummary ? (
+                <span className="diag-trigger-summary">{collapsedSummary}</span>
+              ) : null}
+              {showDiag ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </span>
           </button>
           {showDiag ? (
             <dl className="diag-grid">
               <div className="diag-cell">
                 <dt>链路</dt>
-                <dd>{status.route.trim() || '—'}</dd>
+                <dd className={routeInfo.label ? 'diag-route-value' : 'is-empty'}>
+                  {routeInfo.kind === 'p2p' || routeInfo.kind === 'turn' ? (
+                    <span
+                      className={`diag-route-dot is-${routeInfo.kind}`}
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <span>{routeInfo.label || '—'}</span>
+                </dd>
               </div>
               <div className="diag-cell">
                 <dt>延迟</dt>
-                <dd>{status.rtt > 0 ? `${Math.round(status.rtt)} ms` : '—'}</dd>
+                <dd className={rttText ? undefined : 'is-empty'}>{rttText || '—'}</dd>
               </div>
               <div className="diag-cell">
                 <dt>帧率</dt>
-                <dd>{status.fps > 0 ? `${Math.round(status.fps)} fps` : '—'}</dd>
+                <dd className={fpsText ? undefined : 'is-empty'}>{fpsText || '—'}</dd>
               </div>
               <div className="diag-cell">
                 <dt>分辨率</dt>
-                <dd>
-                  {status.width > 0 && status.height > 0
-                    ? `${status.width} × ${status.height}`
-                    : '—'}
+                <dd className={resolutionText ? 'diag-nowrap' : 'is-empty'}>
+                  {resolutionText || '—'}
                 </dd>
               </div>
-              <div className="diag-cell diag-span">
+              {connectTiming ? (
+                <div className="diag-cell diag-cell-meta">
+                  <dt>连接耗时</dt>
+                  <dd>{connectTiming}</dd>
+                </div>
+              ) : null}
+              {recoveryTiming ? (
+                <div className="diag-cell diag-cell-meta">
+                  <dt>恢复耗时</dt>
+                  <dd>{recoveryTiming}</dd>
+                </div>
+              ) : null}
+              <div className={`diag-cell diag-cell-meta ${hardwareSpanClass}`}>
                 <dt>硬件</dt>
-                <dd>{status.hardware.trim() || '—'}</dd>
+                <dd className={hardwareLabel ? 'diag-muted' : 'is-empty'}>
+                  {hardwareLabel || '—'}
+                </dd>
               </div>
             </dl>
           ) : null}
@@ -425,4 +479,67 @@ export function SessionPanel({
       ) : null}
     </section>
   );
+}
+
+type RouteKind = 'p2p' | 'turn' | 'other' | 'none';
+
+function formatRouteInfo(route: string): { label: string; kind: RouteKind } {
+  const trimmed = route.trim();
+  if (!trimmed) return { label: '', kind: 'none' };
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'p2p' ||
+    lower === 'direct' ||
+    lower === 'p2p direct' ||
+    lower === 'direct (p2p)' ||
+    lower === 'p2p 直连'
+  ) {
+    return { label: 'P2P 直连', kind: 'p2p' };
+  }
+  if (
+    lower === 'turn' ||
+    lower === 'relay' ||
+    lower === 'turn relay' ||
+    lower === 'relay (turn)' ||
+    lower === 'turn 中继'
+  ) {
+    return { label: 'TURN 中继', kind: 'turn' };
+  }
+  if (/\bp2p\b/i.test(trimmed)) {
+    return {
+      label: trimmed.includes('直连') ? trimmed : trimmed.replace(/\bp2p\b/i, 'P2P 直连'),
+      kind: 'p2p',
+    };
+  }
+  if (/\bturn\b/i.test(trimmed)) {
+    return {
+      label: trimmed.includes('中继') ? trimmed : trimmed.replace(/\bturn\b/i, 'TURN 中继'),
+      kind: 'turn',
+    };
+  }
+  return { label: trimmed, kind: 'other' };
+}
+
+function formatRttMs(rtt: number): string {
+  if (!Number.isFinite(rtt) || rtt <= 0) return '';
+  if (rtt < 1) return '<1 ms';
+  return `${Math.round(rtt)} ms`;
+}
+
+function formatTimingMs(ms: number): string {
+  if (!Number.isFinite(ms)) return '';
+  const rounded = Math.round(ms);
+  if (rounded <= 0 || rounded > 86_400_000) return '';
+  if (rounded < 1000) return `${rounded} ms`;
+  const tenths = Math.round(rounded / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)} s`;
+  const totalSeconds = Math.round(rounded / 1000);
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (totalMinutes < 60) {
+    return seconds > 0 ? `${totalMinutes} 分 ${seconds} 秒` : `${totalMinutes} 分`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
 }
