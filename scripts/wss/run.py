@@ -106,7 +106,11 @@ def relay(args):
         yield {"CROSSDESK_ICE_SERVERS": "[]"}
         return
     secret = secrets.token_hex(32)
-    proc = subprocess.Popen([ROOT / "loopback-turn"], env={"COTURN_AUTH_SECRET": secret},
+    single_pair = getattr(args, "single_pair", False)
+    env = {"COTURN_AUTH_SECRET": secret}
+    if single_pair:
+        env["IRIS_SINGLE_PAIR"] = "1"
+    proc = subprocess.Popen([ROOT / "loopback-turn"], env=env,
                             cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             text=True, start_new_session=True)
     try:
@@ -116,8 +120,13 @@ def relay(args):
         if not match or not 0 < int(match[1]) <= 65535:
             raise RuntimeError("Local TURN server failed to bind loopback")
         endpoint = f"turn:{IP}:{match[1]}?transport=tcp"
-        print(f"Isolated TURN/TCP ready at {endpoint}", flush=True)
-        yield {"CROSSDESK_ICE_SERVERS": json.dumps([{"urls": [endpoint]}]),
+        endpoints = [endpoint]
+        if single_pair:
+            endpoints.insert(0, f"turn:{IP}:{match[1]}?transport=udp")
+            print(f"Isolated TURN/UDP + TURN/TCP ready on {IP}", flush=True)
+        else:
+            print(f"Isolated TURN/TCP ready at {endpoint}", flush=True)
+        yield {"CROSSDESK_ICE_SERVERS": json.dumps([{"urls": endpoints}]),
                "COTURN_AUTH_SECRET": secret, "COTURN_CREDENTIAL_TTL_SECONDS": "120"}
     finally:
         terminate(proc)
@@ -125,6 +134,8 @@ def relay(args):
         print(summary, flush=True)
     if not re.search(r"forwarded=[1-9][0-9]*", summary):
         raise RuntimeError("No TURN packets were forwarded")
+    if single_pair and not re.search(r"dropped=[1-9][0-9]*", summary):
+        raise RuntimeError("No connectivity checks reached the impaired path")
 
 
 def run(args, ice):
@@ -161,9 +172,12 @@ def main():
     variants.add_argument("--wrong-host", action="store_true")
     variants.add_argument("--untrusted", action="store_true")
     variants.add_argument("--turn", action="store_true")
+    variants.add_argument("--single-pair", action="store_true",
+                          help="advertise UDP and TCP but allow only TCP-to-TCP relay traffic")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    args.turn = args.turn or args.single_pair
     if args.command[:1] == ["--"]:
         args.command.pop(0)
     if not args.command and not args.check:

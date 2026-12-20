@@ -1,4 +1,4 @@
-// Loopback-only TURN/TCP test service. Pion owns TURN protocol and authentication.
+// Loopback-only TURN test service. Pion owns TURN protocol and authentication.
 // A relay may only transfer datagrams to another active allocation in this run.
 package main
 
@@ -31,13 +31,20 @@ type pool struct {
 	forwarded   atomic.Int64
 	blocked     atomic.Int64
 	late        atomic.Int64
+	dropped     atomic.Int64
 }
 
 type relay struct {
 	net.PacketConn
-	pool *pool
-	user string
-	port int
+	pool     *pool
+	user     string
+	port     int
+	impaired bool
+}
+
+type generator struct {
+	*pool
+	impaired bool
 }
 
 func (p *pool) Validate() error { return nil }
@@ -51,7 +58,8 @@ func (p *pool) AllocateConn(turn.AllocateConnConfig) (net.Conn, error) {
 	return nil, denied
 }
 
-func (p *pool) AllocatePacketConn(cfg turn.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
+func (g generator) AllocatePacketConn(cfg turn.AllocateListenerConfig) (net.PacketConn, net.Addr, error) {
+	p := g.pool
 	p.Lock()
 	defer p.Unlock()
 	if cfg.Network != "udp4" || cfg.RequestedPort != 0 || cfg.UserID == "" || len(p.active) >= 8 {
@@ -62,7 +70,7 @@ func (p *pool) AllocatePacketConn(cfg turn.AllocateListenerConfig) (net.PacketCo
 		return nil, nil, err
 	}
 	port := conn.LocalAddr().(*net.UDPAddr).Port
-	r := &relay{conn, p, cfg.UserID, port}
+	r := &relay{PacketConn: conn, pool: p, user: cfg.UserID, port: port, impaired: g.impaired}
 	delete(p.retired, port)
 	p.active[port] = r
 	p.allocations.Add(1)
@@ -91,6 +99,12 @@ func (r *relay) WriteTo(data []byte, dest net.Addr) (int, error) {
 			r.pool.late.Add(1)
 		}
 		return 0, denied
+	}
+	// In the one-pair scenario UDP allocations work, but the path
+	// between relays drops packets unless both clients chose TURN/TCP.
+	if r.impaired || r.pool.active[dest.(*net.UDPAddr).Port].impaired {
+		r.pool.dropped.Add(1)
+		return len(data), nil
 	}
 	n, err := r.PacketConn.WriteTo(data, dest)
 	if err == nil {
@@ -143,9 +157,23 @@ func main() {
 	logs.DefaultLogLevel = logging.LogLevelDisabled
 	authenticate := turn.LongTermTURNRESTAuthHandler(secret, logs.NewLogger("rest"))
 	usernames := regexp.MustCompile("^[0-9]{10}:(cli-)?[0-9]{9}:[0-9a-f]{32}$")
+	permission := func(_ net.Addr, ip net.IP) bool { return ip.Equal(loopback) }
+	var packets []turn.PacketConnConfig
+	if os.Getenv("IRIS_SINGLE_PAIR") == "1" {
+		udp, err := net.ListenPacket("udp4", listener.Addr().String())
+		if err != nil {
+			panic(err)
+		}
+		packets = []turn.PacketConnConfig{{
+			PacketConn:            udp,
+			RelayAddressGenerator: generator{pool: p, impaired: true},
+			PermissionHandler:     permission,
+		}}
+	}
 	server, err := turn.NewServer(turn.ServerConfig{
-		Realm:         realm,
-		LoggerFactory: logs,
+		PacketConnConfigs: packets,
+		Realm:             realm,
+		LoggerFactory:     logs,
 		AuthHandler: func(ra *turn.RequestAttributes) (string, []byte, bool) {
 			if ra.Realm != realm || !usernames.MatchString(ra.Username) {
 				return "", nil, false
@@ -154,8 +182,8 @@ func main() {
 		},
 		ListenerConfigs: []turn.ListenerConfig{{
 			Listener:              listener,
-			RelayAddressGenerator: p,
-			PermissionHandler:     func(_ net.Addr, ip net.IP) bool { return ip.Equal(loopback) },
+			RelayAddressGenerator: generator{pool: p},
+			PermissionHandler:     permission,
 		}},
 		AllocationLifetime: 2 * time.Minute,
 		PermissionTimeout:  2 * time.Minute,
@@ -170,6 +198,14 @@ func main() {
 	case <-time.After(3 * time.Minute):
 	}
 	_ = server.Close()
-	fmt.Printf("TURN/TCP allocations=%d forwarded=%d blocked=%d late=%d\n",
+	name := "TURN/TCP"
+	if len(packets) > 0 {
+		name = "TURN/TCP+UDP"
+	}
+	fmt.Printf("%s allocations=%d forwarded=%d blocked=%d late=%d", name,
 		p.allocations.Load(), p.forwarded.Load(), p.blocked.Load(), p.late.Load())
+	if len(packets) > 0 {
+		fmt.Printf(" dropped=%d", p.dropped.Load())
+	}
+	fmt.Println()
 }
