@@ -116,7 +116,7 @@ index 8a5188f..8f7929f 100644
 
  #endif
 diff --git a/src/signal_negotiation.cpp b/src/signal_negotiation.cpp
-index 9918b0d..57c4876 100644
+index 9918b0d..4e1d1cd 100644
 --- a/src/signal_negotiation.cpp
 +++ b/src/signal_negotiation.cpp
 @@ -161,9 +161,9 @@ void SignalNegotiation::AddLoginIceConfig(json& message, const json& request,
@@ -131,20 +131,24 @@ index 9918b0d..57c4876 100644
    } else {
      AddTurnCredentials(message, user_id);
    }
-@@ -400,6 +400,12 @@ void SignalNegotiation::RegisterDevice(
+@@ -400,6 +400,16 @@ void SignalNegotiation::RegisterDevice(
 
  void SignalNegotiation::AddLoginCapabilities(websocketpp::connection_hdl hdl,
      const json& request, json& reply) {
-+  // Bind the capability to this authenticated socket, never to its peer.
++  // Legacy proxies also send turn_tls, but do not negotiate stun.turn.
++  // Replace the socket's capabilities on every successful login.
++  turn_tls_clients_.erase(hdl);
 +  const auto version = request.find("ice_config_version");
 +  const auto tls = request.find("turn_tls");
++  const auto alpn = request.find("turn_tls_alpn");
 +  if (version != request.end() && version->is_number_integer() && *version == 1 &&
-+      tls != request.end() && tls->is_boolean() && tls->get<bool>())
++      tls != request.end() && tls->is_boolean() && tls->get<bool>() &&
++      alpn != request.end() && alpn->is_boolean() && alpn->get<bool>())
 +    turn_tls_clients_.insert(hdl);
    if (request.contains("heartbeat_version") && request["heartbeat_version"] == 1) {
      const auto profile = request.find("heartbeat_profile");
      reply["heartbeat_seconds"] = profile != request.end() && *profile == "desktop" ? 60 : 20;
-@@ -411,6 +417,7 @@ void SignalNegotiation::AddLoginCapabilities(websocketpp::connection_hdl hdl,
+@@ -411,6 +421,7 @@ void SignalNegotiation::AddLoginCapabilities(websocketpp::connection_hdl hdl,
  }
 
  void SignalNegotiation::ForgetSignalingHandle(websocketpp::connection_hdl hdl) {
@@ -152,7 +156,7 @@ index 9918b0d..57c4876 100644
    receipt_hosts_.erase(hdl);
    invite_requests_.erase(hdl);
  }
-@@ -843,7 +850,7 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
+@@ -843,7 +854,7 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
          }
          if (!generation.empty()) message["route_generation"] = generation;
          if (recovery_) recovery_->Issue(transmission_id, host_id, user_id, hdl);
@@ -161,7 +165,7 @@ index 9918b0d..57c4876 100644
          if (remaining && *remaining >= 0)
            send_msg_(host_hdl, {{"type", "device_invite"}, {"action", *remaining == 0 ? "used" : "usage"},
                                 {"remaining_uses", *remaining}, {"invite_id", invite->id}, {"user_id", transmission_id}});
-@@ -1017,7 +1024,7 @@ bool SignalNegotiation::offer(websocketpp::connection_hdl hdl, const json& j) {
+@@ -1017,7 +1028,7 @@ bool SignalNegotiation::offer(websocketpp::connection_hdl hdl, const json& j) {
      if (!generation.empty()) message["route_generation"] = generation;
      if (!sdp.empty() && !receipt_hosts_.count(hdl))
        ConfirmDelivery({transmission_id, remote_user_id}, hdl, {});
@@ -209,10 +213,10 @@ index b185a7f..dda2e54 100644
 +    add_includedirs("src", "src/device_db_manager", "src/log")
 diff --git a/tests/cohosted_turn_test.cpp b/tests/cohosted_turn_test.cpp
 new file mode 100644
-index 0000000..0c32247
+index 0000000..37a02ca
 --- /dev/null
 +++ b/tests/cohosted_turn_test.cpp
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,116 @@
 +#include "signal_negotiation.h"
 +#include <iostream>
 +#include <stdexcept>
@@ -241,7 +245,7 @@ index 0000000..0c32247
 +        relay.at("credential") == msg.at("turn").at("password"), "missing credential");
 +}
 +
-+void call(json host_flag, json guest_flag, bool host_tls, bool guest_tls) {
++void call(const json& host_caps, const json& guest_caps, bool host_tls, bool guest_tls) {
 +  DeviceDBManager db(":memory:");
 +  const auto routes = std::make_shared<TransmissionManager>();
 +  const auto issuer = std::make_shared<IceServerConfigIssuer>(endpoints, "fixture-only",
@@ -250,15 +254,17 @@ index 0000000..0c32247
 +  const auto host = std::make_shared<int>(1), guest = std::make_shared<int>(2);
 +  json reply;
 +  negotiation.SetSendMsgCallback([&](auto, json message) {reply = std::move(message);});
-+  auto login = [&](auto handle, const char* id, const json& flag) {
-+    json request = {{"type", "login"}, {"user_id", id}, {"ice_config_version", 1}};
-+    if (!flag.is_null()) request["turn_tls"] = flag;
++  auto login = [&](auto handle, const char* id, const json& caps) {
++    json request = {{"type", "login"}, {"user_id", id}};
++    request.update(caps);
 +    check(negotiation.login_user(handle, request), "login failed");
-+    check(!reply.contains("turn") && reply.at("status") == "success", "unexpected login");
++    check(reply.at("status") == "success", "unexpected login");
++    if (reply.contains("turn"))
++      check(reply.at("turn").at("port") == 3478, "legacy login port changed");
 +  };
-+  login(host, "", host_flag);
++  login(host, "", host_caps);
 +  const auto target = reply.at("user_id");
-+  login(guest, "cli", guest_flag);
++  login(guest, "cli", guest_caps);
 +  const auto h = routes->GetUserId(host), g = routes->GetUserId(guest);
 +  check(negotiation.join_transmission(guest, {{"type", "join_transmission"},
 +      {"user_id", g}, {"transmission_id", target}}), "join failed");
@@ -296,10 +302,31 @@ index 0000000..0c32247
 +      IceServerConfigIssuer bad(json::array(), "fixture-only", 120, nullptr, alias, ip);
 +      check(false, "missing 3478 accepted");
 +    } catch (const std::invalid_argument&) {}
-+    call(true, nullptr, true, false);
-+    call(false, true, false, true);
-+    call("true", 1, false, false);
-+    call(true, true, true, true);
++    const json current = {{"ice_config_version", 1}, {"turn_tls", true},
++                          {"turn_tls_alpn", true}};
++    const json proxy = {{"ice_config_version", 1}, {"turn_tls", true}};
++    call(current, proxy, true, false);
++    call(proxy, current, false, true);
++    call(current, current, true, true);
++    call(proxy, json::object(), false, false);
++    for (const char* field : {"turn_tls", "turn_tls_alpn"}) {
++      auto disabled = current, missing = current;
++      disabled[field] = false;
++      missing.erase(field);
++      call(disabled, missing, false, false);
++      auto numeric = current, text = current;
++      numeric[field] = 1;
++      text[field] = "true";
++      call(numeric, text, false, false);
++    }
++    auto boolean = current, floating = current;
++    boolean["ice_config_version"] = true;
++    floating["ice_config_version"] = 1.0;
++    call(boolean, floating, false, false);
++    auto missing = current, text = current;
++    missing.erase("ice_config_version");
++    text["ice_config_version"] = "1";
++    call(missing, text, false, false);
 +    std::cout << "PASS co-hosted TURN/TLS signaling\n";
 +  } catch (const std::exception& e) {
 +    std::cerr << "FAIL: " << e.what() << '\n';

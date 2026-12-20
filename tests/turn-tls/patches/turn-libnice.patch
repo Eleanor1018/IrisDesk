@@ -115,10 +115,10 @@ new file mode 100644
 diff --git a/thirdparty/libnice/xmake.lua b/thirdparty/libnice/xmake.lua
 --- a/thirdparty/libnice/xmake.lua
 +++ b/thirdparty/libnice/xmake.lua
-@@ -78,2 +78,6 @@
-         default = "1ad9fba20934", type = "string", readonly = true})
+@@ -81,2 +81,6 @@
+     add_configs("direct_peer", {description = "Pinned LAN peer address boundary", default = true, type = "boolean", readonly = true})
 +    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "iris_turn_ip_alpn.patch"),
 +        "966b033043437a0e7c47421bb50c315515deda6b11a2e33382b317a158709082")
 +    add_configs("iris_turn_ip_alpn", {description = "Require RFC 7443 for co-hosted TURN/TLS",
 +        default = "966b03304343", type = "string", readonly = true})
-     add_configs("relay_ready_revision", {description = "Nominated relay readiness and blocker diagnostics", default = "2", type = "string", readonly = true})
+     add_configs("udp_punch_revision", {description = "MiniRTC bounded UDP punch backend", default = "1", type = "string", readonly = true})

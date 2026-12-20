@@ -120,7 +120,7 @@ diff --git a/src/pc/peer_connection.cpp b/src/pc/peer_connection.cpp
    connection_info_.starting_bitrates = starting_bitrates;
 @@ -322,2 +326,3 @@
    options.network_proxy = network_proxy_;
-+  options.turn_tls = !turn_tls_ip_.empty();
++  options.turn_tls_alpn = !turn_tls_ip_.empty();
    options.diagnostic_directory = diagnostic_directory_;
 @@ -502,3 +507,3 @@
    std::shared_ptr<ConnectionInterface> connection;
@@ -150,15 +150,16 @@ diff --git a/src/signaling/signaling_client.h b/src/signaling/signaling_client.h
 +++ b/src/signaling/signaling_client.h
 @@ -33,2 +33,3 @@
      int port = 0;
-+    bool turn_tls = false;
++    bool turn_tls_alpn = false;
      std::shared_ptr<const NetworkProxy> network_proxy;
 diff --git a/src/signaling/signaling_client.cpp b/src/signaling/signaling_client.cpp
 --- a/src/signaling/signaling_client.cpp
 +++ b/src/signaling/signaling_client.cpp
-@@ -146,3 +146,3 @@
+@@ -146,3 +146,4 @@
    request["ice_config_version"] = 1;
 -  if (options_.network_proxy) request["turn_tls"] = true;
-+  if (options_.network_proxy || options_.turn_tls) request["turn_tls"] = true;
++  if (options_.network_proxy || options_.turn_tls_alpn) request["turn_tls"] = true;
++  if (options_.turn_tls_alpn) request["turn_tls_alpn"] = true;
    Trace("login_requested");
 diff --git a/src/ws/ws_client.h b/src/ws/ws_client.h
 --- a/src/ws/ws_client.h
