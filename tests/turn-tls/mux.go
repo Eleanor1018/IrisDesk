@@ -105,6 +105,9 @@ func main() {
 			if len(hello.SupportedProtos) > 1 && slices.Contains(hello.SupportedProtos, turnALPN) {
 				return nil, errors.New("ambiguous TURN ALPN")
 			}
+			if os.Getenv("IRIS_CHECK_TURN_HELLO") == "1" && slices.Contains(hello.SupportedProtos, turnALPN) {
+				fmt.Println("TURN-HELLO")
+			}
 			return nil, nil
 		},
 	}
