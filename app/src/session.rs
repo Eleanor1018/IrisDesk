@@ -72,6 +72,19 @@ enum Step {
     Active,
 }
 
+impl Step {
+    // Approval and OS permission prompts belong to one attempt only. A
+    // queued approval must never be consumed by a replacement transport.
+    fn can_resume(&self, recovering: bool, automatic_capture: bool) -> bool {
+        match self {
+            Self::Active => true,
+            Self::Approving => false,
+            Self::Starting => recovering && automatic_capture,
+            Self::Connecting | Self::Requested | Self::Granted => recovering,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 pub enum Exit {
     Finished,
@@ -80,7 +93,7 @@ pub enum Exit {
 
 struct Session<'a> {
     call: Option<&'a mut Call>,
-    network_timeout: bool,
+    network_lost: bool,
     #[cfg(target_os = "macos")]
     permission: Option<Receiver<bool>>,
     input: Option<Input>,
@@ -120,7 +133,7 @@ pub fn run(
     let now = Instant::now();
     let mut session = Session {
         call,
-        network_timeout: false,
+        network_lost: false,
         #[cfg(target_os = "macos")]
         permission: None,
         input: None,
@@ -147,10 +160,15 @@ pub fn run(
     // The old peer, permissions, frames, window and event queues must all
     // be destroyed before the outer call can negotiate another round.
     if result.is_err()
-        && session.call.is_some()
-        && session.step == Step::Active
+        && session.call.as_ref().is_some_and(|call| {
+            // macOS creates Capture only after its prompt completes.
+            // A Wayland Capture can still own a pending portal picker.
+            let automatic =
+                call.access != Access::Ask && session.capture.is_some() && !Capture::view_only();
+            session.step.can_resume(call.recovering(), automatic)
+        })
         && !stop.load(Ordering::Acquire)
-        && (session.network_timeout || session.transport.interrupted())
+        && (session.network_lost || session.transport.interrupted())
     {
         return Ok(Exit::Network);
     }
@@ -196,6 +214,17 @@ impl Session<'_> {
             if pending.len() > 256 {
                 return Err(UNEXPECTED.into());
             }
+            // An explicit close in the same batch wins over a network timeout
+            // or a directory request, even before the first secure stats sample.
+            if pending.contains(&Message::Bye) {
+                return Ok(());
+            }
+            // Poll before honoring a directory hint: rejection, identity,
+            // TLS and close events must win even if a new Dial is queued.
+            if pending.is_empty() && self.call.as_deref_mut().is_some_and(Call::retry_requested) {
+                self.network_lost = true;
+                return Err(LOST.into());
+            }
             if self.transport.ready() {
                 let now = Instant::now();
                 if !started {
@@ -214,6 +243,7 @@ impl Session<'_> {
                     }
                 }
                 if self.step != Step::Active && now > self.deadline {
+                    self.network_lost = self.step == Step::Granted;
                     return Err("未按时确认或收到首帧，已断开".into());
                 }
                 if let Some(c) = &self.capture {
@@ -222,13 +252,9 @@ impl Session<'_> {
                         check_at = now + Duration::from_millis(200)
                     }
                 }
-                // Never execute stale input after liveness expires. An explicit
-                // close in the same batch wins over a network timeout.
-                if pending.contains(&Message::Bye) {
-                    return Ok(());
-                }
+                // Never execute stale input after liveness expires.
                 if now.saturating_duration_since(self.last_seen) > GRACE {
-                    self.network_timeout = true;
+                    self.network_lost = true;
                     return Err(LOST.into());
                 }
                 for msg in pending.drain(..) {
@@ -277,7 +303,9 @@ impl Session<'_> {
                 } else if !self.present()? {
                     return Ok(());
                 }
-                if now >= heartbeat {
+                // The host waits for the authenticated request. Sending Alive
+                // first can race the viewer's connected callback on slow routes.
+                if self.step != Step::Connecting && now >= heartbeat {
                     self.transport.send(Message::Alive)?;
                     heartbeat = now + HEARTBEAT;
                 }
@@ -454,6 +482,9 @@ impl Session<'_> {
     }
     fn activate(&mut self) {
         self.step = Step::Active;
+        if let Some(call) = self.call.as_mut() {
+            call.presented();
+        }
         let mut status = self.status.lock().unwrap();
         status.reconnecting = false;
         let view_only = status.view_only;
@@ -566,6 +597,21 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_active_calls_start_recovery_and_pending_approvals_never_roll_over() {
+        for step in [Step::Connecting, Step::Requested, Step::Granted] {
+            assert!(!step.can_resume(false, false));
+            assert!(step.can_resume(true, false));
+        }
+        for recovering in [false, true] {
+            assert!(Step::Active.can_resume(recovering, false));
+            assert!(!Step::Approving.can_resume(recovering, true));
+            assert!(!Step::Starting.can_resume(recovering, false));
+        }
+        assert!(Step::Starting.can_resume(true, true));
+        assert!(!Step::Starting.can_resume(false, true));
+    }
 
     #[test]
     fn decoder_feedback_shortens_or_extends_the_bounded_retry_window() {

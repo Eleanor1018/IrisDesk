@@ -263,11 +263,52 @@ impl Inbox {
     }
 }
 
+// The round is monotonic for the whole call. Only a confirmed presentation
+// replenishes the retry budget. A fresh invitation alone is not a recovery.
+#[derive(Default)]
+struct Recovery {
+    round: u32,
+    attempts: u8,
+    deadline: Option<Instant>,
+}
+
+const RECOVERY_LIMIT: &str = "多次重连未成功，请检查网络后重新连接";
+
+impl Recovery {
+    fn advance(&mut self, now: Instant) -> Result<(), String> {
+        let end = self.deadline.get_or_insert(now + Duration::from_secs(60));
+        if self.attempts >= 3 || now >= *end {
+            return Err(RECOVERY_LIMIT.into());
+        }
+        self.round = self.round.checked_add(1).ok_or(RECOVERY_LIMIT)?;
+        self.attempts += 1;
+        Ok(())
+    }
+
+    fn backoff(&self) -> Duration {
+        Duration::from_millis(match self.attempts {
+            0 | 1 => 0,
+            2 => 750,
+            _ => 1500,
+        })
+    }
+
+    fn requested(&self, msg: &Letter) -> bool {
+        self.attempts != 0 && self.round.checked_add(1) == Some(msg.round) && msg.note == Note::Dial
+    }
+
+    fn presented(&mut self) {
+        self.attempts = 0;
+        self.deadline = None;
+    }
+}
+
 pub struct Call {
     route: Route,
     id: String,
-    round: u32,
+    recovery: Recovery,
     rx: Receiver<Letter>,
+    pending_dial: Option<Letter>,
     pub access: Access,
     offer: Option<String>,
     next: Instant,
@@ -288,8 +329,9 @@ impl Call {
             Self {
                 route,
                 id,
-                round: 0,
+                recovery: Recovery::default(),
                 rx,
+                pending_dial: None,
                 access,
                 offer: None,
                 next: Instant::now(),
@@ -302,7 +344,7 @@ impl Call {
             &self.route.peer,
             Letter {
                 call: self.id.clone(),
-                round: self.round,
+                round: self.recovery.round,
                 note,
             },
         );
@@ -316,7 +358,10 @@ impl Call {
 
     pub fn check_access(&self, app: &AppHandle) -> Result<(), String> {
         let db = app.state::<Devices>();
-        if db.access(&self.route.peer)? != self.access || db.directory()? != self.route.server {
+        if !app.state::<Hub>().current(&self.route)
+            || db.access(&self.route.peer)? != self.access
+            || db.directory()? != self.route.server
+        {
             return Err("设备权限已变更，连接已停止".into());
         }
         Ok(())
@@ -343,10 +388,10 @@ impl Call {
         status: &Shared,
         stop: &AtomicBool,
     ) -> Result<(), String> {
-        if self.round == 0 && options.host() {
+        if self.recovery.round == 0 && options.host() {
             return Ok(());
         }
-        let reconnecting = self.round != 0;
+        let reconnecting = self.recovering();
         {
             let mut s = status.lock().unwrap();
             s.set(
@@ -359,15 +404,45 @@ impl Call {
             );
             s.reconnecting = reconnecting;
         }
-        let end = Instant::now() + Duration::from_secs(if reconnecting { 45 } else { 35 });
-        let mut dial = Instant::now();
+        let now = Instant::now();
+        let mut end = now + Duration::from_secs(if reconnecting { 45 } else { 35 });
+        if let Some(limit) = self.recovery.deadline {
+            end = end.min(limit);
+        }
+        // Back off the viewer's actual dial, never the host's notification:
+        // the viewer may already be joining an obsolete invitation.
+        let mut dial = if options.host() {
+            now
+        } else {
+            now + self.recovery.backoff()
+        };
         while !stop.load(Ordering::Acquire) && Instant::now() < end {
-            if !options.host() && Instant::now() >= dial {
+            // Only on a failed recovery can a host prompt the viewer to
+            // redial. A nonzero Dial cannot create a call, and the host still
+            // waits for a matching Dial before creating an invitation.
+            if self.pending_dial.is_none()
+                && (!options.host() || self.recovery.attempts > 1)
+                && Instant::now() >= dial
+            {
                 self.send(Note::Dial);
                 dial = Instant::now() + Duration::from_secs(2);
             }
-            if let Ok(msg) = self.rx.recv_timeout(Duration::from_millis(100)) {
-                if msg.call != self.id || msg.round != self.round {
+            if let Some(msg) = self
+                .pending_dial
+                .take()
+                .or_else(|| self.rx.recv_timeout(Duration::from_millis(100)).ok())
+            {
+                if msg.call != self.id {
+                    continue;
+                }
+                // A host can fail before it has published any offer. The viewer
+                // still owns the next Dial and must never reuse the old invite.
+                if !options.host() && self.recovery.requested(&msg) {
+                    self.advance()?;
+                    dial = Instant::now() + self.recovery.backoff();
+                    continue;
+                }
+                if msg.round != self.recovery.round {
                     continue;
                 }
                 match msg.note {
@@ -385,13 +460,79 @@ impl Call {
     }
 
     pub fn advance(&mut self) -> Result<(), String> {
-        self.round = self.round.checked_add(1).ok_or("连接已结束")?;
         self.offer = None;
-        Ok(())
+        self.recovery.advance(Instant::now())
+    }
+
+    pub fn recovering(&self) -> bool {
+        self.recovery.attempts != 0
+    }
+
+    pub fn presented(&mut self) {
+        self.recovery.presented();
+    }
+
+    pub fn retry_requested(&mut self) -> bool {
+        if !self.recovering() {
+            return false;
+        }
+        // Keep a matching Dial for prepare() instead of waiting for a resend.
+        self.pending_dial = self
+            .rx
+            .try_iter()
+            .take(16)
+            .find(|msg| msg.call == self.id && self.recovery.requested(msg));
+        self.pending_dial.is_some()
     }
 }
 impl Drop for Call {
     fn drop(&mut self) {
         self.send(Note::End);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_budget_resets_only_after_presentation_without_reusing_rounds() {
+        let start = Instant::now();
+        let mut recovery = Recovery::default();
+        for delay in [0, 750, 1500] {
+            recovery.advance(start).unwrap();
+            assert_eq!(recovery.backoff(), Duration::from_millis(delay));
+        }
+        assert!(recovery.advance(start).is_err());
+        recovery.presented();
+        let later = start + Duration::from_secs(120);
+        recovery.advance(later).unwrap();
+        assert_eq!(recovery.round, 4);
+        assert!(recovery.advance(later + Duration::from_secs(60)).is_err());
+    }
+
+    #[test]
+    fn only_the_immediately_following_dial_can_advance_a_pending_recovery() {
+        let mut recovery = Recovery::default();
+        let mut msg = Letter {
+            call: "same".into(),
+            round: 1,
+            note: Note::Dial,
+        };
+        assert!(!recovery.requested(&msg));
+        recovery.advance(Instant::now()).unwrap();
+        for round in [0, 1, 3, u32::MAX] {
+            msg.round = round;
+            assert!(!recovery.requested(&msg));
+        }
+        msg.round = 2;
+        for note in [Note::End, Note::Busy, Note::Offer(String::new())] {
+            msg.note = note;
+            assert!(!recovery.requested(&msg));
+        }
+        msg.note = Note::Dial;
+        assert!(recovery.requested(&msg));
+        recovery.presented();
+        assert!(!recovery.requested(&msg));
     }
 }
