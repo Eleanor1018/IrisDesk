@@ -195,6 +195,12 @@ pub fn run(
             call.recheck_directory();
         }
         let mut status = session.status.lock().unwrap();
+        if !session.options.host() {
+            status.timing.start(Instant::now());
+        }
+        status.route.clear();
+        status.rtt = 0;
+        status.fps = 0;
         status.set(Phase::Connecting, "正在重新连接");
         status.reconnecting = true;
         return Ok(Exit::Network);
@@ -566,6 +572,9 @@ impl Session<'_> {
             call.presented();
         }
         let mut status = self.status.lock().unwrap();
+        if !self.options.host() {
+            status.timing.presented(Instant::now());
+        }
         status.reconnecting = false;
         status.set(
             Phase::Streaming,

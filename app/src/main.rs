@@ -118,13 +118,17 @@ fn launch(
     let (approvals, rx) = bounded(1);
     let halt = Arc::new(AtomicBool::new(false));
     let stop = halt.clone();
-    *status.lock().unwrap() = Status {
+    let mut initial = Status {
         phase: Phase::Starting,
         role: Some(options.role),
         server: options.server.clone(),
         message: "正在准备连接".into(),
         ..Default::default()
     };
+    if !options.host() {
+        initial.timing.start(std::time::Instant::now());
+    }
+    *status.lock().unwrap() = initial;
     let expected_peer = options.expected_peer.clone();
     let task = std::thread::Builder::new()
         .name("iris-session".into())

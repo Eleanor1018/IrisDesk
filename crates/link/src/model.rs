@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Serialize, Clone)]
 pub struct Device {
@@ -106,9 +107,43 @@ pub enum Phase {
     Error,
 }
 
+/// Monotonic, viewer-only measurements. The clock never crosses IPC.
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTiming {
+    #[serde(skip)]
+    since: Option<Instant>,
+    pub connect_ms: u64,
+    pub recovery_ms: u64,
+}
+
+impl ConnectionTiming {
+    pub fn start(&mut self, now: Instant) {
+        // Several attempts before the next frame belong to one wait.
+        self.since.get_or_insert(now);
+    }
+
+    pub fn presented(&mut self, now: Instant) {
+        let Some(start) = self.since.take() else {
+            return;
+        };
+        let ms = now
+            .saturating_duration_since(start)
+            .as_millis()
+            .clamp(1, u64::MAX as u128) as u64;
+        if self.connect_ms == 0 {
+            self.connect_ms = ms;
+        } else {
+            self.recovery_ms = ms;
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    #[serde(flatten)]
+    pub timing: ConnectionTiming,
     pub directory: String,
     pub presence: Presence,
     pub server: String,
@@ -193,6 +228,22 @@ pub struct Approval {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_times_cover_all_attempts_and_end_at_presentation() {
+        let mut timing = ConnectionTiming::default();
+        let start = Instant::now();
+        let t = |ms| start + std::time::Duration::from_millis(ms);
+        timing.start(start);
+        timing.start(t(100));
+        timing.presented(t(400));
+        timing.presented(t(430));
+        assert_eq!((timing.connect_ms, timing.recovery_ms), (400, 0));
+        timing.start(t(1100));
+        timing.start(t(1500));
+        timing.presented(t(1700));
+        assert_eq!((timing.connect_ms, timing.recovery_ms), (400, 600));
+    }
+
     #[test]
     fn view_only_hosts_never_accept_input_or_clipboard_permissions() {
         let mut status = Status {

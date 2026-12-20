@@ -76,6 +76,10 @@ fn main() -> Result<(), String> {
         if let Some(start) = interrupted {
             println!("PASS interruption to resumed stream ({:?})", start.elapsed());
         }
+        assert!(v.timing.connect_ms > 0);
+        assert_eq!(v.timing.recovery_ms > 0, round > 1);
+        assert_eq!(h.timing.connect_ms, 0);
+        println!("TIMING connect={}ms recovery={}ms", v.timing.connect_ms, v.timing.recovery_ms);
         assert!(h.peer_id == vid && v.peer_id == hid);
         assert!(h.control_granted && v.control_granted);
         assert!(!h.reconnecting && !v.reconnecting);
