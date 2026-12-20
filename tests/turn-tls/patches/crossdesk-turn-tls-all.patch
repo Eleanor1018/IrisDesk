@@ -1,0 +1,308 @@
+diff --git a/src/admin/runtime_settings.cpp b/src/admin/runtime_settings.cpp
+index cfc473b..ba6e0e0 100644
+--- a/src/admin/runtime_settings.cpp
++++ b/src/admin/runtime_settings.cpp
+@@ -88,8 +88,9 @@ RuntimeSettings::RuntimeSettings(DeviceDBManager& db, const RetentionPolicy& ret
+     if (!default_turn_secret_.empty())
+       servers.push_back({{"urls", {"turn:" + endpoint + "?transport=udp", "turn:" + endpoint + "?transport=tcp"}}});
+   }
+-  deployment_ice_ = std::make_shared<IceServerConfigIssuer>(servers, default_turn_secret_,
+-                                                            defaults_.at("turn_ttl_seconds").get<int>());
++  deployment_ice_ = std::make_shared<IceServerConfigIssuer>(
++      servers, default_turn_secret_, defaults_.at("turn_ttl_seconds").get<int>(),
++      nullptr, Env("CROSSDESK_TURN_TLS_URL"), Env("EXTERNAL_IP"));
+   defaults_["ice_servers"] = deployment_ice_->PublicServers();
+   sources_["ice_servers"] = !raw.empty() || !host.empty() ? "environment" : "builtin";
+   current_ = Build(db.ReadRuntimeOverrides());
+diff --git a/src/ice_server_config_issuer.cpp b/src/ice_server_config_issuer.cpp
+index 96210d1..4454fe8 100644
+--- a/src/ice_server_config_issuer.cpp
++++ b/src/ice_server_config_issuer.cpp
+@@ -2,6 +2,7 @@
+
+ #include "controller_identity.h"
+
++#include <asio/ip/address.hpp>
+ #include <openssl/rand.h>
+
+ #include <algorithm>
+@@ -14,13 +15,32 @@
+ IceServerConfigIssuer::IceServerConfigIssuer(const nlohmann::json& servers,
+                                              const std::string& default_secret,
+                                              uint32_t ttl_seconds,
+-                                             const IceServerConfigIssuer* deployment)
++                                             const IceServerConfigIssuer* deployment,
++                                             const std::string& turn_tls_url,
++                                             const std::string& public_ip)
+     : ttl_seconds_(ttl_seconds) {
+   using nlohmann::json;
+   if (!servers.is_array() || servers.size() > 16 || ttl_seconds < 60 ||
+       ttl_seconds > 86400)
+     throw std::invalid_argument(
+         "Invalid ICE server configuration or credential TTL");
++  // The opt-in alias is deployment-only. Runtime ICE edits cannot move it
++  // or provision another endpoint that would receive the same credentials.
++  if (deployment) {
++    tls_url_ = deployment->tls_url_;
++    tls_base_ = deployment->tls_base_;
++  } else if (!turn_tls_url.empty()) {
++    asio::error_code error;
++    const auto ip = asio::ip::make_address(public_ip, error);
++    if (error || ip.is_unspecified() || ip.is_multicast() ||
++        public_ip.find('%') != std::string::npos || ip.to_string() != public_ip)
++      throw std::invalid_argument("TURN/TLS requires a canonical EXTERNAL_IP");
++    const auto host = ip.is_v6() ? "[" + public_ip + "]" : public_ip;
++    tls_url_ = "turns:" + host + ":443?transport=tcp";
++    if (turn_tls_url != tls_url_)
++      throw std::invalid_argument("TURN/TLS must use EXTERNAL_IP:443 over TCP");
++    tls_base_ = "turn:" + host + ":3478?transport=tcp";
++  }
+   static const std::regex uri(
+       R"(^(stun|turn):(\[[0-9A-Za-z:.%_-]+\]|[A-Za-z0-9._-]+)(:([0-9]{1,5}))?(\?transport=(udp|tcp))?$)");
+   std::map<std::string, std::string> seen;
+@@ -110,6 +130,9 @@ IceServerConfigIssuer::IceServerConfigIssuer(const nlohmann::json& servers,
+                                  ttl_seconds_);
+     if (!server.urls.empty()) servers_.push_back(std::move(server));
+   }
++  if (!tls_url_.empty() && (!turn_secrets_.count(tls_base_) ||
++                            turn_count >= 8 || url_count >= 32))
++    throw std::invalid_argument("TURN/TLS requires matching TURN/TCP 3478 and a free ICE slot");
+ }
+
+ nlohmann::json IceServerConfigIssuer::PublicServers() const {
+@@ -119,7 +142,7 @@ nlohmann::json IceServerConfigIssuer::PublicServers() const {
+ }
+
+ nlohmann::json IceServerConfigIssuer::Issue(
+-    const std::string& recipient) const {
++    const std::string& recipient, bool turn_tls) const {
+   using nlohmann::json;
+   unsigned char random[16];
+   if (RAND_bytes(random, sizeof(random)) != 1)
+@@ -153,6 +176,9 @@ nlohmann::json IceServerConfigIssuer::Issue(
+     }
+     json entry = {{"urls", server.urls}};
+     if (server.credentials) {
++      if (turn_tls && !tls_url_.empty() &&
++          std::find(server.urls.begin(), server.urls.end(), tls_base_) != server.urls.end())
++        entry["urls"].push_back(tls_url_);
+       const auto credentials =
+           server.credentials->IssueAt(recipient + ":" + id, now);
+       entry["username"] = credentials.username;
+diff --git a/src/ice_server_config_issuer.h b/src/ice_server_config_issuer.h
+index 8a5188f..8f7929f 100644
+--- a/src/ice_server_config_issuer.h
++++ b/src/ice_server_config_issuer.h
+@@ -21,9 +21,11 @@ class IceServerConfigIssuer {
+   IceServerConfigIssuer(const nlohmann::json& servers,
+                         const std::string& default_secret,
+                         uint32_t ttl_seconds,
+-                        const IceServerConfigIssuer* deployment = nullptr);
++                        const IceServerConfigIssuer* deployment = nullptr,
++                        const std::string& turn_tls_url = {},
++                        const std::string& public_ip = {});
+   nlohmann::json PublicServers() const;
+-  nlohmann::json Issue(const std::string& recipient) const;
++  nlohmann::json Issue(const std::string& recipient, bool turn_tls = false) const;
+
+  private:
+   struct Server {
+@@ -33,6 +35,7 @@ class IceServerConfigIssuer {
+   std::vector<Server> servers_;
+   std::map<std::string, std::string> turn_secrets_;
+   uint32_t ttl_seconds_;
++  std::string tls_url_, tls_base_;
+ };
+
+ #endif
+diff --git a/src/signal_negotiation.cpp b/src/signal_negotiation.cpp
+index 9918b0d..57c4876 100644
+--- a/src/signal_negotiation.cpp
++++ b/src/signal_negotiation.cpp
+@@ -161,9 +161,9 @@ void SignalNegotiation::AddLoginIceConfig(json& message, const json& request,
+ }
+
+ void SignalNegotiation::AddConnectionIceConfig(
+-    json& message, const std::string& user_id) const {
++    json& message, const std::string& user_id, websocketpp::connection_hdl recipient) const {
+   if (ice_config_issuer_) {
+-    message.update(ice_config_issuer_->Issue(user_id));
++    message.update(ice_config_issuer_->Issue(user_id, turn_tls_clients_.count(recipient) != 0));
+   } else {
+     AddTurnCredentials(message, user_id);
+   }
+@@ -400,6 +400,12 @@ void SignalNegotiation::RegisterDevice(
+
+ void SignalNegotiation::AddLoginCapabilities(websocketpp::connection_hdl hdl,
+     const json& request, json& reply) {
++  // Bind the capability to this authenticated socket, never to its peer.
++  const auto version = request.find("ice_config_version");
++  const auto tls = request.find("turn_tls");
++  if (version != request.end() && version->is_number_integer() && *version == 1 &&
++      tls != request.end() && tls->is_boolean() && tls->get<bool>())
++    turn_tls_clients_.insert(hdl);
+   if (request.contains("heartbeat_version") && request["heartbeat_version"] == 1) {
+     const auto profile = request.find("heartbeat_profile");
+     reply["heartbeat_seconds"] = profile != request.end() && *profile == "desktop" ? 60 : 20;
+@@ -411,6 +417,7 @@ void SignalNegotiation::AddLoginCapabilities(websocketpp::connection_hdl hdl,
+ }
+
+ void SignalNegotiation::ForgetSignalingHandle(websocketpp::connection_hdl hdl) {
++  turn_tls_clients_.erase(hdl);
+   receipt_hosts_.erase(hdl);
+   invite_requests_.erase(hdl);
+ }
+@@ -843,7 +850,7 @@ bool SignalNegotiation::join_transmission(websocketpp::connection_hdl hdl,
+         }
+         if (!generation.empty()) message["route_generation"] = generation;
+         if (recovery_) recovery_->Issue(transmission_id, host_id, user_id, hdl);
+-        AddConnectionIceConfig(message, host_id);
++        AddConnectionIceConfig(message, host_id, host_hdl);
+         if (remaining && *remaining >= 0)
+           send_msg_(host_hdl, {{"type", "device_invite"}, {"action", *remaining == 0 ? "used" : "usage"},
+                                {"remaining_uses", *remaining}, {"invite_id", invite->id}, {"user_id", transmission_id}});
+@@ -1017,7 +1024,7 @@ bool SignalNegotiation::offer(websocketpp::connection_hdl hdl, const json& j) {
+     if (!generation.empty()) message["route_generation"] = generation;
+     if (!sdp.empty() && !receipt_hosts_.count(hdl))
+       ConfirmDelivery({transmission_id, remote_user_id}, hdl, {});
+-    AddConnectionIceConfig(message, remote_user_id);
++    AddConnectionIceConfig(message, remote_user_id, destination_hdl);
+     LOG_INFO("[{}] send offer to [{}]", user_id, remote_user_id);
+     send_msg_(destination_hdl, message);
+
+diff --git a/src/signal_negotiation.h b/src/signal_negotiation.h
+index c9d26bd..c6b792b 100644
+--- a/src/signal_negotiation.h
++++ b/src/signal_negotiation.h
+@@ -105,7 +105,8 @@ class SignalNegotiation {
+   bool AddTurnCredentials(json& message, const std::string& user_id) const;
+   void AddLoginIceConfig(json& message, const json& request,
+                          const std::string& user_id) const;
+-  void AddConnectionIceConfig(json& message, const std::string& user_id) const;
++  void AddConnectionIceConfig(json& message, const std::string& user_id,
++                              websocketpp::connection_hdl recipient) const;
+   void AuthenticateDevice(websocketpp::connection_hdl hdl,
+                           const std::string& source_address,
+                           const std::string& device_id,
+@@ -176,6 +177,7 @@ class SignalNegotiation {
+   uint64_t delivery_sequence_ = 0, receipts_ = 0, delivery_timeouts_ = 0, first_frames_ = 0;
+   std::vector<int64_t> frame_times_ms_, receipt_times_ms_;
+   std::set<websocketpp::connection_hdl, std::owner_less<websocketpp::connection_hdl>> receipt_hosts_;
++  std::set<websocketpp::connection_hdl, std::owner_less<websocketpp::connection_hdl>> turn_tls_clients_;
+   void AddLoginCapabilities(websocketpp::connection_hdl hdl, const json& request, json& reply);
+   bool AlreadyDelivered(const DeliveryKey& key, websocketpp::connection_hdl guest,
+                         const std::string& request_id);
+diff --git a/xmake.lua b/xmake.lua
+index b185a7f..dda2e54 100644
+--- a/xmake.lua
++++ b/xmake.lua
+@@ -152,3 +152,10 @@ target("admin_controller_test")
+     add_deps("admin", "transmission", "device_db_manager", "presence")
+     add_files("tests/admin_controller_test.cpp")
+     add_includedirs("src", "src/admin", "src/device_db_manager", "src/log")
++
++target("cohosted_turn_test")
++    set_kind("binary")
++    set_default(false)
++    add_deps("negotiation")
++    add_files("tests/cohosted_turn_test.cpp")
++    add_includedirs("src", "src/device_db_manager", "src/log")
+diff --git a/tests/cohosted_turn_test.cpp b/tests/cohosted_turn_test.cpp
+new file mode 100644
+index 0000000..0c32247
+--- /dev/null
++++ b/tests/cohosted_turn_test.cpp
+@@ -0,0 +1,93 @@
++#include "signal_negotiation.h"
++#include <iostream>
++#include <stdexcept>
++
++namespace {
++constexpr auto ip = "192.0.2.8";
++constexpr auto alias = "turns:192.0.2.8:443?transport=tcp";
++const json plain = {"turn:192.0.2.8:3478?transport=udp", "turn:192.0.2.8:3478?transport=tcp"};
++const json endpoints = json::array({{{"urls", plain}}});
++
++void check(bool ok, const char* description) {
++  if (!ok) throw std::runtime_error(description);
++}
++
++void inspect(const json& msg, bool enabled, const std::string& recipient) {
++  const auto& ice = msg.at("ice");
++  const auto& relay = ice.at("servers").at(0);
++  auto expected = plain;
++  if (enabled) expected.push_back(alias);
++  check(relay.at("urls") == expected, "wrong per-recipient endpoints");
++  check(msg.at("turn").at("port") == 3478, "legacy endpoint changed");
++  check(relay.at("expires_at") == ice.at("expires_at"), "TTL mismatch");
++  check(relay.at("username") == ice.at("expires_at").dump() + ":" + recipient + ":" +
++      ice.at("id").get<std::string>(), "credential binding mismatch");
++  check(!relay.at("credential").get<std::string>().empty() &&
++        relay.at("credential") == msg.at("turn").at("password"), "missing credential");
++}
++
++void call(json host_flag, json guest_flag, bool host_tls, bool guest_tls) {
++  DeviceDBManager db(":memory:");
++  const auto routes = std::make_shared<TransmissionManager>();
++  const auto issuer = std::make_shared<IceServerConfigIssuer>(endpoints, "fixture-only",
++                                                           120, nullptr, alias, ip);
++  SignalNegotiation negotiation(routes, &db, nullptr, issuer);
++  const auto host = std::make_shared<int>(1), guest = std::make_shared<int>(2);
++  json reply;
++  negotiation.SetSendMsgCallback([&](auto, json message) {reply = std::move(message);});
++  auto login = [&](auto handle, const char* id, const json& flag) {
++    json request = {{"type", "login"}, {"user_id", id}, {"ice_config_version", 1}};
++    if (!flag.is_null()) request["turn_tls"] = flag;
++    check(negotiation.login_user(handle, request), "login failed");
++    check(!reply.contains("turn") && reply.at("status") == "success", "unexpected login");
++  };
++  login(host, "", host_flag);
++  const auto target = reply.at("user_id");
++  login(guest, "cli", guest_flag);
++  const auto h = routes->GetUserId(host), g = routes->GetUserId(guest);
++  check(negotiation.join_transmission(guest, {{"type", "join_transmission"},
++      {"user_id", g}, {"transmission_id", target}}), "join failed");
++  inspect(reply, host_tls, h);
++  const json offer = {{"type", "offer"}, {"sdp", "v=0"}, {"user_id", h},
++                      {"remote_user_id", g}, {"transmission_id", h}};
++  check(negotiation.offer(host, offer), "offer failed");
++  inspect(reply, guest_tls, g);
++  negotiation.ForgetSignalingHandle(guest);
++  check(negotiation.offer(host, offer), "repeat offer failed");
++  inspect(reply, false, g);
++}
++} // namespace
++
++int main() {
++  try {
++    IceServerConfigIssuer old(endpoints, "fixture-only", 120);
++    inspect(old.Issue("alice", true), false, "alice");
++    IceServerConfigIssuer server(endpoints, "fixture-only", 120, nullptr, alias, ip);
++    inspect(server.Issue("alice"), false, "alice");
++    check(server.PublicServers() == endpoints, "exposed hidden alias");
++    check(server.Issue("web-123", true).at("ice").at("servers").empty(), "Web credentials");
++    IceServerConfigIssuer edited(server.PublicServers(), "", 180, &server);
++    inspect(edited.Issue("alice", true), true, "alice");
++    for (auto invalid : {"turns:example.invalid:443?transport=tcp",
++                         "turns:192.0.2.8:8443?transport=tcp",
++                         "turns:192.0.2.8:443?transport=udp",
++                         "turns:192.0.2.80:443?transport=tcp"}) {
++      try {
++        IceServerConfigIssuer bad(endpoints, "fixture-only", 120, nullptr, invalid, ip);
++        check(false, "invalid alias accepted");
++      } catch (const std::invalid_argument&) {}
++    }
++    try {
++      IceServerConfigIssuer bad(json::array(), "fixture-only", 120, nullptr, alias, ip);
++      check(false, "missing 3478 accepted");
++    } catch (const std::invalid_argument&) {}
++    call(true, nullptr, true, false);
++    call(false, true, false, true);
++    call("true", 1, false, false);
++    call(true, true, true, true);
++    std::cout << "PASS co-hosted TURN/TLS signaling\n";
++  } catch (const std::exception& e) {
++    std::cerr << "FAIL: " << e.what() << '\n';
++    return 1;
++  }
++}

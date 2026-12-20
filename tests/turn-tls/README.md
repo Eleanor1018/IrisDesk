@@ -25,3 +25,19 @@ grep -E '^(aioice|dnspython|ifaddr|websockets)==' deploy/acme-requirements.txt >
 ## 范围
 
 入口专用于测试，限制每条连接最长 25 秒，首条消息只接受 HTTP GET 或 TURN Allocate。脚本显式指定共用端口。[当前 CrossDesk](https://github.com/kunkundi/crossdesk-server/blob/v1.1.54/src/ice_server_config_issuer.cpp#L47) 不下发 `turns:`。本实验没有覆盖 MiniRTC 端点选择、Caddy 路径校验、线上 coturn 或公网防火墙，也没有启用产品的 443 中继。
+
+## 原生客户端和信令实验
+
+[CrossDesk 补丁和验证步骤](patches/CROSSDESK.md)为声明了能力的连接提供 443 候选。配套的客户端补丁针对项目锁定的 MiniRTC 源码，需要先应用 IrisDesk 常规补丁。以下命令只在独立的临时副本中执行。将 `lab` 设为本仓库 `tests/turn-tls/patches` 的绝对路径，将 `json_include` 设为包含 `nlohmann/json.hpp` 的目录。
+
+```sh
+git apply --check "$lab/turn-libnice.patch" "$lab/turn-minirtc.patch"
+git apply "$lab/turn-libnice.patch" "$lab/turn-minirtc.patch"
+c++ -std=c++17 -UNDEBUG -Isrc/api -Isrc/ice -I"$json_include" "$lab/policy.cpp" \
+  $(pkg-config --cflags --libs gio-2.0) -o check-policy
+./check-policy
+```
+
+应用这两个补丁后需要重新编译 libnice 和 MiniRTC。新入口 `MiniRtcCreatePeerWithTurnTls443` 限用桌面内建 WSS、显式数字 IP 和 443 端口，要求开启 SRTP。临时凭据必须匹配本轮 ICE 配置和到期时间，候选必须与 WSS 同 IP。只有校验系统根证书、IP SAN 和 `stun.turn` 协商结果后才允许发送 TURN 数据。手工信令、Web 数据通道和代理配置不启用这条路径。
+
+默认桌面和部署脚本均未应用本目录的补丁。回环分流、原生客户端策略和信令签发可独立验证，完整媒体会话还需要在隔离部署上联测。

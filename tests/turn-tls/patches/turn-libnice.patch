@@ -1,0 +1,124 @@
+diff --git a/thirdparty/libnice/patches/iris_turn_ip_alpn.patch b/thirdparty/libnice/patches/iris_turn_ip_alpn.patch
+new file mode 100644
+--- /dev/null
++++ b/thirdparty/libnice/patches/iris_turn_ip_alpn.patch
+@@ -0,0 +1,109 @@
++--- a/socket/turn-tls.c
+++++ b/socket/turn-tls.c
++@@ -6,4 +6,8 @@
++ #include <openssl/ssl.h>
++ #include <openssl/x509v3.h>
+++#include <string.h>
+++
+++/* RFC 7443, single length-prefixed ALPN name, no alternate protocol. */
+++static const unsigned char turn_alpn[] = "\x09stun.turn";
++-
+++
++ typedef struct {
++@@ -13,4 +17,5 @@
++   GByteArray *pending;
++   gboolean failed;
+++  gboolean check_alpn;
++   guint retry_length;
++ } TurnTls;
++@@ -18,4 +23,13 @@
++ G_LOCK_DEFINE_STATIC (tls_factory);
++ static NiceTurnTlsContextFactory make_context;
+++static NiceTurnTlsContextFactory make_cohosted;
+++
+++void
+++nice_turn_tls_set_cohosted_context_factory (NiceTurnTlsContextFactory factory)
+++{
+++  G_LOCK (tls_factory);
+++  make_cohosted = factory;
+++  G_UNLOCK (tls_factory);
+++}
++-
+++
++ void
++@@ -98,4 +112,20 @@
++     int n = SSL_do_handshake (p->ssl);
++     if (n != 1) return retryable (p, n);
+++  }
+++  if (p->check_alpn) {
+++    const unsigned char *protocol = NULL;
+++    unsigned int length = 0;
+++
+++    /* Check even if the handshake completed inside an earlier I/O call.
+++     * No queued Allocate may reach the co-hosted HTTPS service. */
+++    SSL_get0_alpn_selected (p->ssl, &protocol, &length);
+++    if (!protocol || length != sizeof (turn_alpn) - 2 ||
+++        memcmp (protocol, turn_alpn + 1, length) != 0 ||
+++        !SSL_get0_peer_certificate (p->ssl) ||
+++        SSL_get_verify_result (p->ssl) != X509_V_OK) {
+++      p->failed = TRUE;
+++      return FALSE;
+++    }
+++    p->check_alpn = FALSE;
++   }
++   while (p->pending->len) {
++@@ -198,7 +228,11 @@
++   gchar numeric[NICE_ADDRESS_STRING_LEN];
++   NiceAddress literal;
+++  /* Only the co-hosted path uses TLS directly. Preserve existing
+++   * SOCKS5 and HTTP CONNECT behavior for conventional TURN servers. */
+++  const gboolean cohosted = base->type != NICE_SOCKET_TYPE_HTTP &&
+++      base->type != NICE_SOCKET_TYPE_SOCKS5;
++   NiceTurnTlsContextFactory factory;
++   G_LOCK (tls_factory);
++-  factory = make_context;
+++  factory = cohosted ? make_cohosted : make_context;
++   G_UNLOCK (tls_factory);
++   SSL_CTX *ctx = factory ? factory () : SSL_CTX_new (TLS_client_method ());
++@@ -208,10 +242,22 @@
++   sock->close = tls_close;
++   if (!ctx) goto fail;
+++  if (cohosted && (!factory || hostname)) {
+++    SSL_CTX_free (ctx);
+++    goto fail;
+++  }
++   if (!factory) SSL_CTX_set_default_verify_paths (ctx);
++   SSL_CTX_set_verify (ctx, SSL_VERIFY_PEER, SSL_CTX_get_verify_callback (ctx));
++-  SSL_CTX_set_min_proto_version (ctx, TLS1_2_VERSION);
+++  if (SSL_CTX_set_min_proto_version (ctx, TLS1_2_VERSION) != 1) {
+++    SSL_CTX_free (ctx);
+++    goto fail;
+++  }
++   p->ssl = SSL_new (ctx);
++   SSL_CTX_free (ctx);
++   if (!p->ssl) goto fail;
+++  if (cohosted) {
+++    if (SSL_set_alpn_protos (p->ssl, turn_alpn, sizeof (turn_alpn) - 1) != 0)
+++      goto fail;
+++    p->check_alpn = TRUE;
+++  }
++   if (!hostname) {
++     nice_address_to_string (remote, numeric);
++--- a/agent/agent.h
+++++ b/agent/agent.h
++@@ -1833,4 +1833,6 @@
++ typedef gpointer (*NiceTurnTlsContextFactory) (void);
++ void nice_turn_tls_set_context_factory (NiceTurnTlsContextFactory factory);
+++/* Co-hosted TURN/TLS requires a separate, system-only trust store. */
+++void nice_turn_tls_set_cohosted_context_factory (NiceTurnTlsContextFactory factory);
++-
+++
++ G_END_DECLS
++--- a/nice/libnice.sym
+++++ b/nice/libnice.sym
++@@ -61,4 +61,5 @@
++ nice_agent_set_relay_info
++ nice_turn_tls_set_context_factory
+++nice_turn_tls_set_cohosted_context_factory
++ nice_agent_set_remote_candidates
++ nice_agent_set_remote_credentials
+diff --git a/thirdparty/libnice/xmake.lua b/thirdparty/libnice/xmake.lua
+--- a/thirdparty/libnice/xmake.lua
++++ b/thirdparty/libnice/xmake.lua
+@@ -78,2 +78,6 @@
+         default = "1ad9fba20934", type = "string", readonly = true})
++    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "iris_turn_ip_alpn.patch"),
++        "966b033043437a0e7c47421bb50c315515deda6b11a2e33382b317a158709082")
++    add_configs("iris_turn_ip_alpn", {description = "Require RFC 7443 for co-hosted TURN/TLS",
++        default = "966b03304343", type = "string", readonly = true})
+     add_configs("relay_ready_revision", {description = "Nominated relay readiness and blocker diagnostics", default = "2", type = "string", readonly = true})
