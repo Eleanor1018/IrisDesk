@@ -69,6 +69,12 @@ jobs:
       - run: npm run web
       - run: cargo fmt --all --check
       - run: python scripts/native.py
+      - name: Check TURN startup resolution and keyframe budgets
+        if: runner.os == 'Linux'
+        run: |
+          c++ -std=c++17 -I.native/minirtc/src -I.native/minirtc/src/qos \
+            native/test_relay_startup.cc -o "$RUNNER_TEMP/test-relay-startup"
+          "$RUNNER_TEMP/test-relay-startup"
       - name: Locate MiniRTC during shared library tests
         if: runner.os == 'Windows'
         run: Add-Content -Path $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\native\out"

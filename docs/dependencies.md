@@ -18,6 +18,6 @@
 
 ## 重新构建原生库
 
-MiniRTC 是 LGPL-3.0-only 项目。IrisDesk 将 MiniRTC 静态库与 C++ 适配层链接到独立的动态库。精确源码提交、三份补丁和 Xmake 目标均保存在仓库中。按根目录的准备步骤执行 `python scripts/native.py` 可重新生成 `native/out` 下的动态库，替换源文件后可重新编译、链接、打包并按平台要求签名。脚本不会覆盖其他版本的 MiniRTC 检出。
+MiniRTC 是 LGPL-3.0-only 项目。IrisDesk 将 MiniRTC 静态库与 C++ 适配层链接到独立的动态库。仓库固定上游提交，附带补丁和 Xmake 构建目标。按根目录的准备步骤执行 `python scripts/native.py` 可重新生成 `native/out` 下的动态库，替换源文件后可重新编译、链接、打包并按平台要求签名。脚本不会覆盖其他版本的 MiniRTC 检出。
 
 二进制目前仅供开发验证。公开分发前还需按实际平台和编解码器核对上游 [第三方公告](https://github.com/kunkundi/minirtc/blob/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6/THIRD_PARTY_NOTICES.md)、各依赖许可证、可重链接材料、签名和公证。本项目没有采用 RustDesk 源码或图形资源。
