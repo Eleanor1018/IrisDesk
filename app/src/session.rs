@@ -6,7 +6,7 @@ use crate::{
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, Feedback, Frame, View},
     protocol::{Action, Message},
-    transport::Transport,
+    transport::{Transport, ViewerLogin},
 };
 use crossbeam_channel::Receiver;
 use iris_input::Input;
@@ -133,12 +133,13 @@ pub fn run(
     stop: Arc<AtomicBool>,
     commands: Receiver<Approval>,
     call: Option<&mut Call>,
+    login: Option<ViewerLogin>,
 ) -> Result<Exit, String> {
     let identity = crate::vault::local_key(options.identity)?;
     if let Some(c) = call.as_ref() {
         c.check_key(identity.as_ref())?;
     }
-    let transport = Transport::new(&options, status.clone(), &stop, identity)?;
+    let transport = Transport::open(&options, status.clone(), &stop, identity, login)?;
     let now = Instant::now();
     let mut session = Session {
         call,

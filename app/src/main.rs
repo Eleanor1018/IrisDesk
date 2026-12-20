@@ -133,10 +133,13 @@ fn launch(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut options = options;
                     loop {
-                        if let Some(call) = paired.as_mut() {
-                            call.prepare(&mut options, &status, &stop)?;
+                        let login = if let Some(call) = paired.as_mut() {
+                            let login = call.prepare(&mut options, &status, &stop)?;
                             call.check_access(&app)?;
-                        }
+                            login
+                        } else {
+                            None
+                        };
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
@@ -147,6 +150,7 @@ fn launch(
                             stop.clone(),
                             rx.clone(),
                             paired.as_mut(),
+                            login,
                         )?;
                         if exit == session::Exit::Finished || stop.load(Ordering::Acquire) {
                             return Ok(());
