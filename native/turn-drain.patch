@@ -1,0 +1,12 @@
+diff --git a/src/ice/ice_agent.cpp b/src/ice/ice_agent.cpp
+--- a/src/ice/ice_agent.cpp
++++ b/src/ice/ice_agent.cpp
+@@ -623,4 +623,8 @@
+     // being iterated. The completion callback removes the stream only after
+     // libnice has released remote resources such as TURN allocations.
++    // Only a retiring agent uses this shorter TURN deallocation budget.
++    // Keep the initial 500 ms RTO and one retry. Still drain the close
++    // callback and join the ICE loop before releasing any callback state.
++    g_object_set(agent, "stun-max-retransmissions", 2u, nullptr);
+     nice_agent_close_async(agent, &IceAgent::OnNiceAgentClosedStatic, self);
+   } else {
