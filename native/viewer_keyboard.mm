@@ -1,6 +1,5 @@
-// Tauri owns NSApplication. AppKit reaches SDL's NSWindow for mouse events,
-// but its default keyDown:/keyUp: are empty. Keep one *local* monitor while
-// this viewer is key, and route only events explicitly addressed to it.
+// Tauri owns NSApplication. Only route AppKit events addressed to this
+// viewer while it is key. No global monitor or Accessibility permission.
 #import <AppKit/AppKit.h>
 
 #include <cstdint>
@@ -23,6 +22,7 @@ static_assert(hid[0] == 4 && hid[55] == 227 && hid[99] == 60);
 static_assert(hid[100] == 65 && hid[103] == 68 && hid[111] == 69);
 
 // Dispatch results: 0 = local, 1 = forwarded, 2 = also ask the SDL text client.
+using Pointer = bool (*)(void*, float, float, int, bool);
 using Dispatch = int (*)(void*, int, int, bool, bool);
 constexpr NSEventModifierFlags masks[] = {
     NSEventModifierFlagControl, NSEventModifierFlagShift,
@@ -34,20 +34,23 @@ constexpr NSEventModifierFlags masks[] = {
     __weak NSWindow* _window;
     void* _context;
     Dispatch _dispatch;
+    Pointer _pointer;
+    unsigned _buttons;
     id _monitor;
     unsigned _held;
 }
-- (instancetype)initWithWindow:(NSWindow*)window context:(void*)context dispatch:(Dispatch)dispatch;
+- (instancetype)initWithWindow:(NSWindow*)window context:(void*)context dispatch:(Dispatch)dispatch pointer:(Pointer)pointer;
 - (void)detach;
 @end
 
 @implementation IrisViewerKeyboard
 
-- (instancetype)initWithWindow:(NSWindow*)window context:(void*)context dispatch:(Dispatch)dispatch {
+- (instancetype)initWithWindow:(NSWindow*)window context:(void*)context dispatch:(Dispatch)dispatch pointer:(Pointer)pointer {
     if ((self = [super init])) {
         _window = window;
         _context = context;
         _dispatch = dispatch;
+        _pointer = pointer;
         NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
         [center addObserver:self selector:@selector(activate:) name:NSWindowDidBecomeKeyNotification object:window];
         [center addObserver:self selector:@selector(deactivate:) name:NSWindowDidResignKeyNotification object:window];
@@ -57,11 +60,39 @@ constexpr NSEventModifierFlags masks[] = {
     return self;
 }
 
+// A click can arrive without a preceding SDL motion event. Use this
+// event's position in content points, including the end of a drag.
+- (NSEvent*)pointerEvent:(NSEvent*)event inView:(NSView*)view {
+    if (!view || event.buttonNumber < 0 || event.buttonNumber > 2) return event;
+    const unsigned bit = 1u << event.buttonNumber;
+    const bool down = event.type == NSEventTypeLeftMouseDown ||
+                      event.type == NSEventTypeRightMouseDown ||
+                      event.type == NSEventTypeOtherMouseDown;
+    const bool drag = event.type == NSEventTypeLeftMouseDragged ||
+                      event.type == NSEventTypeRightMouseDragged ||
+                      event.type == NSEventTypeOtherMouseDragged;
+    const NSPoint point = [view convertPoint:event.locationInWindow fromView:nil];
+    // Keep title-bar and window-management gestures local. Once a press
+    // is forwarded, its release must still arrive outside the content.
+    if (down ? !NSPointInRect(point, view.bounds) : !(_buttons & bit)) return event;
+    const CGFloat x = point.x - NSMinX(view.bounds);
+    const CGFloat y = view.isFlipped ? point.y - NSMinY(view.bounds) : NSMaxY(view.bounds) - point.y;
+    if (!_pointer(_context, x, y, drag ? -1 : (int)event.buttonNumber, down)) return event;
+    if (down) _buttons |= bit;
+    else if (!drag) _buttons &= ~bit;
+    return nil;
+}
+
 - (NSEvent*)route:(NSEvent*)event {
     NSWindow* window = _window;
     if (!_context || !window || event.window != window || NSApp.keyWindow != window ||
         !NSApp.active || window.attachedSheet || NSApp.modalWindow) {
         return event;
+    }
+
+    if (event.type != NSEventTypeKeyDown && event.type != NSEventTypeKeyUp &&
+        event.type != NSEventTypeFlagsChanged) {
+        return [self pointerEvent:event inView:window.contentView];
     }
 
     const unsigned code = event.keyCode;
@@ -114,7 +145,10 @@ constexpr NSEventModifierFlags masks[] = {
     if (_monitor || !_context) return;
     __weak IrisViewerKeyboard* weakSelf = self;
     _monitor = [NSEvent addLocalMonitorForEventsMatchingMask:
-        NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged
+        NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged |
+        NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged |
+        NSEventMaskRightMouseDown | NSEventMaskRightMouseUp | NSEventMaskRightMouseDragged |
+        NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp | NSEventMaskOtherMouseDragged
         handler:^NSEvent*(NSEvent* event) {
             IrisViewerKeyboard* keyboard = weakSelf;
             return keyboard ? [keyboard route:event] : event;
@@ -125,6 +159,7 @@ constexpr NSEventModifierFlags masks[] = {
     if (_monitor) [NSEvent removeMonitor:_monitor];
     _monitor = nil;
     _held = 0;
+    _buttons = 0;
 }
 
 - (void)detach {
@@ -134,10 +169,10 @@ constexpr NSEventModifierFlags masks[] = {
 }
 @end
 
-extern "C" void* iris_apple_keys_attach(void* window, void* context, Dispatch dispatch) {
-    if (!window || !context || !dispatch || !NSThread.isMainThread) return nullptr;
+extern "C" void* iris_apple_keys_attach(void* window, void* context, Dispatch dispatch, Pointer pointer) {
+    if (!window || !context || !dispatch || !pointer || !NSThread.isMainThread) return nullptr;
     IrisViewerKeyboard* keyboard = [[IrisViewerKeyboard alloc]
-        initWithWindow:(__bridge NSWindow*)window context:context dispatch:dispatch];
+        initWithWindow:(__bridge NSWindow*)window context:context dispatch:dispatch pointer:pointer];
     return (__bridge_retained void*)keyboard;
 }
 
