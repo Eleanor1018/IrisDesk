@@ -453,7 +453,8 @@ impl Call {
                     + if self.send(Note::Dial) {
                         Duration::from_secs(2)
                     } else {
-                        Duration::from_millis(150)
+                        // recv_timeout below already paces offline polls.
+                        Duration::ZERO
                     };
             }
             if let Some(msg) = self
@@ -491,7 +492,6 @@ impl Call {
     pub fn advance(&mut self) -> Result<(), String> {
         self.offer = None;
         self.recovery.advance(Instant::now())?;
-        self.route.sender.recheck();
         Ok(())
     }
 
@@ -519,6 +519,10 @@ impl Call {
 
     pub fn recheck_directory(&self) {
         self.route.sender.recheck();
+    }
+
+    pub fn directory_lost_since(&self, last_seen: Instant) -> bool {
+        self.route.sender.disconnected_since(last_seen)
     }
 
     pub fn presented(&mut self) {

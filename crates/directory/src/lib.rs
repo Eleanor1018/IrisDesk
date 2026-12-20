@@ -32,6 +32,17 @@ const LIMIT: usize = 16384;
 pub struct Snapshot {
     pub connected: bool,
     pub online: Contacts,
+    disconnected_at: Option<std::time::Instant>,
+}
+
+impl Snapshot {
+    fn disconnect(&mut self, now: std::time::Instant) {
+        if self.connected {
+            self.disconnected_at = Some(now);
+        }
+        self.connected = false;
+        self.online.clear();
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -81,6 +92,16 @@ impl Sender {
     /// Recheck this authenticated connection before waiting for the next Dial.
     pub fn recheck(&self) {
         self.probe.notify_one();
+    }
+
+    /// Only loss of an authenticated socket counts. Preserve this evidence
+    /// across a quick login, without cloning the roster on the media thread.
+    pub fn disconnected_since(&self, last_seen: std::time::Instant) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .disconnected_at
+            .is_some_and(|at| at > last_seen)
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -242,10 +263,9 @@ impl Client {
     fn publish(&self, mut online: Contacts) {
         let contacts = self.contacts.borrow();
         online.retain(|p| contacts.contains(p));
-        *self.state.lock().unwrap() = Snapshot {
-            connected: true,
-            online,
-        };
+        let mut state = self.state.lock().unwrap();
+        state.connected = true;
+        state.online = online;
     }
     async fn login(&mut self, url: &str) -> Option<Socket> {
         let config = WebSocketConfig::default()
@@ -378,33 +398,69 @@ impl Client {
         }
     }
     async fn drive(&mut self, url: &str) {
-        let mut delay = 1;
+        let mut failures = 0;
         let mut fast_until = Instant::now();
         loop {
             if let Ok(Some(socket)) = timeout(Duration::from_secs(10), self.login(url)).await {
-                delay = 1;
+                failures = 0;
                 self.pump(socket).await;
             }
-            *self.state.lock().unwrap() = Snapshot::default();
+            self.state
+                .lock()
+                .unwrap()
+                .disconnect(std::time::Instant::now());
             while self.mail.try_recv().is_ok() {}
-            let fast = Instant::now() < fast_until;
-            let backoff = Duration::from_millis(
-                (if fast { 1000 } else { delay * 1000 }) + rand::random_range(0..400u64),
-            );
+            let backoff = retry_delay(failures, Instant::now() < fast_until);
             tokio::select! {
                 _ = sleep(backoff) => (),
                 _ = self.probe.notified() => {
-                    fast_until = Instant::now() + Duration::from_secs(10);
+                    fast_until = Instant::now() + Duration::from_secs(5);
                 }
             }
-            delay = (delay * 2).min(8);
+            failures = (failures + 1).min(8);
         }
     }
+}
+
+// Seven 600+ ms waits after the immediate wake-up leave room for six
+// more 8 s backoffs in the first minute. Including the original login,
+// two clients behind one NAT fit the broker's 30/minute admission window.
+fn retry_delay(failures: u32, urgent: bool) -> Duration {
+    let millis = if urgent && failures < 8 {
+        600 + rand::random_range(0..160u64)
+    } else {
+        (1000 << failures.min(3)) + rand::random_range(0..400u64)
+    };
+    Duration::from_millis(millis)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_authenticated_disconnects_count_as_handover_evidence() {
+        let mut snapshot = Snapshot::default();
+        let start = std::time::Instant::now();
+        snapshot.disconnect(start);
+        assert!(snapshot.disconnected_at.is_none());
+        snapshot.connected = true;
+        snapshot.online.insert("peer".into());
+        snapshot.disconnect(start);
+        snapshot.disconnect(start + Duration::from_secs(1));
+        assert!(snapshot.online.is_empty());
+        assert_eq!(snapshot.disconnected_at, Some(start));
+    }
+
+    #[test]
+    fn accelerated_reconnect_is_a_bounded_burst() {
+        assert!(retry_delay(0, false) >= Duration::from_secs(1));
+        for failures in 1..8 {
+            let delay = retry_delay(failures, true);
+            assert!((Duration::from_millis(600)..Duration::from_millis(760)).contains(&delay));
+        }
+        assert!(retry_delay(8, true) >= Duration::from_secs(8));
+    }
+
     #[test]
     fn broker_url_must_be_a_secure_base() {
         assert!(endpoint("ws://localhost").is_err());
