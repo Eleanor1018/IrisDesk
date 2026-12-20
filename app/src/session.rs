@@ -75,6 +75,10 @@ enum Step {
 impl Step {
     // Approval and OS permission prompts belong to one attempt only. A
     // queued approval must never be consumed by a replacement transport.
+    fn can_start_retry(&self, negotiating: bool) -> bool {
+        *self == Self::Active || (*self == Self::Connecting && negotiating)
+    }
+
     fn can_resume(&self, recovering: bool, automatic_capture: bool) -> bool {
         match self {
             Self::Active => true,
@@ -172,7 +176,10 @@ pub fn run(
             // A Wayland Capture can still own a pending portal picker.
             let automatic =
                 call.access != Access::Ask && session.capture.is_some() && !session.portal;
-            session.step.can_resume(call.recovering(), automatic)
+            let negotiating = session.transport.checking_ice() || call.has_pending_dial();
+            call.retry_open()
+                && (session.step.can_start_retry(negotiating)
+                    || session.step.can_resume(call.recovering(), automatic))
         })
         && !stop.load(Ordering::Acquire)
         && session.network_lost
@@ -250,10 +257,14 @@ impl Session<'_> {
             // Poll before honoring a directory hint: rejection, identity,
             // TLS and close events must win even if a new Dial is queued.
             if pending.is_empty()
-                && self
-                    .call
-                    .as_deref_mut()
-                    .is_some_and(|call| call.retry_requested(self.step == Step::Active))
+                && self.call.as_deref_mut().is_some_and(|call| {
+                    call.retry_requested(
+                        // A peer may begin gathering before we do. Follow its
+                        // authenticated next Dial only before media is ready.
+                        self.step.can_start_retry(!self.transport.ready()),
+                        self.transport.gathering_stalled(),
+                    )
+                })
             {
                 self.network_lost = true;
                 return Err(LOST.into());
@@ -659,7 +670,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_active_calls_start_recovery_and_pending_approvals_never_roll_over() {
+    fn retry_requires_unopened_ice_or_streaming_and_never_carries_approval() {
+        assert!(Step::Connecting.can_start_retry(true));
+        assert!(!Step::Connecting.can_start_retry(false));
+        for step in [
+            Step::Requested,
+            Step::Approving,
+            Step::Starting,
+            Step::Granted,
+        ] {
+            assert!(!step.can_start_retry(true));
+            assert!(!step.can_start_retry(false));
+        }
+        assert!(Step::Active.can_start_retry(false));
         for step in [Step::Connecting, Step::Requested, Step::Granted] {
             assert!(!step.can_resume(false, false));
             assert!(step.can_resume(true, false));

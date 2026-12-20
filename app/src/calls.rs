@@ -271,14 +271,37 @@ struct Recovery {
     round: u32,
     attempts: u8,
     deadline: Option<Instant>,
+    first_dial: Option<Instant>,
 }
 
 const RECOVERY_LIMIT: &str = "多次重连未成功，请检查网络后重新连接";
+const FIRST_DIAL_WINDOW: Duration = Duration::from_secs(35);
 
 impl Recovery {
+    fn dialing(now: Instant) -> Self {
+        Self {
+            first_dial: Some(now),
+            ..Self::default()
+        }
+    }
+
+    fn retry_open(&self, now: Instant) -> bool {
+        self.first_dial
+            .is_none_or(|start| self.attempts == 0 && now < start + FIRST_DIAL_WINDOW)
+    }
+
     fn advance(&mut self, now: Instant) -> Result<(), String> {
-        let end = self.deadline.get_or_insert(now + Duration::from_secs(60));
-        if self.attempts >= 3 || now >= *end {
+        // An ICE failure before either side can ask for permission gets
+        // one fresh offer within the original dial window.
+        if !self.retry_open(now) {
+            return Err("首次连接未成功，请重新连接".into());
+        }
+        let until = self
+            .first_dial
+            .map_or(now + Duration::from_secs(60), |start| {
+                start + FIRST_DIAL_WINDOW
+            });
+        if self.attempts >= 3 || now >= *self.deadline.get_or_insert(until) {
             return Err(RECOVERY_LIMIT.into());
         }
         self.round = self.round.checked_add(1).ok_or(RECOVERY_LIMIT)?;
@@ -294,13 +317,14 @@ impl Recovery {
         })
     }
 
-    fn requested(&self, msg: &Letter, active: bool) -> bool {
-        (active || self.attempts != 0)
+    fn requested(&self, msg: &Letter, can_start: bool) -> bool {
+        (can_start || self.attempts != 0)
             && self.round.checked_add(1) == Some(msg.round)
             && msg.note == Note::Dial
     }
 
     fn presented(&mut self) {
+        self.first_dial = None;
         self.attempts = 0;
         self.deadline = None;
     }
@@ -332,7 +356,7 @@ impl Call {
             Self {
                 route,
                 id,
-                recovery: Recovery::default(),
+                recovery: Recovery::dialing(Instant::now()),
                 rx,
                 pending_dial: None,
                 access,
@@ -475,8 +499,19 @@ impl Call {
         self.recovery.attempts != 0
     }
 
+    pub fn retry_open(&self) -> bool {
+        self.recovery.retry_open(Instant::now())
+    }
+
+    pub fn has_pending_dial(&self) -> bool {
+        self.pending_dial.is_some()
+    }
+
     pub fn check_deadline(&self, now: Instant) -> Result<(), String> {
         if self.recovery.deadline.is_some_and(|end| now >= end) {
+            if self.recovery.first_dial.is_some() {
+                return Err("首次连接超时，请重新连接".into());
+            }
             return Err(RECOVERY_LIMIT.into());
         }
         Ok(())
@@ -490,8 +525,14 @@ impl Call {
         self.recovery.presented();
     }
 
-    pub fn retry_requested(&mut self, active: bool) -> bool {
-        if !active && !self.recovering() {
+    pub fn retry_requested(&mut self, can_start: bool, gathering_stalled: bool) -> bool {
+        if !self.retry_open() {
+            return false;
+        }
+        if can_start && gathering_stalled && self.recovery.round == 0 {
+            return true;
+        }
+        if !can_start && !self.recovering() {
             return false;
         }
         // Keep a matching Dial for prepare() instead of waiting for a resend.
@@ -499,7 +540,7 @@ impl Call {
             .rx
             .try_iter()
             .take(16)
-            .find(|msg| msg.call == self.id && self.recovery.requested(msg, active));
+            .find(|msg| msg.call == self.id && self.recovery.requested(msg, can_start));
         self.pending_dial.is_some()
     }
 }
@@ -512,6 +553,23 @@ impl Drop for Call {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_ice_retry_shares_the_dial_window_and_cannot_repeat() {
+        let start = Instant::now();
+        let mut recovery = Recovery::dialing(start);
+        let end = start + Duration::from_secs(35);
+        assert!(!recovery.retry_open(end));
+        assert!(recovery.retry_open(start));
+        assert!(Recovery::dialing(start).advance(end).is_err());
+        recovery.advance(start + Duration::from_secs(6)).unwrap();
+        assert!(!recovery.retry_open(start + Duration::from_secs(7)));
+        assert_eq!(recovery.deadline, Some(end));
+        assert!(recovery.advance(start + Duration::from_secs(7)).is_err());
+        recovery.presented();
+        recovery.advance(end).unwrap();
+        assert_eq!(recovery.deadline, Some(end + Duration::from_secs(60)));
+    }
 
     #[test]
     fn recovery_budget_resets_only_after_presentation_without_reusing_rounds() {
