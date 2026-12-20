@@ -21,6 +21,8 @@ target("iris_native")
             "Crypt32", "ws2_32", "User32", "Strmiids", "Mfuuid", "Mfplat", "Mf", "Secur32", "Bcrypt")
     else
         add_sysincludedirs("/usr/include/pipewire-0.3", "/usr/include/spa-0.2")
+        -- GTK and the bundled MiniRTC dependencies must not share GLib symbols.
+        add_files(path.join(os.projectdir(), "../../native/iris_native.map"))
         add_syslinks("xcb", "systemd", "pipewire-0.3", "dl")
     end
 target_end()

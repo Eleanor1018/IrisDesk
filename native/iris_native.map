@@ -1,0 +1,4 @@
+{
+    global: iris_*;
+    local: *;
+};

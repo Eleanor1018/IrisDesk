@@ -54,6 +54,8 @@ def notices():
         shutil.copyfile(TREE / name, target)
     shutil.copyfile(ROOT / "docs" / "dependencies.md", output / "dependencies.md")
     shutil.copyfile(NATIVE / "bridge.lua", output / "bridge.lua")
+    if sys.platform == "linux":
+        shutil.copyfile(NATIVE / "iris_native.map", output / "iris_native.map")
     for patch in NATIVE.glob("*.patch"):
         shutil.copyfile(patch, output / patch.name)
 

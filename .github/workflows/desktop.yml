@@ -69,6 +69,12 @@ jobs:
       - run: npm run web
       - run: cargo fmt --all --check
       - run: python scripts/native.py
+      - name: Check the Linux bridge only exposes the IrisDesk C ABI
+        if: runner.os == 'Linux'
+        run: |
+          nm -D --defined-only --format=just-symbols native/out/libiris_native.so > "$RUNNER_TEMP/iris-exports"
+          grep -Fx iris_create "$RUNNER_TEMP/iris-exports"
+          if grep -v '^iris_' "$RUNNER_TEMP/iris-exports"; then exit 1; fi
       - name: Check TURN startup resolution and keyframe budgets
         if: runner.os == 'Linux'
         run: |
@@ -85,10 +91,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           dpkg-deb -x target/release/bundle/deb/*.deb "$RUNNER_TEMP/iris"
-          ldd "$RUNNER_TEMP/iris/usr/bin/irisdesk" > "$RUNNER_TEMP/iris-libs"
+          ldd -r "$RUNNER_TEMP/iris/usr/bin/irisdesk" > "$RUNNER_TEMP/iris-libs" 2>&1
           cat "$RUNNER_TEMP/iris-libs"
           grep -F "libiris_native.so => $RUNNER_TEMP/iris/" "$RUNNER_TEMP/iris-libs"
-          ! grep -F "not found" "$RUNNER_TEMP/iris-libs"
+          if grep -E 'not found|undefined symbol:' "$RUNNER_TEMP/iris-libs"; then exit 1; fi
       - name: Preserve app permissions in a verified disk image
         if: runner.os == 'macOS'
         run: scripts/dmg.sh
