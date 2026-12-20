@@ -23,7 +23,7 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target, fail_once, slow_turn):
+def build(repo, temp, target, fail_once, force_both):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
@@ -48,12 +48,20 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     shutil.copy(HERE / "mock.rs", src)
     for file in ("session.rs", "calls.rs", "devices.rs"):
         body = (app / file).read_text().replace("#[tauri::command]", "")
-        if slow_turn and file == "calls.rs":
+        if force_both and file == "calls.rs":
             # Match the viewer's forced policy on the fixture's host as well.
             body = replace_once(body, "relay: false,", "relay: true,")
         if file != "devices.rs":
             body = replace_once(body, "crate::vault::local_key(", "crate::vault::local_key(&app, ")
-        if file == "session.rs" and fail_once:
+        if fail_once == "allocation" and file == "calls.rs":
+            # Observe the real retry without injecting an error into Rust.
+            anchor = "self.recovery.advance(Instant::now())?;"
+            body = replace_once(body, anchor, anchor + """
+                if self.recovery.round == 1 {
+                    std::fs::write("failed-once", b"").unwrap();
+                }
+            """)
+        elif file == "session.rs" and fail_once and fail_once != "allocation":
             # Inject one failure in the temporary session copy only. The last
             # case lets a now-obsolete invitation race the next round's Dial.
             if fail_once == "host-after-offer":
@@ -66,8 +74,10 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
                 after = ""
             else:
                 anchor = "pending.extend(messages);"
-                role = "self.options.host()" if fail_once == "host" else "!self.options.host()"
-                before = f"let inject = {role} && self.call.as_ref().is_some_and(|c| c.recovering());"
+                role = "self.options.host()" if fail_once.endswith("host") else "!self.options.host()"
+                when = ("self.transport.checking_ice() && self.step == Step::Connecting"
+                        if fail_once.startswith("initial-") else "self.call.as_ref().is_some_and(|c| c.recovering())")
+                before = f"let inject = {role} && {when};"
                 after = anchor
             body = replace_once(body, anchor, before + """
             static FAILED: AtomicBool = AtomicBool::new(false);
@@ -106,7 +116,9 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
-    def __init__(self, handover, replacement, slow_turn, stop):
+    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation):
+        self.fail_allocation = fail_allocation
+        self.rejected = 0
         self.handover = handover
         self.slow_turn = slow_turn
         self.stop = stop
@@ -250,6 +262,10 @@ async def run(repo, temp, target, fixture, ice, network):
     turn_port = int(re.fullmatch(r"turn:127\.0\.0\.1:(\d+)\?transport=tcp", original)[1])
 
     async def turn(reader, writer):
+        if network.fail_allocation and not (temp / "failed-once").exists():
+            network.rejected += 1
+            writer.transport.abort()
+            return
         await bridge(reader, writer, turn_port, network, "TURN")
 
     gate = await asyncio.start_server(turn, IP, 0)
@@ -302,8 +318,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="IrisDesk checkout")
     parser.add_argument("--target-dir", type=Path, help="optional, reusable Cargo build directory")
-    parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer"],
-                        help="also simulate one unilateral failure during recovery")
+    parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
+                                                "initial-host", "initial-viewer", "allocation"],
+                        help="simulate one failure during initial ICE or recovery")
     parser.add_argument("--handover", choices=["drop", "stall"],
                         help="lose TURN, signaling and presence at once, then reopen a fresh path")
     parser.add_argument("--replacement-source", type=ipaddress.IPv4Address,
@@ -335,14 +352,20 @@ def main():
     with tempfile.TemporaryDirectory(prefix="iris-turn-") as work:
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
-        build(repo, temp, target, options.fail_once, options.slow_turn)
+        allocation = options.fail_once == "allocation"
+        build(repo, temp, target, options.fail_once, options.slow_turn or allocation)
         network = Network(options.handover, str(source) if source else None,
-                          options.slow_turn, options.stop_offline)
+                          options.slow_turn, options.stop_offline, allocation)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():
-            raise RuntimeError("Single-sided recovery fault was not exercised")
-    print("PASS paired TURN interruption and recovery")
+            raise RuntimeError("Requested fault did not exercise a retry")
+        if allocation:
+            if not network.rejected:
+                raise RuntimeError("No initial TURN connections were rejected")
+            print(f"PASS retried after {network.rejected} rejected TURN connections")
+    print("PASS paired TURN offline stop" if options.stop_offline
+          else "PASS paired TURN interruption and recovery")
 
 
 if __name__ == "__main__":

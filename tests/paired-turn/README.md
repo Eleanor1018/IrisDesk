@@ -31,6 +31,14 @@ python3 tests/paired-turn/verify.py --fail-once viewer
 python3 tests/paired-turn/verify.py --fail-once host-after-offer
 ```
 
+首次建连也有三个独立用例。`initial-host` 和 `initial-viewer` 在指定端开始 ICE 后模拟一次中断。`allocation` 在 TCP 层拒绝首轮所有 TURN 连接，直到客户端自行发起下一轮。该用例强制双方使用中继，不向 Rust 注入报错。三项都要求第一次出画前只启动一次采集，之后切断中继还要能再次恢复。
+
+```sh
+python3 tests/paired-turn/verify.py --fail-once initial-host --slow-turn
+python3 tests/paired-turn/verify.py --fail-once initial-viewer --slow-turn
+python3 tests/paired-turn/verify.py --fail-once allocation
+```
+
 ## 自动化换网
 
 两种模式都先确认有实际的 TURN、WSS 信令和在线目录连接，再将三类连接一起切断，模拟 4 秒无网络。`drop` 立即关闭旧套接字。`stall` 让旧连接继续接受写入但不再转发任何字节，模拟旧路由失效后 TCP 未及时报告断开的情况。恢复后只允许新连接通过。
