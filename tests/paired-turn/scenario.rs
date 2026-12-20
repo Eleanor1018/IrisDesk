@@ -61,15 +61,21 @@ fn main() -> Result<(), String> {
         false,
     )?;
 
+    let mut interrupted = None::<Instant>;
     for round in 1..=2 {
         wait("both peers streaming over TURN", &host, &viewer, |h, v| {
             h.phase == Phase::Streaming
                 && v.phase == Phase::Streaming
+                && h.peers[0].online
+                && v.peers[0].online
                 && h.route == "TURN"
                 && v.route == "TURN"
                 && PRESENTED.load(SeqCst) == round
         });
         let (h, v) = (host.snapshot(), viewer.snapshot());
+        if let Some(start) = interrupted {
+            println!("PASS interruption to resumed stream ({:?})", start.elapsed());
+        }
         assert!(h.peer_id == vid && v.peer_id == hid);
         assert!(h.control_granted && v.control_granted);
         assert!(!h.reconnecting && !v.reconnecting);
@@ -85,6 +91,7 @@ fn main() -> Result<(), String> {
         let expected: Vec<_> = (0..round).flat_map(|_| probe()).collect();
         assert_eq!(*RECEIVED.lock().unwrap(), expected);
         if round == 1 {
+            interrupted = Some(Instant::now());
             std::fs::write("cut-turn", b"").unwrap();
             wait(
                 "both peers released old capture and input",
@@ -97,6 +104,25 @@ fn main() -> Result<(), String> {
                         && CAPTURES.load(SeqCst) == 0
                 },
             );
+            let side = std::env::var("IRIS_FIXTURE_STOP").unwrap_or_default();
+            if !side.is_empty() {
+                wait("both directories offline", &host, &viewer, |h, v| {
+                    !h.peers[0].online && !v.peers[0].online
+                });
+                let local = if side == "host" { &host } else { &viewer };
+                local.state::<Controller>().shutdown(false);
+                wait("offline stop honored after re-login", &host, &viewer, |h, v| {
+                    host.finished() && viewer.finished() && h.peers[0].online && v.peers[0].online
+                });
+                assert!(interrupted.unwrap().elapsed() < Duration::from_secs(20));
+                assert_eq!(STARTS.load(SeqCst), 1);
+                assert_eq!(PRESENTED.load(SeqCst), 1);
+                assert_eq!(INPUTS.load(SeqCst), 0);
+                assert_eq!(CAPTURES.load(SeqCst), 0);
+                host.state::<calls::Hub>().clear();
+                viewer.state::<calls::Hub>().clear();
+                return Ok(());
+            }
         }
     }
     calls::set_access(host.clone(), vid, Access::Ask)?;
