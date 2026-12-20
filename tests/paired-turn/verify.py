@@ -23,10 +23,12 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target, fail_once, force_both):
+def build(repo, temp, target, fail_once, force_both, *, live=False):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
+    if live:
+        manifest = replace_once(manifest, 'path = "directory"', 'path = ' + crates + 'directory"')
     (temp / "Cargo.toml").write_text(manifest)
     shutil.copy(repo / "Cargo.lock", temp / "Cargo.lock")
     src = temp / "src"
@@ -89,6 +91,13 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
             """ + after)
         (src / file).write_text(body)
 
+    cargo = ["cargo", "build", "--offline", "-j", "2", "--target-dir", str(target)]
+    env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0")
+    if live:
+        # Use the unmodified directory client and the platform trust store.
+        subprocess.run(cargo, check=True, cwd=temp, env=env)
+        return
+
     # Apple native-tls doesn't consult SSL_CERT_FILE. Trust only the fixture's
     # additional CA in the generated directory client, with hostname checks on.
     directory = repo / "crates/directory"
@@ -107,8 +116,6 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
         let connector = tokio_tungstenite::Connector::NativeTls(tls);
         let (mut socket, _) = connect_async_tls_with_config(url, Some(config), true, Some(connector))""")
     (copy / "src/lib.rs").write_text(client)
-    cargo = ["cargo", "build", "--offline", "-j", "2", "--target-dir", str(target)]
-    env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0")
     subprocess.run(cargo, check=True, cwd=temp, env=env)
     subprocess.run(cargo + ["--locked", "--manifest-path", str(repo / "server/Cargo.toml")],
                    check=True, cwd=temp, env=env)

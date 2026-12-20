@@ -36,12 +36,22 @@ fn wait(
 }
 
 fn main() -> Result<(), String> {
-    let server = std::env::var("IRIS_WSS_URL").unwrap();
-    assert!(server
-        .strip_prefix("wss://127.0.0.1:")
-        .unwrap()
-        .parse::<u16>()
-        .is_ok());
+    let benchmark = std::env::args().nth(1);
+    let force = benchmark.as_deref() != Some("auto");
+    let server = if let Some(mode) = &benchmark {
+        assert!(matches!(mode.as_str(), "auto" | "relay"));
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map_err(|_| "missing endpoint")?;
+        iris_wan::endpoint(line.trim())?
+    } else {
+        let server = std::env::var("IRIS_WSS_URL").unwrap();
+        assert!(server
+            .strip_prefix("wss://127.0.0.1:")
+            .unwrap()
+            .parse::<u16>()
+            .is_ok());
+        server
+    };
     let (host, viewer) = (AppHandle::new(), AppHandle::new());
     let (hid, vid) = (host.id(), viewer.id());
     host.state::<Devices>().pin(&vid, "viewer", &server)?;
@@ -57,19 +67,20 @@ fn main() -> Result<(), String> {
         hid.clone(),
         Quality::Text,
         true,
-        true,
+        force,
         false,
     )?;
 
     let mut interrupted = None::<Instant>;
     for round in 1..=2 {
-        wait("both peers streaming over TURN", &host, &viewer, |h, v| {
+        wait("both peers streaming", &host, &viewer, |h, v| {
             h.phase == Phase::Streaming
                 && v.phase == Phase::Streaming
                 && h.peers[0].online
                 && v.peers[0].online
-                && h.route == "TURN"
-                && v.route == "TURN"
+                && matches!(h.route.as_str(), "P2P" | "TURN")
+                && matches!(v.route.as_str(), "P2P" | "TURN")
+                && (!force || (h.route == "TURN" && v.route == "TURN"))
                 && PRESENTED.load(SeqCst) == round
         });
         let (h, v) = (host.snapshot(), viewer.snapshot());
@@ -94,6 +105,10 @@ fn main() -> Result<(), String> {
         );
         let expected: Vec<_> = (0..round).flat_map(|_| probe()).collect();
         assert_eq!(*RECEIVED.lock().unwrap(), expected);
+        if benchmark.is_some() {
+            println!("MEASURE {} {} {}", h.route, v.route, v.timing.connect_ms);
+            break;
+        }
         if round == 1 {
             interrupted = Some(Instant::now());
             std::fs::write("cut-turn", b"").unwrap();

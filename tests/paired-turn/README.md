@@ -85,3 +85,14 @@ python3 tests/paired-turn/verify.py --handover jitter
 `verify.py` 在临时目录生成独立 Rust 包，读取仓库中的 `app/src/main.rs` 启动逻辑、`calls.rs`、`session.rs`、`devices.rs` 和 `crates/directory`。它剥离 Tauri 命令标记与窗口入口，给密钥接口传入各自的模拟应用对象，并为目录客户端显式添加临时 CA，保留主机名验证。媒体、协议及服务器直接使用仓库实现。源码接口变化时需同步检查替换锚点。
 
 该验证覆盖回环环境中已配对的会话和真实中继断开。原生窗口呈现、系统采集与注入、不同物理设备、弱网、NAT 及公网路由需要单独验收。
+
+## 可选的公网首帧测量
+
+使用自己的独立部署和临时配对身份。每次运行 1 至 5 场串行会话，会占用服务器的连接和中继配额。先按上文构建桌面原生库。请在提示符下输入完整的 WSS 地址，或通过标准输入传递。地址不会回显。此测试沿用系统证书校验，不接受测试 CA 环境变量。
+
+```sh
+python3 tests/paired-turn/benchmark.py --mode auto --runs 5
+python3 tests/paired-turn/benchmark.py --mode relay --runs 5
+```
+
+主控从发起拨号计时，直到收到并呈现合成画面。脚本打印双方实际选定的路径和成功样本的中位数。自动模式允许直连或中继，强制中继要求两端均选中 TURN。任一场失败时退出码非零。两端都运行在本机，使用测试显示器与内存输入，测量不包含实际屏幕刷新，不能代替两条家庭宽带的跨网实测。
