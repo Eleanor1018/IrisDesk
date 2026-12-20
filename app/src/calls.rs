@@ -4,7 +4,6 @@
 use crate::{
     devices::Devices,
     model::{Access, Options, Phase, Presence, Quality, Role, Shared, Status},
-    native::Capture,
     Controller,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -119,9 +118,6 @@ pub fn set_directory(app: AppHandle, server: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn set_access(app: AppHandle, peer_id: String, access: Access) -> Result<(), String> {
-    if access == Access::Control && Capture::view_only() {
-        return Err("此桌面仅支持观看".into());
-    }
     let service = app.state::<Controller>();
     let guard = service.current.lock().unwrap();
     let db = app.state::<Devices>();

@@ -13,6 +13,7 @@
 | [coturn](https://github.com/coturn/coturn) 和 [Caddy](https://github.com/caddyserver/caddy) | 带临时凭据的中继与 WSS 反代 | 部署在自托管服务器，见[版本固定与限制](../deploy/README.md) |
 | [Tauri 2](https://v2.tauri.app/)、[React](https://react.dev/)、[Lucide](https://lucide.dev/) | 轻量管理界面 | 本地命令、偏好与低频状态 |
 | [XDG ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) 和 [PipeWire](https://docs.pipewire.org/) | Wayland 选屏及采集 | 只使用门户返回的受限连接和单一显示器 |
+| [XDG RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) | Wayland 控制 | 与选屏共用同一会话，仅申请本次键鼠授权，使用 Notify 系列方法 |
 | [keyring](https://docs.rs/keyring/3.6.3/keyring/) 与 [ed25519-dalek](https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/) | 可选设备身份及签名验证 | macOS Keychain、Windows 凭据管理器、Linux Secret Service。私钥不进入 WebView |
 | [rusqlite](https://github.com/rusqlite/rusqlite)、[arboard](https://github.com/1Password/arboard) | SQLite 和剪贴板 | 不持久化邀请码、键鼠记录或剪贴板内容 |
 

@@ -145,10 +145,15 @@ pub mod native {
         pub fn request_permission() -> Result<Option<Receiver<bool>>, String> {
             Ok(None)
         }
-        pub fn view_only() -> bool {
+        pub fn portal_required() -> bool {
             false
         }
-        pub fn start(_: bool) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        pub fn portal_input(&self, _: Action, _: bool) -> Result<(), String> {
+            panic!("paired fixture must not dispatch desktop input")
+        }
+        pub fn start(_: bool, portal_control: Option<bool>) -> Result<Self, String> {
+            assert!(portal_control.is_none());
             assert_eq!(CAPTURES.fetch_add(1, SeqCst), 0);
             STARTS.fetch_add(1, SeqCst);
             Ok(Self(Instant::now(), Cell::new(None)))

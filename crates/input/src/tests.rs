@@ -57,6 +57,18 @@ fn hid_page_and_shortcut_mapping() {
 }
 
 #[test]
+fn portal_keys_use_evdev_and_the_same_hid_and_shortcut_policy() {
+    assert_eq!(portal_keycode(4, false), Some(30));
+    assert_eq!(portal_keycode(224, false), Some(29));
+    assert_eq!(portal_keycode(227, true), Some(29));
+    assert_eq!(portal_keycode(224, true), Some(125));
+    assert_eq!(portal_keycode(228, true), Some(97));
+    for code in [0, 3, 50, 102, 256, u16::MAX] {
+        assert_eq!(portal_keycode(code, false), None);
+    }
+}
+
+#[test]
 fn disconnect_releases_only_held_inputs_in_reverse_order() {
     let (mut input, trace) = fixture();
     input.set_remote_mac(!cfg!(target_os = "macos"));

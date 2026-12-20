@@ -82,9 +82,7 @@ impl Input {
         if text.is_empty() {
             return Ok(());
         }
-        if text.len() > 255 || text.chars().any(char::is_control) {
-            return Err("无效的输入法提交".into());
-        }
+        validate_commit(text)?;
         // Do not turn a text commit into a shortcut, even across mode changes.
         if self
             .held
@@ -168,14 +166,33 @@ fn scale(value: u16, extent: i32) -> i32 {
     ((i64::from(value) * i64::from(extent - 1) + max / 2) / max) as i32
 }
 
-fn map_key(code: u16, swap_ctrl: bool) -> Option<Control> {
+/// Validate the whole commit before a backend emits any Unicode scalar.
+pub fn validate_commit(text: &str) -> Result<()> {
+    if text.len() > 255 || text.chars().any(char::is_control) {
+        return Err("无效的输入法提交".into());
+    }
+    Ok(())
+}
+
+fn keyboard_usage(code: u16, swap_ctrl: bool) -> Option<u16> {
     // Do not treat reserved usages, power or SDL consumer/media keys as scans.
-    let usb = match code {
+    Some(match code {
         224 if swap_ctrl => 227,
         227 if swap_ctrl => 224,
         4..=101 | 103..=115 | 135..=152 | 224..=231 => code,
         _ => return None,
-    };
+    })
+}
+
+/// The RemoteDesktop portal accepts Linux evdev codes, without the XKB offset.
+pub fn portal_keycode(code: u16, remote_mac: bool) -> Option<u16> {
+    let usb = keyboard_usage(code, remote_mac)?;
+    let key = KeyMap::from_usb_code(7, usb).ok()?;
+    (1..=247).contains(&key.evdev).then_some(key.evdev)
+}
+
+fn map_key(code: u16, swap_ctrl: bool) -> Option<Control> {
+    let usb = keyboard_usage(code, swap_ctrl)?;
     let key = KeyMap::from_usb_code(7, usb).ok()?;
     #[cfg(target_os = "macos")]
     let scan = (key.mac != 0xffff).then_some(key.mac)?;
