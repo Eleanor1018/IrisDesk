@@ -38,6 +38,8 @@ export interface Status {
   clipboardRequested: boolean;
   role: Role;
   server: string;
+  defaultServer: string;
+  serviceError: string;
   directory: string;
   presence: PresenceState;
   checkCode: string;
@@ -90,6 +92,8 @@ export const INITIAL_IDLE_STATUS: Status = {
   clipboardRequested: false,
   role: null,
   server: '',
+  defaultServer: '',
+  serviceError: '',
   directory: '',
   presence: 'off',
   checkCode: '',
@@ -190,6 +194,24 @@ export function isValidDirectoryUrl(value: string): boolean {
   return validateDirectoryUrl(value) === null;
 }
 
+export function isValidServiceUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'wss:' && parsed.host.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+const PRIVATE_ALIAS_PATTERN =
+  /(?:wss:\/\/)?[^\s/:]*\.irisdesk\.invalid(?::\d+)?(?:\/[^\s]*)?/gi;
+
+export function sanitizePrivateAlias(text: string): string {
+  return text.replace(PRIVATE_ALIAS_PATTERN, '公网服务');
+}
+
 export function formatShortPeerId(peerId: string): string {
   const trimmed = peerId.trim();
   if (trimmed.length <= 14) return trimmed;
@@ -223,6 +245,10 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     : [];
 
   const peerId = typeof raw.peerId === 'string' && isValidPeerId(raw.peerId) ? raw.peerId : '';
+  const rawDefaultServer = typeof raw.defaultServer === 'string' ? raw.defaultServer.trim() : '';
+  const defaultServer =
+    rawDefaultServer && isValidServiceUrl(rawDefaultServer) ? rawDefaultServer : '';
+  const serviceError = typeof raw.serviceError === 'string' ? raw.serviceError.trim() : '';
   const rawDirectory = typeof raw.directory === 'string' ? raw.directory.trim() : '';
   const directory = rawDirectory && isValidDirectoryUrl(rawDirectory) ? rawDirectory : '';
   const presence: PresenceState =
@@ -259,6 +285,8 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     approvalId: typeof raw.approvalId === 'string' ? raw.approvalId : '',
     clipboardRequested: raw.clipboardRequested === true,
     server: typeof raw.server === 'string' ? raw.server : '',
+    defaultServer,
+    serviceError,
     directory,
     presence,
     checkCode: typeof raw.checkCode === 'string' ? raw.checkCode : '',
@@ -312,9 +340,9 @@ export function formatBackendError(error: unknown, sensitiveSecret?: string): st
 
   const secret = sensitiveSecret?.trim();
   if (secret && secret.length >= 4 && raw.includes(secret)) {
-    return raw.split(secret).join('***');
+    raw = raw.split(secret).join('***');
   }
-  return raw;
+  return sanitizePrivateAlias(raw);
 }
 
 function assertDesktop(): void {
@@ -375,6 +403,15 @@ export async function forgetPeer(peerId: string): Promise<void> {
   assertDesktop();
   if (!isValidPeerId(peerId)) throw new Error('设备 ID 无效。');
   await invoke<void>('forget_peer', { peerId });
+}
+
+export async function setService(server: string): Promise<void> {
+  assertDesktop();
+  const trimmed = server.trim();
+  if (trimmed && !isValidServiceUrl(trimmed)) {
+    throw new Error('请输入有效的 wss:// 服务器地址。');
+  }
+  await invoke<void>('set_service', { server: trimmed });
 }
 
 export async function setDirectory(server: string): Promise<void> {

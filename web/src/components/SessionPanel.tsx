@@ -26,9 +26,15 @@ import {
   formatBackendError,
   formatShortPeerId,
   isValidPeerId,
+  sanitizePrivateAlias,
 } from '../api/backend';
 import type { Phase, Status } from '../api/backend';
-import { copyText, formatServerHost } from '../lib/storage';
+import {
+  copyText,
+  formatServerHost,
+  isPrivateServiceAlias,
+  maskServerUrl,
+} from '../lib/storage';
 
 const PHASE_LABELS: Record<Phase, string> = {
   idle: '就绪',
@@ -59,7 +65,7 @@ export function SessionPanel({
     invite: '',
     shown: false,
   });
-  const [copied, setCopied] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState('');
   const [diagToggle, setDiagToggle] = useState<boolean | null>(null);
   const [pinOpen, setPinOpen] = useState(false);
   const [pinName, setPinName] = useState('');
@@ -71,6 +77,10 @@ export function SessionPanel({
 
   const invite = status.invite.trim();
   const sessionServer = status.server.trim();
+  const sessionServerTitle =
+    sessionServer && !isPrivateServiceAlias(sessionServer)
+      ? maskServerUrl(sessionServer)
+      : undefined;
   const checkCode = status.checkCode.trim();
   const peerId = isValidPeerId(status.peerId) ? status.peerId : '';
   const matchedPeer = findSavedPeerById(status.peers, peerId);
@@ -82,16 +92,25 @@ export function SessionPanel({
   const effectiveControlGranted = isViewOnlyHost ? false : status.controlGranted;
   const effectiveClipboardGranted = isViewOnlyHost ? false : status.clipboardGranted;
   const rawMessage = status.message.trim();
-  const safeStatusMessage =
+  const maskedMessage =
     invite.length >= 4 && rawMessage.includes(invite)
       ? rawMessage.split(invite).join('***')
       : rawMessage;
+  const safeStatusMessage = sanitizePrivateAlias(maskedMessage);
   const showViewOnlyNote =
     isViewOnlyHost &&
     safeStatusMessage.length > 0 &&
     (status.phase === 'connecting' ||
       (status.phase === 'starting' && safeStatusMessage !== PHASE_LABELS[status.phase]));
   const hasPeerInfo = status.peer.trim().length > 0 || peerId.length > 0;
+  const showInvitePanel =
+    invite.length > 0 &&
+    status.role === 'host' &&
+    status.phase === 'waiting' &&
+    !hasPeerInfo &&
+    !isReconnecting &&
+    !checkCode;
+  const copied = showInvitePanel && copiedInvite === invite;
   const showViewerCheckCode =
     checkCode.length > 0 &&
     status.role === 'viewer' &&
@@ -144,6 +163,14 @@ export function SessionPanel({
   }, []);
 
   useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedInvite('');
+  }, [invite, showInvitePanel]);
+
+  useEffect(() => {
     setPinOpen(false);
     setPinName('');
     setPinError('');
@@ -157,16 +184,21 @@ export function SessionPanel({
   }, [pinOpen]);
 
   async function handleCopy() {
-    if (!invite) return;
-    const ok = await copyText(invite);
+    if (!showInvitePanel || !invite) return;
+    const targetInvite = invite;
+    const ok = await copyText(targetInvite);
+    if (!mountedRef.current) return;
     if (!ok) {
-      setRevealState({ invite, shown: true });
+      setRevealState({ invite: targetInvite, shown: true });
       onCopyError('无法复制到剪贴板，请手动复制。');
       return;
     }
-    setCopied(true);
+    setCopiedInvite(targetInvite);
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+    copyTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopiedInvite('');
+      copyTimerRef.current = null;
+    }, 1800);
   }
 
   function openPinForm() {
@@ -229,7 +261,7 @@ export function SessionPanel({
                 {status.role === 'host' ? <Radio size={13} /> : <Monitor size={13} />}
                 <span>{status.role === 'host' ? '共享本机' : '远程连接'}</span>
               </span>
-              <span className="meta-pill" title={sessionServer || undefined}>
+              <span className="meta-pill" title={sessionServerTitle}>
                 {sessionServer ? <Globe size={13} /> : <Wifi size={13} />}
                 <span>{formatServerHost(sessionServer)}</span>
               </span>
@@ -379,7 +411,7 @@ export function SessionPanel({
         </div>
       ) : null}
 
-      {invite ? (
+      {showInvitePanel ? (
         <div className="invite-panel">
           <div className="invite-panel-top">
             <span className="field-caption">邀请码</span>
