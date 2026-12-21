@@ -48,6 +48,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     main = head + main.replace("#[tauri::command]", "") + (HERE / "scenario.rs").read_text()
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
+    shutil.copy(app / "service.rs", src)
     for file in ("session.rs", "calls.rs", "devices.rs"):
         body = (app / file).read_text().replace("#[tauri::command]", "")
         if force_both and file == "calls.rs":

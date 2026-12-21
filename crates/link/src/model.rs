@@ -145,6 +145,8 @@ pub struct Status {
     #[serde(flatten)]
     pub timing: ConnectionTiming,
     pub directory: String,
+    pub default_server: String,
+    pub service_error: String,
     pub presence: Presence,
     pub server: String,
     pub check_code: String,

@@ -6,6 +6,7 @@ mod devices;
 use iris_link::{model, transport};
 mod native;
 mod origin;
+mod service;
 use iris_protocol as protocol;
 mod session;
 mod vault;
@@ -24,6 +25,7 @@ use tauri::{Manager, State};
 
 struct Running {
     expected_peer: String,
+    forgotten: std::collections::HashSet<String>,
     halt: Arc<AtomicBool>,
     approvals: Sender<Approval>,
     task: JoinHandle<()>,
@@ -39,6 +41,10 @@ impl Running {
 #[derive(Default)]
 struct Controller {
     current: Mutex<Option<Running>>,
+    // Serialize startup with explicit settings changes without keeping the
+    // window-close/session mutex locked while the OS credential store opens.
+    configuration: Mutex<()>,
+    profile: Mutex<service::Profile>,
     exiting: AtomicBool,
     status: Shared,
 }
@@ -75,13 +81,61 @@ fn status(
     s.devices = devices.list()?;
     s.peers = devices.peers()?;
     s.directory = devices.directory()?;
+    service.profile.lock().unwrap().fill(&mut s);
     hub.fill(&mut s);
     Ok(s)
 }
 #[tauri::command]
 fn start(mut options: Options, app: tauri::AppHandle) -> Result<(), String> {
+    // A code specifies its protocol. A public code must never fall through
+    // to LAN merely because a previous session used the local network.
+    if !options.host() {
+        options.invite = options.invite.trim().to_owned();
+        if options.invite.starts_with("iris-lan-v1.") {
+            options.server.clear();
+        } else if options.invite.starts_with("WAN1-") && options.server.is_empty() {
+            let controller = app.state::<Controller>();
+            let db = app.state::<Devices>();
+            let mut saved = Status {
+                directory: db.directory()?,
+                devices: db.list()?,
+                ..Status::default()
+            };
+            controller.profile.lock().unwrap().fill(&mut saved);
+            options.server = saved.default_server;
+            if options.server.is_empty() {
+                return Err("这是公网共享码，请在设置中配置与共享端相同的公网服务".into());
+            }
+        }
+    }
     options.validate()?;
     launch(app, options, None)
+}
+
+#[tauri::command]
+fn set_service(server: String, app: tauri::AppHandle) -> Result<(), String> {
+    let controller = app.state::<Controller>();
+    let _settings = controller
+        .configuration
+        .try_lock()
+        .map_err(|_| "正在载入连接配置，请稍后重试")?;
+    let guard = controller.current.lock().unwrap();
+    if guard.as_ref().is_some_and(|run| !run.task.is_finished()) {
+        return Err("请先结束当前会话".into());
+    }
+    let old = controller.profile.lock().unwrap().name().to_owned();
+    let bound = !old.is_empty() && app.state::<Devices>().directory()? == old;
+    let mut profile = controller.profile.lock().unwrap();
+    profile.save(&server)?;
+    let changed = old != profile.name();
+    drop(profile);
+    if bound && changed {
+        app.state::<calls::Hub>().install(&app, "")?;
+    } else if !server.is_empty() && !app.state::<Devices>().directory_configured()? {
+        drop(guard);
+        restore_directory(app.clone());
+    }
+    Ok(())
 }
 
 fn launch(
@@ -128,8 +182,10 @@ fn launch(
     if !options.host() {
         initial.timing.start(std::time::Instant::now());
     }
-    *status.lock().unwrap() = initial;
     let expected_peer = options.expected_peer.clone();
+    let mut options = options;
+    options.server = service.profile.lock().unwrap().resolve(&options.server)?;
+    *status.lock().unwrap() = initial;
     let task = std::thread::Builder::new()
         .name("iris-session".into())
         .spawn(move || {
@@ -179,6 +235,7 @@ fn launch(
         })?;
     *guard = Some(Running {
         expected_peer,
+        forgotten: Default::default(),
         inbox,
         halt,
         approvals,
@@ -246,9 +303,10 @@ fn forget_peer(
     service: State<Controller>,
     hub: State<calls::Hub>,
 ) -> Result<(), String> {
-    let guard = service.current.lock().unwrap();
+    let mut guard = service.current.lock().unwrap();
     devices.forget_peer(&peer_id)?;
-    if let Some(r) = guard.as_ref() {
+    if let Some(r) = guard.as_mut() {
+        r.forgotten.insert(peer_id.clone());
         r.revoke(&peer_id, &service.status);
         if let Some(inbox) = r
             .inbox
@@ -259,6 +317,27 @@ fn forget_peer(
         }
     }
     hub.refresh(&devices)
+}
+
+fn restore_directory(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let service = handle.state::<Controller>();
+        let _settings = service.configuration.lock().unwrap();
+        let db = handle.state::<Devices>();
+        let restore = || -> Result<(), String> {
+            let mut server = db.directory()?;
+            if server.is_empty() && !db.directory_configured()? {
+                server = service.profile.lock().unwrap().name().to_owned();
+            }
+            if !server.is_empty() && !service.exiting.load(Ordering::Acquire) {
+                handle.state::<calls::Hub>().install(&handle, &server)?;
+            }
+            Ok(())
+        };
+        if let Err(message) = restore() {
+            service.profile.lock().unwrap().error = message;
+        }
+    });
 }
 
 fn main() {
@@ -283,21 +362,14 @@ fn main() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             app.manage(Devices::open(&dir.join("devices.sqlite3"))?);
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                let service = handle.state::<Controller>();
-                let _guard = service.current.lock().unwrap();
-                if let Ok(server) = handle.state::<Devices>().directory() {
-                    if !server.is_empty() {
-                        let _ = handle.state::<calls::Hub>().install(&handle, &server);
-                    }
-                }
-            });
+            *app.state::<Controller>().profile.lock().unwrap() = service::Profile::open(&dir);
+            restore_directory(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             status,
             start,
+            set_service,
             approve,
             stop,
             remember,
