@@ -341,7 +341,7 @@ export function App() {
   }, [status.approvalId, status.phase]);
 
   const activePublicServer = explicitServer.trim() || status.defaultServer.trim();
-  const directoryEnabled = hasStatus && Boolean(status.directory) && !status.serviceError;
+  const directoryEnabled = hasStatus && Boolean(status.directory);
   const effectiveIdentity = prefs.identity || directoryEnabled;
   const isSessionActive = status.phase !== 'idle' && status.phase !== 'error';
   const hasBoundPeer =
