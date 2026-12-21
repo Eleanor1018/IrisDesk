@@ -48,6 +48,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     main = head + main.replace("#[tauri::command]", "") + (HERE / "scenario.rs").read_text()
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
+    shutil.copy(HERE / "first_share.rs", src)
     shutil.copy(app / "service.rs", src)
     for file in ("session.rs", "calls.rs", "devices.rs"):
         body = (app / file).read_text().replace("#[tauri::command]", "")
@@ -124,7 +125,8 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
-    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation):
+    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation, first_share=False):
+        self.profile_path = f"/fixture-{os.urandom(12).hex()}" if first_share else ""
         self.fail_allocation = fail_allocation
         self.rejected = 0
         self.handover = handover
@@ -262,9 +264,14 @@ async def run_client(binary, repo, temp, ca, wss, network):
     env[variable] = str(repo / "native/out")
     env["IRIS_FIXTURE_STOP"] = network.stop or ""
     env["IRIS_FIXTURE_HANDOVER"] = network.handover or ""
+    env["IRIS_FIXTURE_PROFILE_PATH"] = network.profile_path
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
+            if network.profile_path:
+                if await child.wait() != 0:
+                    raise RuntimeError("First-share assertions failed")
+                return
             marker = temp / "cut-turn"
             while child.returncode is None and not marker.exists():
                 await asyncio.sleep(.01)
@@ -327,6 +334,15 @@ async def run(repo, temp, target, fixture, ice, network):
                         except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
                             writer.close()
                             return
+                        if network.profile_path:
+                            # Both WebSocket services must use the private path.
+                            # Simulate the reverse proxy stripping this prefix.
+                            prefix = b"GET " + network.profile_path.encode()
+                            if not request.startswith((prefix + b"/", prefix + b" ")):
+                                writer.close()
+                                return
+                            suffix = request[len(prefix):]
+                            request = b"GET /" + suffix.removeprefix(b"/")
                         directory = request.startswith(b"GET /iris/presence ")
                         await bridge(reader, writer, presence if directory else port, network,
                                      "presence" if directory else "signal",
@@ -346,6 +362,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="IrisDesk checkout")
     parser.add_argument("--target-dir", type=Path, help="optional, reusable Cargo build directory")
+    parser.add_argument("--first-share", action="store_true",
+                        help="start from empty profiles, share by code, then call from the directory")
     parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
                                                 "initial-host", "initial-viewer", "allocation"],
                         help="simulate one failure during initial ICE or recovery")
@@ -358,6 +376,9 @@ def main():
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
+    if options.first_share and any((options.handover, options.fail_once, options.stop_offline,
+                                    options.replacement_source, options.slow_turn)):
+        parser.error("--first-share is independent of fault and delay scenarios")
     if options.handover in ("directory", "jitter") and (options.fail_once or options.replacement_source):
         parser.error("continuity tests require the original route and no additional failure")
     if options.stop_offline and (options.handover != "drop" or options.fail_once
@@ -385,7 +406,7 @@ def main():
         allocation = options.fail_once == "allocation"
         build(repo, temp, target, options.fail_once, options.slow_turn or allocation)
         network = Network(options.handover, str(source) if source else None,
-                          options.slow_turn, options.stop_offline, allocation)
+                          options.slow_turn, options.stop_offline, allocation, options.first_share)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():
@@ -394,7 +415,9 @@ def main():
             if not network.rejected:
                 raise RuntimeError("No initial TURN connections were rejected")
             print(f"PASS retried after {network.rejected} rejected TURN connections")
-    if options.handover in ("directory", "jitter"):
+    if options.first_share:
+        print("PASS first share and confirmed directory redial")
+    elif options.handover in ("directory", "jitter"):
         print("PASS paired TURN stream continuity")
     else:
         print("PASS paired TURN offline stop" if options.stop_offline
