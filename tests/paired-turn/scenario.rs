@@ -30,7 +30,7 @@ fn wait_state(
     let start = Instant::now();
     loop {
         let (h, v) = (host.snapshot(), viewer.snapshot());
-        if !mock::clipboard::BUSY.load(SeqCst) {
+        if !mock::clipboard::BUSY.load(SeqCst) && !mock::clipboard::PAIRED.load(SeqCst) {
             assert!(!h.clipboard_granted && !v.clipboard_granted);
         }
         assert!(
@@ -87,6 +87,7 @@ fn main() -> Result<(), String> {
         true,
         force,
         false,
+        None,
     )?;
 
     let mut interrupted = None::<Instant>;

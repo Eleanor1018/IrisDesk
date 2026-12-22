@@ -72,19 +72,33 @@ pub mod vault {
 
 pub mod clipboard {
     use super::*;
+    use iris_protocol::Message;
     pub static BUSY: AtomicBool = AtomicBool::new(false);
-    pub struct Clipboard(bool);
+    pub static PAIRED: AtomicBool = AtomicBool::new(false);
+    pub static WRITES: AtomicUsize = AtomicUsize::new(0);
+    pub struct Clipboard(Option<String>);
     impl Clipboard {
-        pub fn new() -> Result<Self, String> {
-            assert!(BUSY.load(SeqCst), "clipboard not authorized");
-            Ok(Self(true))
+        pub fn new(paired: bool) -> Result<Self, String> {
+            if paired {
+                assert!(PAIRED.load(SeqCst), "paired clipboard not authorized");
+                Ok(Self(Some("文".repeat(Message::CLIPBOARD_LIMIT / 3) + "!")))
+            } else {
+                assert!(BUSY.load(SeqCst), "manual clipboard not authorized");
+                Ok(Self(Some("fixture clipboard".into())))
+            }
         }
         pub fn apply(&mut self, text: &str) -> Result<(), String> {
-            assert_eq!(text, "fixture clipboard");
-            Err("clipboard busy".into())
+            if BUSY.load(SeqCst) {
+                assert_eq!(text, "fixture clipboard");
+                return Err("clipboard busy".into());
+            }
+            assert!(PAIRED.load(SeqCst));
+            assert_eq!(text.len(), Message::CLIPBOARD_LIMIT);
+            WRITES.fetch_add(1, SeqCst);
+            Ok(())
         }
-        pub fn poll(&mut self) -> Option<String> {
-            std::mem::take(&mut self.0).then(|| "fixture clipboard".into())
+        pub fn poll(&mut self) -> Result<Option<Message>, &'static str> {
+            Ok(self.0.take().and_then(Message::clipboard))
         }
     }
 }
@@ -147,6 +161,9 @@ impl Input {
 
 pub mod native {
     pub fn request_attention(_: &super::AppHandle) {}
+    pub fn sharing(_: &super::AppHandle, _: bool) -> Option<()> {
+        None
+    }
     use super::*;
     use crossbeam_channel::{bounded, Receiver, Sender};
     pub use iris_link::native::Frame;

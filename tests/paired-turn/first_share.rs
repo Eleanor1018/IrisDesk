@@ -132,6 +132,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
         true,
         true,
         false,
+        Some(true),
     )?;
     wait(
         "directory redial requires approval",
@@ -139,15 +140,76 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
         &viewer,
         |h, _| {
             assert_eq!(STARTS.load(SeqCst), 1);
-            h.phase == Phase::Approval
+            h.phase == Phase::Approval && h.clipboard_requested
         },
     );
     confirm(&host, &viewer, false)?;
     wait("confirmed view-only redial", &host, &viewer, |h, v| {
-        connected(h, v) && !h.control_granted && !v.control_granted
+        connected(h, v)
+            && !h.control_granted
+            && !v.control_granted
+            && !v.clipboard_warning.is_empty()
     });
     end(&host, &viewer, Role::Host);
     assert_eq!(PRESENTED.load(SeqCst), 2);
+
+    calls::dial_peer(
+        viewer.clone(),
+        hid.clone(),
+        Quality::Text,
+        true,
+        true,
+        false,
+        Some(true),
+    )?;
+    wait(
+        "paired clipboard requires fresh approval",
+        &host,
+        &viewer,
+        |h, _| h.phase == Phase::Approval && h.clipboard_requested,
+    );
+    let h = host.snapshot();
+    assert!(h.approval_remaining_secs > 0 && h.approval_remaining_secs <= 120);
+    assert_eq!(h.check_code, viewer.snapshot().check_code);
+    mock::clipboard::PAIRED.store(true, SeqCst);
+    approve(h.approval_id, false, true, host.state())?;
+    wait(
+        "paired 16 KiB clipboard in both directions",
+        &host,
+        &viewer,
+        |h, v| {
+            connected(h, v)
+                && !h.control_granted
+                && !v.control_granted
+                && h.clipboard_granted
+                && v.clipboard_granted
+                && mock::clipboard::WRITES.load(SeqCst) == 2
+        },
+    );
+    std::fs::write("cut-turn", b"").unwrap();
+    wait(
+        "reconnect discards clipboard approval",
+        &host,
+        &viewer,
+        |h, v| {
+            if h.phase != Phase::Approval {
+                return false;
+            }
+            assert!(!h.clipboard_requested && !h.clipboard_granted && !v.clipboard_granted);
+            true
+        },
+    );
+    mock::clipboard::PAIRED.store(false, SeqCst);
+    assert!(approve(host.snapshot().approval_id, false, true, host.state()).is_err());
+    confirm(&host, &viewer, false)?;
+    wait(
+        "screen resumed without clipboard",
+        &host,
+        &viewer,
+        |h, v| connected(h, v) && !v.clipboard_warning.is_empty(),
+    );
+    assert_eq!(mock::clipboard::WRITES.load(SeqCst), 2);
+    end(&host, &viewer, Role::Host);
 
     calls::set_access(host.clone(), vid.clone(), Access::View)?;
     mock::SLOW_START.store(true, SeqCst);
@@ -158,6 +220,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
         true,
         true,
         false,
+        Some(true),
     )?;
     wait(
         "slow unattended capture survives wake guard",
@@ -168,6 +231,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
                 && v.phase == Phase::Streaming
                 && !h.control_granted
                 && !v.control_granted
+                && !v.clipboard_warning.is_empty()
                 && h.fps > 0
                 && v.fps > 0
         },
@@ -213,6 +277,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
                 true,
                 true,
                 false,
+                None,
             )?;
         } else {
             start(
@@ -230,6 +295,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
         wait_state("pending approval before refusal", &host, &viewer, |h, _| {
             h.phase == Phase::Approval
         });
+        assert!(!host.snapshot().clipboard_requested);
         let before = STARTS.load(SeqCst);
         host.state::<Controller>().shutdown(false);
         wait(

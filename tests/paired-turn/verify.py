@@ -268,10 +268,6 @@ async def run_client(binary, repo, temp, ca, wss, network):
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
-            if network.profile_path:
-                if await child.wait() != 0:
-                    raise RuntimeError("First-share assertions failed")
-                return
             marker = temp / "cut-turn"
             while child.returncode is None and not marker.exists():
                 await asyncio.sleep(.01)
