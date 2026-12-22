@@ -6,7 +6,7 @@ use crate::{
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, Feedback, Frame, View},
     protocol::{Action, Message},
-    transport::Transport,
+    transport::{Transport, ViewerLogin},
 };
 use crossbeam_channel::Receiver;
 use iris_input::Input;
@@ -73,6 +73,10 @@ enum Step {
 }
 
 impl Step {
+    fn expired(&self, silent: Duration, directory_lost: impl FnOnce() -> bool) -> bool {
+        silent > GRACE || (*self == Self::Active && silent >= HEARTBEAT * 3 && directory_lost())
+    }
+
     // Approval and OS permission prompts belong to one attempt only. A
     // queued approval must never be consumed by a replacement transport.
     fn can_start_retry(&self, negotiating: bool) -> bool {
@@ -129,12 +133,13 @@ pub fn run(
     stop: Arc<AtomicBool>,
     commands: Receiver<Approval>,
     call: Option<&mut Call>,
+    login: Option<ViewerLogin>,
 ) -> Result<Exit, String> {
     let identity = crate::vault::local_key(options.identity)?;
     if let Some(c) = call.as_ref() {
         c.check_key(identity.as_ref())?;
     }
-    let transport = Transport::new(&options, status.clone(), &stop, identity)?;
+    let transport = Transport::open(&options, status.clone(), &stop, identity, login)?;
     let now = Instant::now();
     let mut session = Session {
         call,
@@ -184,6 +189,20 @@ pub fn run(
         && !stop.load(Ordering::Acquire)
         && session.network_lost
     {
+        // Teardown can block while TURN closes. Reconnect the directory in
+        // parallel, but keep the next invitation behind full media teardown.
+        if let Some(call) = &session.call {
+            call.recheck_directory();
+        }
+        let mut status = session.status.lock().unwrap();
+        if !session.options.host() {
+            status.timing.start(Instant::now());
+        }
+        status.route.clear();
+        status.rtt = 0;
+        status.fps = 0;
+        status.set(Phase::Connecting, "正在重新连接");
+        status.reconnecting = true;
         return Ok(Exit::Network);
     }
     if session.transport.ready() {
@@ -298,13 +317,17 @@ impl Session<'_> {
                 }
                 // Never execute stale input after liveness expires.
                 let silent = now.saturating_duration_since(self.last_seen);
-                if silent > GRACE {
+                if self.step.expired(silent, || {
+                    self.call
+                        .as_ref()
+                        .is_some_and(|call| call.directory_lost_since(self.last_seen))
+                }) {
                     self.network_lost = true;
                     return Err(LOST.into());
                 }
                 // Revalidate a possibly stale presence socket while media still
                 // has time to recover. This check alone never restarts a call.
-                if self.step == Step::Active && silent >= HEARTBEAT * 3 && !probing {
+                if self.step == Step::Active && silent >= HEARTBEAT * 2 && !probing {
                     if let Some(call) = &self.call {
                         call.recheck_directory();
                         probing = true;
@@ -549,6 +572,9 @@ impl Session<'_> {
             call.presented();
         }
         let mut status = self.status.lock().unwrap();
+        if !self.options.host() {
+            status.timing.presented(Instant::now());
+        }
         status.reconnecting = false;
         status.set(
             Phase::Streaming,
@@ -668,6 +694,15 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_recovery_requires_both_media_silence_and_directory_loss() {
+        assert!(!Step::Active.expired(HEARTBEAT * 2, || true));
+        assert!(!Step::Active.expired(HEARTBEAT * 3, || false));
+        assert!(Step::Active.expired(HEARTBEAT * 3, || true));
+        assert!(!Step::Approving.expired(HEARTBEAT * 4, || true));
+        assert!(Step::Active.expired(GRACE + Duration::from_millis(1), || false));
+    }
 
     #[test]
     fn retry_requires_unopened_ice_or_streaming_and_never_carries_approval() {

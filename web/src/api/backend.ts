@@ -54,6 +54,8 @@ export interface Status {
   rtt: number;
   width: number;
   height: number;
+  connectMs: number;
+  recoveryMs: number;
   hardware: string;
   devices: SavedDevice[];
   peers: SavedPeer[];
@@ -104,6 +106,8 @@ export const INITIAL_IDLE_STATUS: Status = {
   rtt: 0,
   width: 0,
   height: 0,
+  connectMs: 0,
+  recoveryMs: 0,
   hardware: '',
   devices: [],
   peers: [],
@@ -271,10 +275,18 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     rtt: typeof raw.rtt === 'number' && Number.isFinite(raw.rtt) ? raw.rtt : 0,
     width: typeof raw.width === 'number' && Number.isFinite(raw.width) ? raw.width : 0,
     height: typeof raw.height === 'number' && Number.isFinite(raw.height) ? raw.height : 0,
+    connectMs: normalizeDurationMs(raw.connectMs),
+    recoveryMs: normalizeDurationMs(raw.recoveryMs),
     hardware: typeof raw.hardware === 'string' ? raw.hardware : '',
     devices,
     peers,
   };
+}
+
+function normalizeDurationMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  if (value <= 0 || value > 86_400_000) return 0;
+  return Math.round(value);
 }
 
 /**

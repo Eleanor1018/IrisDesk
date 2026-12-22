@@ -4,6 +4,7 @@
 use crate::{
     devices::Devices,
     model::{Access, Options, Phase, Presence, Quality, Role, Shared, Status},
+    transport::ViewerLogin,
     Controller,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -414,9 +415,9 @@ impl Call {
         options: &mut Options,
         status: &Shared,
         stop: &AtomicBool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<ViewerLogin>, String> {
         if self.recovery.round == 0 && options.host() {
-            return Ok(());
+            return Ok(None);
         }
         let reconnecting = self.recovering();
         {
@@ -443,7 +444,12 @@ impl Call {
         } else {
             now + self.recovery.backoff()
         };
+        let mut login: Option<ViewerLogin> = None;
+        let mut dialed = false;
         while !stop.load(Ordering::Acquire) && Instant::now() < end {
+            if let Some(viewer) = &mut login {
+                viewer.poll()?;
+            }
             // Either side may notice the old route is gone first. A host's
             // hint cannot start a call or take the place of a viewer's Dial.
             if self.pending_dial.is_none() && Instant::now() >= dial {
@@ -451,9 +457,19 @@ impl Call {
                 // without spending a full redial interval.
                 dial = Instant::now()
                     + if self.send(Note::Dial) {
+                        // Keep the login on this session thread. Only a matching
+                        // authenticated Offer below may transfer it to media.
+                        if !options.host() && !dialed {
+                            // A synchronous MiniRtcInit failure can fall back
+                            // to a normal login after the offer. TLS/login
+                            // results arrive asynchronously and stay fatal.
+                            dialed = true;
+                            login = ViewerLogin::start(options).ok();
+                        }
                         Duration::from_secs(2)
                     } else {
-                        Duration::from_millis(150)
+                        // recv_timeout below already paces offline polls.
+                        Duration::ZERO
                     };
             }
             if let Some(msg) = self
@@ -467,6 +483,8 @@ impl Call {
                 // A host can fail before it has published any offer. The viewer
                 // still owns the next Dial and must never reuse the old invite.
                 if !options.host() && self.recovery.requested(&msg, false) {
+                    login = None;
+                    dialed = false;
                     self.advance()?;
                     dial = Instant::now() + self.recovery.backoff();
                     continue;
@@ -476,10 +494,11 @@ impl Call {
                 }
                 match msg.note {
                     Note::Busy => return Err("设备忙，请稍后再试".into()),
-                    Note::Dial if options.host() => return Ok(()),
+                    Note::Dial if options.host() => return Ok(None),
                     Note::Offer(invite) if !options.host() => {
                         options.invite = invite;
-                        return options.validate();
+                        options.validate()?;
+                        return Ok(login);
                     }
                     _ => {}
                 }
@@ -491,7 +510,6 @@ impl Call {
     pub fn advance(&mut self) -> Result<(), String> {
         self.offer = None;
         self.recovery.advance(Instant::now())?;
-        self.route.sender.recheck();
         Ok(())
     }
 
@@ -519,6 +537,10 @@ impl Call {
 
     pub fn recheck_directory(&self) {
         self.route.sender.recheck();
+    }
+
+    pub fn directory_lost_since(&self, last_seen: Instant) -> bool {
+        self.route.sender.disconnected_since(last_seen)
     }
 
     pub fn presented(&mut self) {

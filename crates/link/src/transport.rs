@@ -81,6 +81,75 @@ impl Ice {
     }
 }
 
+/// A single viewer's WSS login while its paired host creates an invitation.
+/// This cannot join a room, acquire the device key or publish media.
+pub struct ViewerLogin {
+    peer: Peer,
+    assigned: Option<String>,
+    device: String,
+    server: String,
+    relay: bool,
+    hardware: bool,
+    text: bool,
+}
+
+impl ViewerLogin {
+    pub fn start(o: &Options) -> Result<Self, String> {
+        if o.host()
+            || !o.identity
+            || !iris_protocol::valid_peer_id(&o.expected_peer)
+            || !o.invite.is_empty()
+            || iris_wan::endpoint(&o.server)? != o.server
+        {
+            return Err("设备呼叫参数无效".into());
+        }
+        let peer = Peer::new(&o.server, false, o.hardware, o.text(), o.relay)?;
+        peer.login()?;
+        Ok(Self {
+            peer,
+            assigned: None,
+            device: o.expected_peer.clone(),
+            server: o.server.clone(),
+            relay: o.relay,
+            hardware: o.hardware,
+            text: o.text(),
+        })
+    }
+
+    // Drain only signaling notifications while waiting for the signed offer.
+    // A reconnect invalidates an earlier success. Never join from this path.
+    pub fn poll(&mut self) -> Result<(), String> {
+        if !self.peer.healthy() {
+            return Err("原生事件队列溢出，已断开".into());
+        }
+        for event in self.peer.events.try_iter().take(512) {
+            match event {
+                Event::Signal(0 | 4 | 7, _) => self.assigned = None,
+                Event::Signal(1, id) => self.assigned = Some(id),
+                Event::Signal(6, _) => return Err("信令服务器证书验证失败".into()),
+                Event::Signal(_, _) => return Err("无法连接 WSS 信令服务器".into()),
+                _ => return Err("收到未请求的连接事件".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, o: &Options) -> Result<(Peer, Option<String>), String> {
+        if o.host()
+            || !o.identity
+            || o.server != self.server
+            || o.expected_peer != self.device
+            || o.relay != self.relay
+            || o.hardware != self.hardware
+            || o.text() != self.text
+        {
+            return Err("呼叫目标或连接设置已变更".into());
+        }
+        self.poll()?;
+        Ok((self.peer, self.assigned))
+    }
+}
+
 pub struct Transport {
     pub peer: Peer,
     pub remote: String,
@@ -106,6 +175,16 @@ impl Transport {
         status: Shared,
         stop: &AtomicBool,
         identity: Option<iris_protocol::DeviceKey>,
+    ) -> Result<Self, String> {
+        Self::open(o, status, stop, identity, None)
+    }
+
+    pub fn open(
+        o: &Options,
+        status: Shared,
+        stop: &AtomicBool,
+        identity: Option<iris_protocol::DeviceKey>,
+        login: Option<ViewerLogin>,
     ) -> Result<Self, String> {
         let host = o.host();
         if o.identity != identity.is_some() {
@@ -137,7 +216,14 @@ impl Transport {
         if stop.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
-        let peer = Peer::new(&o.server, host, o.hardware, o.text(), o.relay)?;
+        let preconnected = login.is_some();
+        let (peer, assigned) = match login {
+            Some(login) => login.finish(o)?,
+            None => (
+                Peer::new(&o.server, host, o.hardware, o.text(), o.relay)?,
+                None,
+            ),
+        };
         {
             let mut s = status.lock().unwrap();
             s.set(Phase::Connecting, "正在建立加密连接");
@@ -147,10 +233,10 @@ impl Transport {
         }
         if let Some(l) = &link {
             peer.direct(&l.session(), &l.local(), &l.remote(), !host)?;
-        } else {
+        } else if !preconnected {
             peer.login()?
         }
-        Ok(Self {
+        let mut transport = Self {
             peer,
             remote: String::new(),
             wire: Wire::new(host, key).with_identity(identity, &o.expected_peer)?,
@@ -168,7 +254,14 @@ impl Transport {
             private_invite: None,
             paired_host: host && !o.expected_peer.is_empty(),
             deadline: Instant::now() + Duration::from_secs(45),
-        })
+        };
+        if let Some(id) = assigned {
+            if stop.load(Ordering::Acquire) {
+                return Err("已取消".into());
+            }
+            transport.login(1, &id)?;
+        }
+        Ok(transport)
     }
     /// A network interruption is distinct from authentication, peer rejection,
     /// a deliberate close, or a protocol error. The call owns the retry policy.

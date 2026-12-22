@@ -1,0 +1,218 @@
+diff --git a/src/ice/cohosted_turn.h b/src/ice/cohosted_turn.h
+new file mode 100644
+--- /dev/null
++++ b/src/ice/cohosted_turn.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include <gio/gio.h>
++#include "../common/signal_server_address.h"
++#include "ice_server_config.h"
++
++namespace minirtc {
++
++// Web peers use a separate data-channel stack and cannot rely on
++// the native libnice TLS policy.
++inline bool UsesNativeIce(std::string_view remote) {
++  return remote.find("web") == std::string_view::npos;
++}
++
++// Match the actual WSS authority, not a resolved DNS alias or a textual
++// prefix. An IP-only policy keeps the TLS SAN bound to the selected endpoint.
++inline std::string CoHostedTurnIp(std::string_view server) {
++  if (server.substr(0, 6) != "wss://") return {};
++  const auto parsed = ParseSignalServerAddress(server);
++  if (!parsed || parsed->port != 443) return {};
++  std::string ip = parsed->host;
++  if (ip.front() == '[') ip = ip.substr(1, ip.size() - 2);
++  GInetAddress* literal = g_inet_address_new_from_string(ip.c_str());
++  if (!literal) return {};
++  g_object_unref(literal);
++  return ip;
++}
++
++// ParseIceServerConfiguration already checked the authentication fields.
++// Only accept a short-lived credential explicitly issued for this ICE set.
++inline bool CoHostedTurnAllowed(const IceServerEndpoint& endpoint,
++                                const std::string& ip, const std::string& id,
++                                int64_t now) {
++  if (ip.empty() || id.empty() || !endpoint.turn || !endpoint.tls ||
++      !endpoint.tcp || endpoint.port != 443 || endpoint.host != ip ||
++      endpoint.password.empty() || now < 0 || endpoint.expires_at <= now ||
++      endpoint.expires_at - now <= 5 || endpoint.expires_at - now > 86400)
++    return false;
++  const auto prefix = std::to_string(endpoint.expires_at) + ":";
++  const auto suffix = ":" + id;
++  const auto& name = endpoint.username;
++  return name.size() > prefix.size() + suffix.size() &&
++         name.compare(0, prefix.size(), prefix) == 0 &&
++         name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
++}
++
++}  // namespace minirtc
+diff --git a/src/api/minirtc.h b/src/api/minirtc.h
+--- a/src/api/minirtc.h
++++ b/src/api/minirtc.h
+@@ -99,2 +99,7 @@
+ MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(
++    const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec);
++
++/// Opt in for this peer only. Requires wss://<literal-IP>:443 and SRTP.
++/// Use only explicitly issued turns: endpoints at that same address.
++MINIRTC_API MiniRtcPeerPtr* MiniRtcCreatePeerWithTurnTls443(
+     const MiniRtcParams* params, const char* log_directory, MiniRtcVideoCodec codec);
+diff --git a/src/rtc/minirtc_inner.cpp b/src/rtc/minirtc_inner.cpp
+--- a/src/rtc/minirtc_inner.cpp
++++ b/src/rtc/minirtc_inner.cpp
+@@ -15,2 +15,3 @@
+ #include "ice_agent.h"
++#include "cohosted_turn.h"
+ #include "log.h"
+@@ -192,3 +193,24 @@
+ }
+-
++
++MiniRtcPeerPtr* MiniRtcCreatePeerWithTurnTls443(const MiniRtcParams* params,
++    const char* log_directory, MiniRtcVideoCodec codec) try {
++  startup_error = {MiniRtcStartupPeerCreationFailed, 0};
++#ifdef USE_LIBDATACHANNEL_CONNECTION
++  return nullptr;
++#else
++  if (!params || params->use_cfg_file || !params->enable_srtp ||
++      !std::memchr(params->signal_server_ip, 0, sizeof(params->signal_server_ip)))
++    return nullptr;
++  auto ip = minirtc::CoHostedTurnIp(params->signal_server_ip);
++  if (ip.empty()) return nullptr;
++  nice_turn_tls_set_cohosted_context_factory(&minirtc::WsClient::CreateCoHostedTurnTlsContext);
++  auto* peer = MiniRtcCreatePeerWithVideoCodec(params, log_directory, codec);
++  if (peer) peer->pc_params.turn_tls_ip = std::move(ip);
++  return peer;
++#endif
++} catch (...) {
++  RecordStartupException(MiniRtcStartupPeerCreationFailed);
++  return nullptr;
++}
++
+ MiniRtcPeerPtr* MiniRtcCreatePeerWithNetworkProxy(const MiniRtcParams* params,
+diff --git a/src/pc/peer_connection.h b/src/pc/peer_connection.h
+--- a/src/pc/peer_connection.h
++++ b/src/pc/peer_connection.h
+@@ -45,2 +45,3 @@
+   std::shared_ptr<const NetworkProxy> network_proxy;
++  std::string turn_tls_ip;
+   std::string signal_server_ip;
+@@ -221,2 +222,3 @@
+   std::string cfg_signal_server_port_;
++  std::string turn_tls_ip_;
+   std::shared_ptr<const NetworkProxy> network_proxy_;
+diff --git a/src/pc/peer_connection.cpp b/src/pc/peer_connection.cpp
+--- a/src/pc/peer_connection.cpp
++++ b/src/pc/peer_connection.cpp
+@@ -13,2 +13,3 @@
+ #include "ice_utils.h"
++#include "cohosted_turn.h"
+ #include "log.h"
+@@ -243,2 +244,5 @@
+   network_proxy_ = params.network_proxy;
++  if (!params.turn_tls_ip.empty() && (send || route || network_proxy_))
++    return -1;
++  turn_tls_ip_ = std::move(params.turn_tls_ip);
+   connection_info_.starting_bitrates = starting_bitrates;
+@@ -322,2 +326,3 @@
+   options.network_proxy = network_proxy_;
++  options.turn_tls_alpn = !turn_tls_ip_.empty();
+   options.diagnostic_directory = diagnostic_directory_;
+@@ -502,3 +507,3 @@
+   std::shared_ptr<ConnectionInterface> connection;
+-  if (direct_ || remote_user_id.find("web") == std::string::npos) {
++  if (direct_ || UsesNativeIce(remote_user_id)) {
+     connection = std::make_shared<MiniRtcConnection>(
+@@ -890,7 +895,13 @@
+   }
+-  // Keep TLS hostnames intact for SNI and certificate verification. Only
+-  // proxied peers advertise this capability to the signaling service.
+-  if (!network_proxy_)
++  // Preserve proxy policy. A regular peer never infers TLS support from a
++  // TCP relay or forwards its credentials to a guessed address.
++  if (!network_proxy_) {
++    const bool native_ice = UsesNativeIce(remote_user_id);
++    const auto now = IceUnixTime();
+     config.servers.erase(std::remove_if(config.servers.begin(), config.servers.end(),
+-        [](const auto& server) { return server.tls; }), config.servers.end());
++        [&](const auto& server) {
++          return server.tls &&
++                 (!native_ice || !CoHostedTurnAllowed(server, turn_tls_ip_, config.id, now));
++        }), config.servers.end());
++  }
+   if (MiniRtcIsRelayOnly(info.turn_mode) &&
+diff --git a/src/signaling/signaling_client.h b/src/signaling/signaling_client.h
+--- a/src/signaling/signaling_client.h
++++ b/src/signaling/signaling_client.h
+@@ -33,2 +33,3 @@
+     int port = 0;
++    bool turn_tls_alpn = false;
+     std::shared_ptr<const NetworkProxy> network_proxy;
+diff --git a/src/signaling/signaling_client.cpp b/src/signaling/signaling_client.cpp
+--- a/src/signaling/signaling_client.cpp
++++ b/src/signaling/signaling_client.cpp
+@@ -146,3 +146,4 @@
+   request["ice_config_version"] = 1;
+-  if (options_.network_proxy) request["turn_tls"] = true;
++  if (options_.network_proxy || options_.turn_tls_alpn) request["turn_tls"] = true;
++  if (options_.turn_tls_alpn) request["turn_tls_alpn"] = true;
+   Trace("login_requested");
+diff --git a/src/ws/ws_client.h b/src/ws/ws_client.h
+--- a/src/ws/ws_client.h
++++ b/src/ws/ws_client.h
+@@ -117,2 +117,3 @@
+   static void* CreateTurnTlsContext();
++  static void* CreateCoHostedTurnTlsContext();
+  private:
+diff --git a/src/ws/ws_client_tls.cpp b/src/ws/ws_client_tls.cpp
+--- a/src/ws/ws_client_tls.cpp
++++ b/src/ws/ws_client_tls.cpp
+@@ -89,4 +89,4 @@
+ }
+-
++
+-bool LoadWindowsRootCertificates(SSL_CTX* ssl_ctx) {
++bool LoadWindowsRootCertificates(SSL_CTX* ssl_ctx, bool roots_only = false) {
+   if (!ssl_ctx) {
+@@ -117,3 +117,4 @@
+   }
+-
++
++  if (roots_only) return total_count > 0;
+   const WindowsRootStoreLocation compatibility_locations[] = {
+@@ -425,3 +426,30 @@
+ }  // namespace
+-
++
++// Only desktop system anchors. Do not consult OpenSSL environment
++// overrides or reuse a proxy TLS context for a co-hosted relay.
++void* WsClient::CreateCoHostedTurnTlsContext() {
++  auto* ctx = SSL_CTX_new(TLS_client_method());
++  if (!ctx) return nullptr;
++  try {
++#if defined(_WIN32)
++    if (LoadWindowsRootCertificates(ctx, true)) return ctx;
++#elif defined(__APPLE__) && !TARGET_OS_IPHONE
++    if (LoadMacSystemAnchorCertificates(ctx)) return ctx;
++#elif defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
++    for (const char* path : {"/etc/ssl/certs/ca-certificates.crt",
++                             "/etc/pki/tls/certs/ca-bundle.crt",
++                             "/etc/ssl/ca-bundle.pem",
++                             "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
++                             "/etc/ssl/cert.pem"}) {
++      if (SSL_CTX_load_verify_locations(ctx, path, nullptr) == 1) return ctx;
++      ERR_clear_error();
++    }
++#endif
++  } catch (...) {
++    // Never cross the C callback boundary.
++  }
++  SSL_CTX_free(ctx);
++  return nullptr;
++}
++
+ void* WsClient::CreateTurnTlsContext() {
