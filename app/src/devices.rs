@@ -15,6 +15,14 @@ const BAD_URL: &str = "地址簿只能保存不含凭据或共享码的 WSS 地�
 
 pub struct Devices(Mutex<Connection>);
 
+/// Autostart is owned by the OS, never inferred from a saved preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DesktopPrefs {
+    pub background: bool,
+    pub notifications: bool,
+    pub keep_awake: bool,
+}
+
 impl Devices {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -27,6 +35,12 @@ impl Devices {
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS directory(
                  slot INTEGER PRIMARY KEY CHECK(slot=1), server TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_preferences (
+                 slot INTEGER PRIMARY KEY CHECK(slot=1),
+                 background INTEGER NOT NULL CHECK(background IN (0,1)),
+                 notifications INTEGER NOT NULL CHECK(notifications IN (0,1)),
+                 keep_awake INTEGER NOT NULL CHECK(keep_awake IN (0,1))
              ) STRICT;
              CREATE TABLE IF NOT EXISTS host_media (
                  slot INTEGER PRIMARY KEY CHECK(slot=1),
@@ -62,6 +76,34 @@ impl Devices {
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
         self.0.lock().map_err(|_| DB_ERROR.to_owned())
+    }
+
+    pub fn desktop_prefs(&self) -> Result<DesktopPrefs, String> {
+        self.connection()?
+            .query_row(
+                "SELECT background,notifications,keep_awake FROM desktop_preferences WHERE slot=1",
+                [],
+                |row| {
+                    Ok(DesktopPrefs {
+                        background: row.get(0)?,
+                        notifications: row.get(1)?,
+                        keep_awake: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+            .map_err(|_| DB_ERROR.into())
+    }
+
+    pub fn set_desktop_prefs(&self, prefs: DesktopPrefs) -> Result<(), String> {
+        self.connection()?
+            .execute(
+                "INSERT OR REPLACE INTO desktop_preferences VALUES (1,?1,?2,?3)",
+                params![prefs.background, prefs.notifications, prefs.keep_awake],
+            )
+            .map(|_| ())
+            .map_err(|_| DB_ERROR.into())
     }
 
     // The directory can receive calls before the webview finishes loading.
@@ -476,6 +518,25 @@ mod tests {
 
     fn memory() -> Devices {
         Devices::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn desktop_options_are_opt_in_and_preserved_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.sqlite");
+        let db = Devices::open(&path).unwrap();
+        assert_eq!(db.desktop_prefs().unwrap(), DesktopPrefs::default());
+        let prefs = DesktopPrefs {
+            background: true,
+            notifications: false,
+            keep_awake: true,
+        };
+        db.set_desktop_prefs(prefs).unwrap();
+        drop(db);
+        let db = Devices::open(&path).unwrap();
+        assert_eq!(db.desktop_prefs().unwrap(), prefs);
+        db.set_desktop_prefs(DesktopPrefs::default()).unwrap();
+        assert_eq!(db.desktop_prefs().unwrap(), DesktopPrefs::default());
     }
 
     #[test]
