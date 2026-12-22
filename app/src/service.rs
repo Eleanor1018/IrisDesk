@@ -107,6 +107,44 @@ impl Profile {
         Ok(())
     }
 
+    pub fn replace(&mut self, input: &str, db: &crate::Devices) -> Result<bool, String> {
+        let previous = self.address.clone();
+        // A missing or unreadable connection.wss can leave the only copy
+        // of our alias in SQLite. Recover it on save, even before a restart.
+        let old = if self.alias.is_empty() {
+            let saved = db.directory()?;
+            if Self::reserved(&saved) {
+                saved
+            } else {
+                String::new()
+            }
+        } else {
+            self.alias.clone()
+        };
+        self.save(input)?;
+        match db.rebind_profile(&old, self.name()) {
+            Ok(bound) => Ok(bound),
+            Err(e) => {
+                self.save(&previous)?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Reconcile an interrupted update (or a replaced profile file) before
+    /// going online. Never reactivate an explicit opt-out or move an independent URL.
+    pub fn directory_for_startup(&self, db: &crate::Devices) -> Result<String, String> {
+        let saved = db.directory()?;
+        if saved.is_empty() && !db.directory_configured()? {
+            return Ok(self.alias.clone());
+        }
+        if !self.alias.is_empty() && Self::reserved(&saved) && saved != self.alias {
+            db.rebind_profile(&saved, &self.alias)?;
+            return Ok(self.alias.clone());
+        }
+        Ok(saved)
+    }
+
     pub fn name(&self) -> &str {
         &self.alias
     }
@@ -122,6 +160,13 @@ impl Profile {
     }
 
     pub fn fill(&self, status: &mut Status) {
+        // Older versions could leave a private shortcut to a replaced
+        // profile. Never offer an unresolvable route, even after a crash.
+        for peer in &mut status.peers {
+            if Self::reserved(&peer.endpoint) && peer.endpoint != self.alias {
+                peer.endpoint.clear();
+            }
+        }
         status.service_error.clone_from(&self.error);
         status.default_server = if !self.alias.is_empty() {
             self.alias.clone()
@@ -174,6 +219,89 @@ mod tests {
         p.save("").unwrap();
         assert!(Profile::open(d.path()).resolve(&second).is_err());
         assert_eq!(p.resolve("").unwrap(), "");
+    }
+
+    #[test]
+    fn replacing_bound_service_retains_peers_but_revokes_unattended_grants() {
+        use crate::model::Access;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("devices.sqlite")).unwrap();
+        let mut p = Profile::open(dir.path());
+        p.save("wss://example.org/one").unwrap();
+        db.set_directory(p.name()).unwrap();
+        let id = "a".repeat(64);
+        db.pin(&id, "studio", p.name()).unwrap();
+        db.pin(&"b".repeat(64), "other", "wss://other.org").unwrap();
+        db.set_access(&id, Access::Control).unwrap();
+        assert!(!p.replace("wss://example.org:443/one", &db).unwrap());
+        assert_eq!(db.access(&id).unwrap(), Access::Control);
+        assert!(p.replace("wss://example.org/two", &db).unwrap());
+        assert_eq!(db.directory().unwrap(), p.name());
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
+        let peers = db.peers().unwrap();
+        assert_eq!(peers[0].endpoint, "wss://other.org:443");
+        assert_eq!(peers[1].endpoint, p.name());
+        assert_eq!(peers[1].name, "studio");
+        db.set_directory("wss://separate.org").unwrap();
+        db.set_access(&id, Access::View).unwrap();
+        assert!(!p.replace("wss://example.org/three", &db).unwrap());
+        assert_eq!(db.access(&id).unwrap(), Access::View);
+        assert_eq!(db.directory().unwrap(), "wss://separate.org:443");
+        db.set_directory(p.name()).unwrap();
+        assert!(p.replace("", &db).unwrap());
+        assert!(db.directory_configured().unwrap());
+        assert!(db.directory().unwrap().is_empty());
+        assert!(db.peers().unwrap()[1].endpoint.is_empty());
+    }
+
+    #[test]
+    fn restoring_a_missing_profile_reconnects_only_its_own_directory() {
+        use crate::model::Access;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("devices.sqlite")).unwrap();
+        let mut p = Profile::open(dir.path());
+        p.save("wss://example.org/one").unwrap();
+        db.set_directory(p.name()).unwrap();
+        let id = "a".repeat(64);
+        db.pin(&id, "home", p.name()).unwrap();
+        db.set_access(&id, Access::Control).unwrap();
+        std::fs::remove_file(&p.file).unwrap();
+        let mut repaired = Profile::open(dir.path());
+        assert!(repaired.replace("wss://example.org/two", &db).unwrap());
+        assert_eq!(db.directory().unwrap(), repaired.name());
+        assert_eq!(db.peers().unwrap()[0].endpoint, repaired.name());
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
+
+        for independent in ["wss://other.org:443", ""] {
+            db.set_directory(independent).unwrap();
+            std::fs::remove_file(&repaired.file).unwrap();
+            let mut missing = Profile::open(dir.path());
+            assert!(!missing.replace("wss://example.org/one", &db).unwrap());
+            assert_eq!(db.directory().unwrap(), independent);
+        }
+    }
+
+    #[test]
+    fn startup_finishes_an_interrupted_profile_switch_without_restoring_grants() {
+        use crate::model::Access;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("devices.sqlite")).unwrap();
+        let mut profile = Profile::open(dir.path());
+        profile.save("wss://example.org/one").unwrap();
+        let id = "a".repeat(64);
+        db.pin(&id, "office", profile.name()).unwrap();
+        db.set_directory(profile.name()).unwrap();
+        db.set_access(&id, Access::Control).unwrap();
+        profile.save("wss://example.org/two").unwrap();
+        let reopened = Profile::open(dir.path());
+        assert_eq!(
+            reopened.directory_for_startup(&db).unwrap(),
+            reopened.name()
+        );
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
+        assert_eq!(db.peers().unwrap()[0].endpoint, reopened.name());
+        db.set_directory("").unwrap();
+        assert!(reopened.directory_for_startup(&db).unwrap().is_empty());
     }
 
     #[test]

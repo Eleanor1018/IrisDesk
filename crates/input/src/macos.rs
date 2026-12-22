@@ -98,8 +98,12 @@ impl Device for Quartz {
         let source = self.source.clone();
         let native = match event {
             Event::Text(text) => return self.commit(text),
-            Event::Change(Control::Key { scan, .. }, down) => {
-                CGEvent::new_keyboard_event(source, scan, down)
+            Event::Change(key @ Control::Key { scan, .. }, down) => {
+                CGEvent::new_keyboard_event(source, scan, down).inspect(|e| {
+                    if down && held.contains(&key) {
+                        e.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, 1);
+                    }
+                })
             }
             Event::Change(Control::Button(button), down) => {
                 let (kind, native_button) = match (button, down) {

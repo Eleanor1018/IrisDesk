@@ -80,6 +80,8 @@ struct IrisViewer {
     int cachedOutW = 0;
     int cachedOutH = 0;
     SDL_FRect contentRect{0.0f, 0.0f, 0.0f, 0.0f};
+    SDL_Rect windowed{};
+    bool maximized = false;
 
     bool pixelPerfect = false;
     bool scaleModeSet = false;
@@ -166,6 +168,34 @@ SDL_Renderer* create_preferred_renderer(SDL_Window* window) noexcept {
     }
 #endif
     return SDL_CreateRenderer(window, nullptr);
+}
+
+// The first frame can be a tiny relay preview. Only its aspect ratio matters.
+// SDL screen coordinates size the window; the renderer handles physical pixels.
+SDL_Rect initial_rect(SDL_Rect area, int width, int height, const IrisViewLayout* saved) {
+    if (saved) {
+        // A monitor may have been disconnected while the transport was down.
+        const int w = std::min(saved->width, area.w);
+        const int h = std::min(saved->height, area.h);
+        return {std::clamp(saved->x, area.x, area.x + area.w - w),
+                std::clamp(saved->y, area.y, area.y + area.h - h), w, h};
+    }
+    const double fit = 0.90 * std::min(double(area.w) / width, double(area.h) / height);
+    const int w = std::min(area.w, std::max(320, int(std::lround(width * fit))));
+    const int h = std::min(area.h, std::max(200, int(std::lround(height * fit))));
+    return {area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h};
+}
+
+void remember_windowed_rect(IrisViewer& v) {
+    const auto flags = SDL_GetWindowFlags(v.window);
+    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)) return;
+    v.maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+    if (v.maximized) return;
+    SDL_Rect rect = v.windowed;
+    SDL_GetWindowPosition(v.window, &rect.x, &rect.y);
+    if (SDL_GetWindowSize(v.window, &rect.w, &rect.h) && rect.w > 0 && rect.h > 0) {
+        v.windowed = rect;
+    }
 }
 
 SDL_Texture* create_nv12_texture(SDL_Renderer* renderer, int width, int height) noexcept {
@@ -557,6 +587,7 @@ void toggle_input_mode(IrisViewer& v) {
 
 void toggle_fullscreen(IrisViewer& v) noexcept {
     const bool isFs = (SDL_GetWindowFlags(v.window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (!isFs) remember_windowed_rect(v);
     SDL_SetWindowFullscreen(v.window, !isFs);
 }
 
@@ -605,7 +636,13 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
                 }
                 break;
 
+            case SDL_EVENT_WINDOW_MOVED:
+                remember_windowed_rect(v);
+                break;
+            case SDL_EVENT_WINDOW_MAXIMIZED:
             case SDL_EVENT_WINDOW_RESIZED:
+                remember_windowed_rect(v);
+                [[fallthrough]];
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
             case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
@@ -874,7 +911,7 @@ void drain_sdl_event_queue() {
 
 extern "C" {
 
-static void* open_window(int width, int height, bool hidden) {
+static void* open_window(int width, int height, bool hidden, const IrisViewLayout* saved = nullptr) {
     try {
         if (width <= 0 || height <= 0 || width > kMaxDimension || height > kMaxDimension) {
             return nullptr;
@@ -883,30 +920,30 @@ static void* open_window(int width, int height, bool hidden) {
             return nullptr;
         }
 
-        // Fit initial logical window comfortably inside the primary display's usable bounds.
-        int winW = width;
-        int winH = height;
-        if (SDL_DisplayID display = SDL_GetPrimaryDisplay()) {
-            SDL_Rect usable{};
-            if (SDL_GetDisplayUsableBounds(display, &usable) && usable.w > 0 && usable.h > 0) {
-                const double maxW = static_cast<double>(usable.w) * 0.90;
-                const double maxH = static_cast<double>(usable.h) * 0.90;
-                if (static_cast<double>(winW) > maxW || static_cast<double>(winH) > maxH) {
-                    const double scale = std::min(maxW / static_cast<double>(winW),
-                                                  maxH / static_cast<double>(winH));
-                    winW = std::max(1, static_cast<int>(std::lround(static_cast<double>(winW) * scale)));
-                    winH = std::max(1, static_cast<int>(std::lround(static_cast<double>(winH) * scale)));
-                }
-            }
+        if (saved && (saved->width <= 0 || saved->height <= 0)) saved = nullptr;
+        SDL_DisplayID display = SDL_GetPrimaryDisplay();
+        if (saved) {
+            const SDL_Rect previous{saved->x, saved->y, saved->width, saved->height};
+            if (const auto target = SDL_GetDisplayForRect(&previous)) display = target;
         }
-
-        const SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0);
-        SDL_Window* window = SDL_CreateWindow(build_window_title(false, false), winW, winH, winFlags);
+        SDL_Rect usable{};
+        if (!SDL_GetDisplayUsableBounds(display, &usable) || usable.w <= 0 || usable.h <= 0) {
+            usable = {0, 0, 1280, 800};
+        }
+        const SDL_Rect rect = initial_rect(usable, width, height, saved);
+        const SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+            (hidden || saved ? SDL_WINDOW_HIDDEN : 0);
+        SDL_Window* window = SDL_CreateWindow(build_window_title(false, false), rect.w, rect.h, winFlags);
         if (!window) {
             return nullptr;
         }
 
-        SDL_SetWindowMinimumSize(window, std::min(320, winW), std::min(200, winH));
+        SDL_SetWindowMinimumSize(window, std::min(320, rect.w), std::min(200, rect.h));
+        if (saved) {
+            // Wayland can leave placement entirely to the compositor.
+            SDL_SetWindowPosition(window, rect.x, rect.y);
+            if (!hidden) SDL_ShowWindow(window);
+        }
         SDL_StopTextInput(window);
 
         SDL_Renderer* renderer = create_preferred_renderer(window);
@@ -933,6 +970,7 @@ static void* open_window(int width, int height, bool hidden) {
         }
 
         viewer->window = window;
+        viewer->windowed = rect;
         viewer->renderer = renderer;
         viewer->windowID = wid;
         viewer->frameWidth = width;
@@ -966,6 +1004,12 @@ static void* open_window(int width, int height, bool hidden) {
 #endif
         g_live_viewers.insert(viewer);
         g_viewers_by_window_id[wid] = viewer;
+        if (saved) {
+            if (saved->text_mode) toggle_input_mode(*viewer);
+            viewer->maximized = saved->maximized != 0;
+            if (saved->maximized) SDL_MaximizeWindow(window);
+            if (saved->fullscreen) SDL_SetWindowFullscreen(window, true);
+        }
         return viewer;
     } catch (...) {
         return nullptr;
@@ -976,18 +1020,47 @@ IRIS_VIEWER_API void* iris_view_open(int width, int height) {
     return open_window(width, height, false);
 }
 
+IRIS_VIEWER_API void* iris_view_open_with_layout(int width, int height, const IrisViewLayout* layout) {
+    return open_window(width, height, false, layout);
+}
+
+IRIS_VIEWER_API void iris_view_get_layout(void* handle, IrisViewLayout* layout) {
+    auto* v = validate_handle(handle);
+    if (!v || !layout) return;
+    remember_windowed_rect(*v);
+    const auto& rect = v->windowed;
+    const bool fullscreen = (SDL_GetWindowFlags(v->window) & SDL_WINDOW_FULLSCREEN) != 0;
+    *layout = {rect.x, rect.y, rect.w, rect.h, fullscreen, v->maximized, v->textMode};
+}
 // Run from the Tauri main thread, without reading any display or injecting input.
 IRIS_VIEWER_API int iris_view_test_cycle(const unsigned char* frame) {
+    const SDL_Rect desktop{0, 0, 1920, 1080};
+    const auto preview = initial_rect(desktop, 480, 270, nullptr);
+    const auto hd = initial_rect(desktop, 1920, 1080, nullptr);
+    if (preview.w != hd.w || preview.h != hd.h || preview.w <= 960) return -3;
+
     void* handle = open_window(640, 360, true);
     if (!handle) return -1;
     auto* v = validate_handle(handle);
+    IrisViewLayout saved{};
     bool ok = v && SDL_SetWindowSize(v->window, 800, 450);
     if (ok) {
-        ok = iris_view_present(handle, frame, 640, 360) == 0;
+        ok = iris_view_present(handle, frame, 320, 180) == 0;
         iris_view_scale(handle, 1);
         ok = ok && iris_view_present(handle, frame, 640, 360) == 0;
+        v->textMode = true;
+        v->imeComposing = true;
+        iris_view_get_layout(handle, &saved);
     }
     iris_view_close(handle);
+    if (ok) {
+        handle = open_window(320, 180, true, &saved);
+        v = validate_handle(handle);
+        ok = v && v->textMode && !v->imeComposing && !v->hasFrame &&
+             v->pendingEvents.empty() && v->windowed.w == saved.width &&
+             v->windowed.h == saved.height;
+        iris_view_close(handle);
+    }
     return ok && g_live_viewers.empty() && g_viewers_by_window_id.empty() ? 0 : -2;
 }
 

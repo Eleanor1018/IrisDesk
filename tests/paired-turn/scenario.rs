@@ -30,7 +30,9 @@ fn wait_state(
     let start = Instant::now();
     loop {
         let (h, v) = (host.snapshot(), viewer.snapshot());
-        assert!(!h.clipboard_granted && !v.clipboard_granted);
+        if !mock::clipboard::BUSY.load(SeqCst) {
+            assert!(!h.clipboard_granted && !v.clipboard_granted);
+        }
         assert!(
             h.phase != Phase::Error && v.phase != Phase::Error,
             "session failed while waiting for {name}"

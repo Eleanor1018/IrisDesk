@@ -53,7 +53,8 @@ fn stale_invite_expires_even_if_socket_is_connected() {
     let mut server = listener();
     let _silent = TcpStream::connect(server.invitation.endpoint).unwrap();
     server.expires = Instant::now() + Duration::from_millis(25);
-    assert!(server.accept(&AtomicBool::new(false)).is_err());
+    assert_eq!(server.expires_at(), server.expires);
+    assert!(matches!(server.accept(&AtomicBool::new(false)), Err(e) if e.contains("共享码已过期")));
 }
 
 fn sealed(link: &mut Link) -> [u8; PREFIX + TAG + 1] {

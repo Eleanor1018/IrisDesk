@@ -1,17 +1,17 @@
 //! Public endpoint shortcuts and verified device keys are separate records.
 //! An entry grants no authority and cannot establish a session by itself.
 
-use crate::model::{Access, Device, SavedPeer};
+use crate::model::{Access, Device, Quality, SavedPeer};
 use iris_protocol::valid_peer_id;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
 };
 
 const DB_ERROR: &str = "无法访问本地地址簿";
-const BAD_NAME: &str = "请输入 1 到 40 个字符的备注，不能包含凭据或邀请码";
-const BAD_URL: &str = "地址簿只能保存不含凭据或邀请码的 WSS 地址";
+const BAD_NAME: &str = "请输入 1 到 40 个字符的备注，不能包含凭据或共享码";
+const BAD_URL: &str = "地址簿只能保存不含凭据或共享码的 WSS 地址";
 
 pub struct Devices(Mutex<Connection>);
 
@@ -27,6 +27,11 @@ impl Devices {
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS directory(
                  slot INTEGER PRIMARY KEY CHECK(slot=1), server TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS host_media (
+                 slot INTEGER PRIMARY KEY CHECK(slot=1),
+                 quality TEXT NOT NULL CHECK(quality IN ('text','smooth')),
+                 hardware INTEGER NOT NULL CHECK(hardware IN (0,1))
              ) STRICT;
              CREATE TABLE IF NOT EXISTS direct_access(
                  peer TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
@@ -57,6 +62,44 @@ impl Devices {
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
         self.0.lock().map_err(|_| DB_ERROR.to_owned())
+    }
+
+    // The directory can receive calls before the webview finishes loading.
+    pub fn host_media(&self) -> Result<(Quality, bool), String> {
+        let row: Option<(String, bool)> = self
+            .connection()?
+            .query_row(
+                "SELECT quality, hardware FROM host_media WHERE slot=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| DB_ERROR)?;
+        let Some((quality, hardware)) = row else {
+            return Ok((Quality::Text, true));
+        };
+        let quality = match quality.as_str() {
+            "text" => Quality::Text,
+            "smooth" => Quality::Smooth,
+            _ => return Err(DB_ERROR.into()),
+        };
+        Ok((quality, hardware))
+    }
+
+    pub fn set_host_media(&self, quality: Quality, hardware: bool) -> Result<(), String> {
+        let quality = match quality {
+            Quality::Text => "text",
+            Quality::Smooth => "smooth",
+        };
+        self.connection()?
+            .execute(
+                "INSERT INTO host_media(slot, quality, hardware) VALUES(1, ?1, ?2)
+                 ON CONFLICT(slot) DO UPDATE SET quality=excluded.quality, hardware=excluded.hardware
+                 WHERE quality<>excluded.quality OR hardware<>excluded.hardware",
+                (quality, hardware),
+            )
+            .map_err(|_| DB_ERROR)?;
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<Device>, String> {
@@ -163,6 +206,31 @@ impl Devices {
             tx.execute("DELETE FROM direct_access",[]).map_err(|_|DB_ERROR)?;
         }
         tx.commit().map_err(|_| DB_ERROR.into())
+    }
+
+    /// Profile aliases belong to this user, not to the peer's identity. Move
+    /// only references to this profile. Never transfer unattended access.
+    pub fn rebind_profile(&self, old: &str, new: &str) -> Result<bool, String> {
+        if old.is_empty() || old == new {
+            return Ok(false);
+        }
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(|_| DB_ERROR)?;
+        let bound = tx
+            .execute(
+                "UPDATE directory SET server=?2 WHERE slot=1 AND server=?1",
+                [old, new],
+            )
+            .map_err(|_| DB_ERROR)?
+            != 0;
+        if bound {
+            tx.execute("DELETE FROM direct_access", [])
+                .map_err(|_| DB_ERROR)?;
+        }
+        tx.execute("UPDATE peers SET endpoint=?2 WHERE endpoint=?1", [old, new])
+            .map_err(|_| DB_ERROR)?;
+        tx.commit().map_err(|_| DB_ERROR)?;
+        Ok(bound)
     }
 
     // Claim before launching, even on Busy. Store only a digest for the

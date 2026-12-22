@@ -7,7 +7,7 @@ use std::{
     ptr::NonNull,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -20,8 +20,22 @@ struct Raw {
     d: i32,
     text: [u8; 256],
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Layout {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    fullscreen: i32,
+    maximized: i32,
+    text_mode: i32,
+}
+
 extern "C" {
-    fn iris_view_open(w: i32, h: i32) -> *mut c_void;
+    fn iris_view_open_with_layout(w: i32, h: i32, layout: *const Layout) -> *mut c_void;
+    fn iris_view_get_layout(p: *mut c_void, layout: *mut Layout);
     fn iris_view_scale(p: *mut c_void, pixel: i32);
     fn iris_view_present(p: *mut c_void, data: *const u8, w: i32, h: i32) -> i32;
     fn iris_view_poll(p: *mut c_void, event: *mut Raw) -> i32;
@@ -44,11 +58,16 @@ impl Drop for Window {
         unsafe { iris_view_close(self.ptr.as_ptr()) }
     }
 }
-thread_local! {static WINDOW:RefCell<Option<Window>>=const{RefCell::new(None)};}
+thread_local! {
+    static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    // Each call owns one iris-session thread across all of its transport
+    // attempts. Exiting that thread discards its layout, even for the same peer.
+    static CALL_LAYOUT: Arc<Mutex<Layout>> = Arc::default();
+}
 
 impl Window {
-    fn open(f: &Frame, owner: u64, pixel: bool) -> Option<Self> {
-        let ptr = NonNull::new(unsafe { iris_view_open(f.width, f.height) })?;
+    fn open(f: &Frame, owner: u64, pixel: bool, layout: &Layout) -> Option<Self> {
+        let ptr = NonNull::new(unsafe { iris_view_open_with_layout(f.width, f.height, layout) })?;
         unsafe { iris_view_scale(ptr.as_ptr(), pixel.into()) }
         Some(Self {
             ptr,
@@ -99,6 +118,7 @@ pub struct View {
     app: tauri::AppHandle,
     id: u64,
     pixel: bool,
+    layout: Arc<Mutex<Layout>>,
     frames: Latest,
     scheduled: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -112,6 +132,7 @@ impl View {
             app,
             id: rand::random(),
             pixel,
+            layout: CALL_LAYOUT.with(Arc::clone),
             frames: Latest::default(),
             scheduled: Arc::default(),
             failed: Arc::default(),
@@ -129,6 +150,7 @@ impl View {
         if self.scheduled.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        let layout = self.layout.clone();
         let (frames, tx, busy, failed, id, pixel) = (
             self.frames.clone(),
             self.tx.clone(),
@@ -143,7 +165,9 @@ impl View {
                     let next = frames.take();
                     if slot.is_none() {
                         let Some(ref f) = next else { return Some(()) };
-                        *slot = Window::open(f, id, pixel);
+                        // The previous close job runs on this same UI queue.
+                        let saved = *layout.lock().unwrap();
+                        *slot = Window::open(f, id, pixel, &saved);
                     }
                     let window = slot.as_mut()?;
                     if window.owner != id {
@@ -163,12 +187,36 @@ impl View {
 impl Drop for View {
     fn drop(&mut self) {
         let id = self.id;
+        let layout = self.layout.clone();
         let _ = self.app.run_on_main_thread(move || {
             WINDOW.with_borrow_mut(|w| {
-                if w.as_ref().is_some_and(|v| v.owner == id) {
-                    *w = None
+                if let Some(window) = w.as_ref().filter(|v| v.owner == id) {
+                    let mut saved = Layout::default();
+                    unsafe { iris_view_get_layout(window.ptr.as_ptr(), &mut saved) };
+                    *layout.lock().unwrap() = saved;
+                    *w = None;
                 }
             })
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_lives_only_for_retries_on_the_same_call_thread() {
+        let first = std::thread::spawn(|| {
+            let view = CALL_LAYOUT.with(Arc::clone);
+            view.lock().unwrap().width = 1024;
+            let retry = CALL_LAYOUT.with(Arc::clone);
+            assert_eq!(retry.lock().unwrap().width, 1024);
+            Arc::downgrade(&retry)
+        })
+        .join()
+        .unwrap();
+        assert!(first.upgrade().is_none());
+        assert_eq!(CALL_LAYOUT.with(Arc::clone).lock().unwrap().width, 0);
     }
 }

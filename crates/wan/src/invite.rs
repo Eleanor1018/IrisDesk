@@ -1,8 +1,15 @@
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-const INVALID: &str = "外网邀请码格式不正确。";
+const INVALID: &str = "外网共享码格式不正确。";
 const UNAVAILABLE: &str = "一次性邀请不可用，请重新发起共享。";
+pub const EXPIRED: &str = "共享码已过期，请重新生成";
+
+/// Only a matching server reply can issue or consume the current code.
+pub enum InviteUpdate {
+    Issued { invite: String, expires: Instant },
+    Used,
+}
 
 fn valid_code(code: &str) -> bool {
     const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -51,7 +58,7 @@ impl Invites {
         Ok(msg.to_string().into_bytes())
     }
 
-    pub fn receive(&mut self, device: &str, msg: &Value) -> Result<Option<String>, String> {
+    pub fn receive(&mut self, device: &str, msg: &Value) -> Result<Option<InviteUpdate>, String> {
         if msg["type"] != "device_invite" || msg["user_id"] != device {
             return Ok(None);
         }
@@ -60,7 +67,7 @@ impl Invites {
                 if msg["action"] == "used" && msg["invite_id"] == *generation =>
             {
                 *self = Self::Empty;
-                return Ok(None);
+                return Ok(Some(InviteUpdate::Used));
             }
             Self::Requested { id, .. } if msg["action"] == "issue" && msg["request_id"] == *id => {}
             _ => return Ok(None),
@@ -84,7 +91,7 @@ impl Invites {
         // Use request time, so network delay can only shorten local validity.
         let expires = sent + Duration::from_secs(ttl);
         if Instant::now() >= expires {
-            return Err(UNAVAILABLE.into());
+            return Err(EXPIRED.into());
         }
         let invite = format!("WAN1-{device}-{code}");
         *self = Self::Active {
@@ -92,7 +99,7 @@ impl Invites {
             invite: invite.clone(),
             expires,
         };
-        Ok(Some(invite))
+        Ok(Some(InviteUpdate::Issued { invite, expires }))
     }
 
     pub fn current(&self) -> Result<String, String> {
@@ -100,6 +107,7 @@ impl Invites {
             Self::Active {
                 invite, expires, ..
             } if *expires > Instant::now() => Ok(invite.clone()),
+            Self::Active { .. } => Err(EXPIRED.into()),
             _ => Err(UNAVAILABLE.into()),
         }
     }

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use futures_util::{SinkExt, StreamExt};
-use iris_protocol::{valid_peer_id, DeviceKey};
+use iris_protocol::{valid_peer_id, DeviceKey, EndReason};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -60,12 +60,24 @@ pub struct Letter {
     pub call: String,
     pub round: u32,
     pub note: Note,
+    // Letter is strict in deployed clients. Carry optional hints outside it
+    // in the existing sealed packet, whose unknown fields they ignore.
+    #[serde(skip)]
+    pub hints: Hints,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Default)]
+pub struct Hints {
+    pub smooth: bool,
+    pub ended: Option<EndReason>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Packet {
     when: u64,
     letter: Letter,
+    #[serde(default)]
+    hints: Hints,
 }
 
 fn now() -> u64 {
@@ -307,13 +319,19 @@ impl Client {
         let Some(bytes) = self.key.open_packet(from, &body) else {
             return;
         };
-        let Ok(Packet { when, letter }) = serde_json::from_slice(&bytes) else {
+        let Ok(Packet {
+            when,
+            mut letter,
+            hints,
+        }) = serde_json::from_slice(&bytes)
+        else {
             return;
         };
         if current.abs_diff(when) > 60 || !valid_peer_id(&letter.call) {
             return;
         }
         seen.insert(body, when + 60);
+        letter.hints = hints;
         (self.handler)(from, letter);
     }
 
@@ -327,6 +345,7 @@ impl Client {
         let ending = letter.note == Note::End;
         let packet = serde_json::to_vec(&Packet {
             when: now(),
+            hints: letter.hints,
             letter,
         })
         .ok()?;
@@ -542,6 +561,7 @@ mod tests {
             Letter {
                 call: "ab".repeat(32),
                 round: 1,
+                hints: Hints::default(),
                 note: Note::Offer("one-use".into())
             }
         ));
@@ -556,12 +576,17 @@ mod tests {
             Letter {
                 call: "ab".repeat(32),
                 round: 0,
+                hints: Hints {
+                    smooth: false,
+                    ended: Some(EndReason::Declined)
+                },
                 note: Note::End,
             }
         ));
         a.watch(vec![]).unwrap();
         let last = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(last.note, Note::End));
+        assert_eq!(last.hints.ended, Some(EndReason::Declined));
         wait(&|| b.sender.snapshot().online.is_empty());
         b.watch(vec![]).unwrap();
         wait(&|| a.sender.snapshot().online.is_empty());

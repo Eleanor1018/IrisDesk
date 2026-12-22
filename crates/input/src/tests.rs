@@ -69,6 +69,58 @@ fn portal_keys_use_evdev_and_the_same_hid_and_shortcut_policy() {
 }
 
 #[test]
+fn held_key_repeats_keep_one_release_and_preserve_modifiers() {
+    for code in [4, 42, 76, 79, 80, 81, 82] {
+        // A, Backspace, Delete, arrows
+        let (mut input, trace) = fixture();
+        let shift = map_key(225, false).unwrap();
+        let key = map_key(code, false).unwrap();
+        input.key(225, true).unwrap();
+        for _ in 0..3 {
+            input.key(code, true).unwrap();
+        }
+        assert_eq!(input.held, [shift, key]);
+        input.key(code, false).unwrap();
+        input.key(code, false).unwrap();
+        drop(input);
+
+        let mut expected = vec![(shift, true), (key, true)];
+        #[cfg(any(windows, target_os = "macos"))]
+        expected.extend([(key, true); 2]);
+        expected.extend([(key, false), (shift, false)]);
+        assert_eq!(trace.borrow().controls, expected);
+    }
+}
+
+#[test]
+fn modifier_and_lock_keys_never_repeat() {
+    let (mut input, trace) = fixture();
+    input.set_remote_mac(!cfg!(target_os = "macos"));
+    for code in [57, 71, 83].into_iter().chain(224..=231) {
+        let Some(key) = map_key(code, true) else {
+            continue;
+        };
+        input.key(code, true).unwrap();
+        input.key(code, true).unwrap();
+        input.release_all();
+        assert_eq!(trace.borrow().controls, [(key, true), (key, false)]);
+        trace.borrow_mut().controls.clear();
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn failed_repeat_leaves_one_key_for_drop_to_release() {
+    let (mut input, trace) = fixture();
+    let key = map_key(42, false).unwrap();
+    input.key(42, true).unwrap();
+    trace.borrow_mut().fail_next = true;
+    assert!(input.key(42, true).is_err());
+    drop(input);
+    assert_eq!(trace.borrow().controls, [(key, true), (key, false)]);
+}
+
+#[test]
 fn disconnect_releases_only_held_inputs_in_reverse_order() {
     let (mut input, trace) = fixture();
     input.set_remote_mac(!cfg!(target_os = "macos"));

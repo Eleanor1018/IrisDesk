@@ -14,6 +14,25 @@ use std::{
 const TIMEOUT: &str = "连接超时，请检查网络和防火墙后重新邀请";
 const OFFLINE: &str = "网络连接中断，已撤销授权。请重新生成一次性邀请";
 
+enum Deadline {
+    Connection(Instant),
+    Invitation(Instant),
+}
+
+impl Deadline {
+    fn connecting(seconds: u64) -> Self {
+        Self::Connection(Instant::now() + Duration::from_secs(seconds))
+    }
+
+    fn error(&self, now: Instant) -> Option<&'static str> {
+        match *self {
+            Self::Invitation(at) if now >= at => Some(iris_wan::EXPIRED),
+            Self::Connection(at) if now >= at => Some(TIMEOUT),
+            _ => None,
+        }
+    }
+}
+
 // MiniRTC's JoinFailureStatus also maps throttling, unauthenticated joins
 // and unknown rejections to Failed (4). Never treat those as ICE failures.
 fn interrupted(code: i32, id: &str, expected: Option<&str>, ice_started: bool) -> bool {
@@ -167,7 +186,7 @@ pub struct Transport {
     interrupted: bool,
     private_invite: Option<String>,
     paired_host: bool,
-    deadline: Instant,
+    deadline: Deadline,
 }
 impl Transport {
     pub fn new(
@@ -196,12 +215,16 @@ impl Transport {
         let (link, target, key) = if o.server.is_empty() {
             let link = if host {
                 let listener = iris_lan::Listener::bind(iris_lan::local_ip()?)?;
-                {
-                    let mut s = status.lock().unwrap();
-                    s.set(Phase::Waiting, "等待局域网连接，邀请有效期 5 分钟");
-                    s.invite = listener.invite();
-                }
-                listener.accept(stop)?
+                status
+                    .lock()
+                    .unwrap()
+                    .wait_for_invite(listener.invite(), listener.expires_at());
+                let link = listener.accept(stop)?;
+                status
+                    .lock()
+                    .unwrap()
+                    .set(Phase::Connecting, "共享码已使用，正在建立加密连接");
+                link
             } else {
                 iris_lan::connect(&o.invite, stop)?
             };
@@ -259,7 +282,7 @@ impl Transport {
             interrupted: false,
             private_invite: None,
             paired_host: host && !o.expected_peer.is_empty(),
-            deadline: Instant::now() + Duration::from_secs(45),
+            deadline: Deadline::connecting(45),
         };
         if let Some(id) = assigned {
             if stop.load(Ordering::Acquire) {
@@ -304,10 +327,44 @@ impl Transport {
         self.wire.enqueue(m)
     }
     pub fn goodbye(&mut self) {
+        self.close_with(None);
+    }
+
+    pub fn close_with(&mut self, reason: Option<iris_protocol::EndReason>) {
         // Never drain stale inputs after the local user has revoked access.
         self.wire.cancel();
-        if self.send(Message::Bye).is_ok() {
-            let _ = self.flush();
+        if self
+            .send(reason.map_or(Message::Bye, Message::End))
+            .is_err()
+            || self.flush().is_err()
+            || reason.is_none()
+        {
+            return;
+        }
+        // A typed close is negotiated only with newer desktop viewers.
+        // Give their Bye a bounded trip back before destroying the signaling
+        // socket. No queued input or clipboard action is ever dispatched here.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(15));
+            match self.peer.events.recv_timeout(timeout) {
+                Ok(Event::Data {
+                    remote,
+                    fast: false,
+                    bytes,
+                }) if remote == self.remote => match self.wire.read(&bytes, false) {
+                    Ok(Some(Message::Bye)) | Err(_) => break,
+                    _ => {}
+                },
+                Ok(Event::Failed | Event::Connection(3.., _)) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+            if self.flush().is_err() {
+                break;
+            }
         }
     }
     pub fn flush(&mut self) -> Result<(), String> {
@@ -367,7 +424,7 @@ impl Transport {
                 s.peer = self.remote.clone();
             }
             s.set(Phase::Connecting, "正在确认媒体加密状态");
-            self.deadline = Instant::now() + Duration::from_secs(15);
+            self.deadline = Deadline::connecting(15);
         }
         Ok(())
     }
@@ -375,14 +432,12 @@ impl Transport {
         if !self.peer.healthy() {
             return Err("原生事件队列溢出，已断开".into());
         }
-        if !self.ready() && Instant::now() > self.deadline {
-            self.interrupted = self.login_id.is_some() && !self.connected;
-            return Err(TIMEOUT.into());
-        }
-        if let Some(link) = &mut self.link {
-            for _ in 0..32 {
-                let Some(msg) = link.poll()? else { break };
-                self.peer.signal(&msg)?;
+        if !self.ready() {
+            if let Some(reason) = self.deadline.error(Instant::now()) {
+                self.interrupted = matches!(self.deadline, Deadline::Connection(_))
+                    && self.login_id.is_some()
+                    && !self.connected;
+                return Err(reason.into());
             }
         }
         let mut inbox = Vec::new();
@@ -394,17 +449,26 @@ impl Transport {
                 Event::Failed => return Err("直连协商失败".into()),
                 Event::Signal(code, id) => self.login(code, &id)?,
                 Event::Message(msg) if self.host && !self.connected => {
-                    if let Some(invite) = self.peer.receive(&msg)? {
-                        let mut s = self.status.lock().unwrap();
-                        let issued = self.wire.invitation(&invite);
-                        if self.paired_host {
-                            self.private_invite = Some(issued);
-                            self.deadline = Instant::now() + Duration::from_secs(35);
-                        } else {
-                            s.set(Phase::Waiting, "等待对方使用一次性邀请");
-                            s.invite = issued;
-                            self.deadline = Instant::now() + Duration::from_secs(300);
+                    match self.peer.receive(&msg)? {
+                        Some(iris_wan::InviteUpdate::Issued { invite, expires }) => {
+                            let issued = self.wire.invitation(&invite);
+                            if self.paired_host {
+                                self.private_invite = Some(issued);
+                                self.deadline = Deadline::connecting(35);
+                            } else {
+                                self.status.lock().unwrap().wait_for_invite(issued, expires);
+                                self.deadline = Deadline::Invitation(expires);
+                            }
                         }
+                        Some(iris_wan::InviteUpdate::Used) if !self.paired_host => {
+                            // A consumed code cannot expire while ICE is still negotiating.
+                            self.status
+                                .lock()
+                                .unwrap()
+                                .set(Phase::Connecting, "共享码已使用，正在建立加密连接");
+                            self.deadline = Deadline::connecting(45);
+                        }
+                        _ => {}
                     }
                 }
                 Event::Outbound(msg) => {
@@ -428,14 +492,16 @@ impl Transport {
                             .and_then(|t| t.split_once('@'))
                             .map(|(id, _)| id)
                     };
+                    if inbox.iter().any(|msg| msg.end_reason().is_some()) {
+                        return Ok(inbox);
+                    }
                     self.interrupted = self.login_id.is_some()
                         && interrupted(
                             code,
                             id,
                             expected,
                             self.connected || !matches!(self.ice, Ice::Waiting),
-                        )
-                        && !inbox.contains(&Message::Bye);
+                        );
                     return Err(match code {
                         6..=8 => "邀请无效或设备离线，请重新邀请",
                         9 => "TURN 不可用，请检查自托管中继配置",
@@ -482,10 +548,24 @@ impl Transport {
                     bytes,
                 } if self.connected && remote == self.remote => {
                     if let Some(msg) = self.wire.read(&bytes, fast)? {
-                        inbox.push(msg)
+                        let ended = msg.end_reason().is_some();
+                        inbox.push(msg);
+                        if ended {
+                            // A teardown callback in this batch must not turn a
+                            // verified shutdown into a spurious reconnect.
+                            return Ok(inbox);
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+        // Process authenticated end messages already queued by MiniRTC
+        // before interpreting a simultaneous LAN signaling EOF as failure.
+        if let Some(link) = &mut self.link {
+            for _ in 0..32 {
+                let Some(msg) = link.poll()? else { break };
+                self.peer.signal(&msg)?;
             }
         }
         Ok(inbox)
@@ -498,6 +578,15 @@ mod tests {
     use crate::model::{Quality, Role};
     use crate::native::Frame;
     use std::{sync::Arc, thread};
+
+    #[test]
+    fn unused_code_expiry_is_not_a_network_timeout() {
+        let expires = Instant::now() + Duration::from_secs(600);
+        let waiting = Deadline::Invitation(expires);
+        assert_eq!(waiting.error(expires - Duration::from_secs(300)), None);
+        assert_eq!(waiting.error(expires), Some(iris_wan::EXPIRED));
+        assert_eq!(Deadline::Connection(expires).error(expires), Some(TIMEOUT));
+    }
 
     #[test]
     fn early_request_precedes_the_next_reliable_packet() -> Result<(), String> {

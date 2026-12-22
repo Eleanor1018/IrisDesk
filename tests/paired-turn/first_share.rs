@@ -40,13 +40,19 @@ fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), St
     approve(h.approval_id, control, false, host.state())
 }
 
-fn end(host: &AppHandle, viewer: &AppHandle) {
-    viewer.state::<Controller>().shutdown(false);
+fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
+    let (local, remote) = match stopped_by {
+        Role::Host => (host, viewer),
+        Role::Viewer => (viewer, host),
+    };
+    local.state::<Controller>().shutdown(false);
     wait("clean stop", host, viewer, |_, _| {
         host.finished() && viewer.finished()
     });
     assert_eq!(INPUTS.load(SeqCst), 0);
     assert_eq!(CAPTURES.load(SeqCst), 0);
+    assert!(local.snapshot().message.is_empty());
+    assert_eq!(remote.snapshot().message, "对方已结束会话");
 }
 
 pub fn run(server: &str, path: &str) -> Result<(), String> {
@@ -76,6 +82,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
         empty(h, v);
         h.phase == Phase::Waiting && h.invite.starts_with("WAN1-")
     });
+    assert!(host.snapshot().invite_remaining_secs > 0);
     let invite = host.snapshot().invite;
     start(manual(Role::Viewer, String::new(), invite), viewer.clone())?;
     wait_state("manual approval required", &host, &viewer, |h, v| {
@@ -117,7 +124,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
                 && RECEIVED.lock().unwrap().len() == probe().len()
         },
     );
-    end(&host, &viewer);
+    end(&host, &viewer, Role::Viewer);
     calls::dial_peer(
         viewer.clone(),
         hid.clone(),
@@ -139,8 +146,105 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
     wait("confirmed view-only redial", &host, &viewer, |h, v| {
         connected(h, v) && !h.control_granted && !v.control_granted
     });
-    end(&host, &viewer);
+    end(&host, &viewer, Role::Host);
     assert_eq!(PRESENTED.load(SeqCst), 2);
+
+    calls::set_access(host.clone(), vid.clone(), Access::View)?;
+    mock::SLOW_START.store(true, SeqCst);
+    calls::dial_peer(
+        viewer.clone(),
+        hid.clone(),
+        Quality::Text,
+        true,
+        true,
+        false,
+    )?;
+    wait(
+        "slow unattended capture survives wake guard",
+        &host,
+        &viewer,
+        |h, v| {
+            h.phase == Phase::Streaming
+                && v.phase == Phase::Streaming
+                && !h.control_granted
+                && !v.control_granted
+                && h.fps > 0
+                && v.fps > 0
+        },
+    );
+    end(&host, &viewer, Role::Viewer);
+    calls::set_access(host.clone(), vid.clone(), Access::Ask)?;
+
+    mock::clipboard::BUSY.store(true, SeqCst);
+    start(
+        manual(Role::Host, alias.clone(), String::new()),
+        host.clone(),
+    )?;
+    wait_state("new invitation", &host, &viewer, |h, _| {
+        !h.invite.is_empty()
+    });
+    let mut request = manual(Role::Viewer, String::new(), host.snapshot().invite);
+    request.clipboard = true;
+    start(request, viewer.clone())?;
+    wait_state("clipboard approval", &host, &viewer, |h, _| {
+        h.phase == Phase::Approval && h.clipboard_requested
+    });
+    let h = host.snapshot();
+    assert_eq!(h.check_code, viewer.snapshot().check_code);
+    approve(h.approval_id, false, true, host.state())?;
+    wait("busy clipboard preserves stream", &host, &viewer, |h, v| {
+        h.phase == Phase::Streaming
+            && v.phase == Phase::Streaming
+            && h.clipboard_granted
+            && v.clipboard_granted
+            && !h.clipboard_warning.is_empty()
+            && !v.clipboard_warning.is_empty()
+            && h.fps > 0
+            && v.fps > 0
+    });
+    end(&host, &viewer, Role::Host);
+    mock::clipboard::BUSY.store(false, SeqCst);
+    for paired in [false, true] {
+        if paired {
+            calls::dial_peer(
+                viewer.clone(),
+                hid.clone(),
+                Quality::Smooth,
+                true,
+                true,
+                false,
+            )?;
+        } else {
+            start(
+                manual(Role::Host, alias.clone(), String::new()),
+                host.clone(),
+            )?;
+            wait_state("manual refusal invitation", &host, &viewer, |h, _| {
+                !h.invite.is_empty()
+            });
+            start(
+                manual(Role::Viewer, String::new(), host.snapshot().invite),
+                viewer.clone(),
+            )?;
+        }
+        wait_state("pending approval before refusal", &host, &viewer, |h, _| {
+            h.phase == Phase::Approval
+        });
+        let before = STARTS.load(SeqCst);
+        host.state::<Controller>().shutdown(false);
+        wait(
+            "refusal surfaced without capture",
+            &host,
+            &viewer,
+            |_, v| host.finished() && viewer.finished() && v.phase == Phase::Idle,
+        );
+        assert_eq!(viewer.snapshot().message, "对方拒绝了连接请求");
+        assert_eq!(STARTS.load(SeqCst), before);
+        dismiss_result("a different result".into(), viewer.state());
+        assert!(!viewer.snapshot().message.is_empty());
+        dismiss_result(viewer.snapshot().message, viewer.state());
+        assert!(viewer.snapshot().message.is_empty());
+    }
     assert_eq!(*RECEIVED.lock().unwrap(), probe());
     for (device, name) in [(&host, "host"), (&viewer, "viewer")] {
         device.state::<calls::Hub>().clear();

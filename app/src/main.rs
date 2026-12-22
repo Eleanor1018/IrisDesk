@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod instance;
+
 mod calls;
 mod clipboard;
 mod devices;
@@ -27,6 +29,7 @@ struct Running {
     expected_peer: String,
     forgotten: std::collections::HashSet<String>,
     halt: Arc<AtomicBool>,
+    remote_end: Arc<Mutex<Option<protocol::EndReason>>>,
     approvals: Sender<Approval>,
     task: JoinHandle<()>,
     inbox: Option<calls::Inbox>,
@@ -83,6 +86,7 @@ fn status(
     s.directory = devices.directory()?;
     service.profile.lock().unwrap().fill(&mut s);
     hub.fill(&mut s);
+    s.refresh_invite();
     Ok(s)
 }
 #[tauri::command]
@@ -123,16 +127,19 @@ fn set_service(server: String, app: tauri::AppHandle) -> Result<(), String> {
     if guard.as_ref().is_some_and(|run| !run.task.is_finished()) {
         return Err("请先结束当前会话".into());
     }
-    let old = controller.profile.lock().unwrap().name().to_owned();
-    let bound = !old.is_empty() && app.state::<Devices>().directory()? == old;
+    let db = app.state::<Devices>();
     let mut profile = controller.profile.lock().unwrap();
-    profile.save(&server)?;
-    let changed = old != profile.name();
+    let rebound = profile.replace(&server, &db)?;
+    let activate = !profile.name().is_empty()
+        && (rebound || !db.directory_configured()? || db.directory()? == profile.name());
     drop(profile);
-    if bound && changed {
-        app.state::<calls::Hub>().install(&app, "")?;
-    } else if !server.is_empty() && !app.state::<Devices>().directory_configured()? {
-        drop(guard);
+    if rebound {
+        // Invalidate old routes while launches are still excluded. Reopen
+        // outside the session lock, including slow OS credential lookups.
+        app.state::<calls::Hub>().clear();
+    }
+    drop(guard);
+    if activate {
         restore_directory(app.clone());
     }
     Ok(())
@@ -172,6 +179,8 @@ fn launch(
     let (approvals, rx) = bounded(1);
     let halt = Arc::new(AtomicBool::new(false));
     let stop = halt.clone();
+    let remote_end = Arc::new(Mutex::new(None));
+    let end = remote_end.clone();
     let mut initial = Status {
         phase: Phase::Starting,
         role: Some(options.role),
@@ -212,6 +221,10 @@ fn launch(
                             paired.as_mut(),
                             login,
                         )?;
+                        if let session::Exit::Remote(reason) = exit {
+                            *end.lock().unwrap() = Some(reason);
+                            return Ok(());
+                        }
                         if exit == session::Exit::Finished || stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
@@ -221,12 +234,20 @@ fn launch(
                     }
                 }))
                 .unwrap_or_else(|_| Err("会话异常终止，请重新连接".into()));
+            use protocol::EndReason;
+            let reason = *end.lock().unwrap();
             let mut s = status.lock().unwrap();
             *s = Status::default();
-            if !stop.load(Ordering::Acquire) {
-                if let Err(message) = result {
-                    s.set(Phase::Error, &message)
+            match reason {
+                Some(EndReason::Declined) => s.set(Phase::Idle, "对方拒绝了连接请求"),
+                Some(EndReason::Stopped) => s.set(Phase::Idle, "对方已结束会话"),
+                Some(EndReason::Failed) => s.set(Phase::Error, "对方的会话发生错误，连接已结束"),
+                None if !stop.load(Ordering::Acquire) => {
+                    if let Err(message) = result {
+                        s.set(Phase::Error, &message)
+                    }
                 }
+                None => {}
             }
         })
         .map_err(|_| {
@@ -238,6 +259,7 @@ fn launch(
         forgotten: Default::default(),
         inbox,
         halt,
+        remote_end,
         approvals,
         task,
     });
@@ -262,6 +284,15 @@ fn approve(
     s.set(Phase::Connecting, "正在应用本次授权");
     Ok(())
 }
+#[tauri::command]
+fn dismiss_result(message: String, service: State<Controller>) {
+    // Dismissing a stale banner must never cancel a new incoming call.
+    let mut status = service.status.lock().unwrap();
+    if matches!(status.phase, Phase::Idle | Phase::Error) && status.message == message {
+        *status = Status::default();
+    }
+}
+
 #[tauri::command]
 fn stop(service: State<Controller>) {
     service.shutdown(false)
@@ -325,12 +356,13 @@ fn restore_directory(handle: tauri::AppHandle) {
         let _settings = service.configuration.lock().unwrap();
         let db = handle.state::<Devices>();
         let restore = || -> Result<(), String> {
-            let mut server = db.directory()?;
-            if server.is_empty() && !db.directory_configured()? {
-                server = service.profile.lock().unwrap().name().to_owned();
-            }
-            if !server.is_empty() && !service.exiting.load(Ordering::Acquire) {
-                handle.state::<calls::Hub>().install(&handle, &server)?;
+            let server = service.profile.lock().unwrap().directory_for_startup(&db)?;
+            let hub = handle.state::<calls::Hub>();
+            if !server.is_empty()
+                && !service.exiting.load(Ordering::Acquire)
+                && !hub.registered(&server)
+            {
+                hub.install(&handle, &server)?;
             }
             Ok(())
         };
@@ -343,9 +375,8 @@ fn restore_directory(handle: tauri::AppHandle) {
 fn main() {
     let mut context = tauri::generate_context!();
     let smoke = cfg!(debug_assertions) && std::env::args().any(|v| v == "--window-smoke");
-    if smoke {
-        context.config_mut().app.windows[0].visible = false;
-    }
+    // Do not flash a second window before acquiring the profile lock.
+    context.config_mut().app.windows[0].visible = false;
     tauri::Builder::default()
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
@@ -360,10 +391,17 @@ fn main() {
                 return Ok(());
             }
             let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
+            let Some(lock) = instance::acquire(&dir)? else {
+                app.handle().exit(0);
+                return Ok(());
+            };
+            app.manage(lock);
             app.manage(Devices::open(&dir.join("devices.sqlite3"))?);
             *app.state::<Controller>().profile.lock().unwrap() = service::Profile::open(&dir);
             restore_directory(app.handle().clone());
+            app.get_webview_window("main")
+                .ok_or("主窗口不可用")?
+                .show()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -371,12 +409,14 @@ fn main() {
             start,
             set_service,
             approve,
+            dismiss_result,
             stop,
             remember,
             forget,
             pin_peer,
             rename_peer,
             forget_peer,
+            calls::set_host_media,
             calls::set_access,
             calls::dial_peer,
             calls::set_directory

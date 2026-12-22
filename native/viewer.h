@@ -56,8 +56,17 @@ typedef struct IrisEvent {
     char text[256];
 } IrisEvent;
 
+/* Local presentation preferences only. A zero width/height requests the default.
+   The rectangle is the last normal window in SDL screen coordinates. */
+typedef struct IrisViewLayout {
+    int x, y, width, height;
+    int fullscreen, maximized, text_mode;
+} IrisViewLayout;
+
 /* Open a new session viewer window on the main thread. Returns NULL on error. */
 IRIS_VIEWER_API void* iris_view_open(int width, int height);
+IRIS_VIEWER_API void* iris_view_open_with_layout(int width, int height, const IrisViewLayout* layout);
+IRIS_VIEWER_API void iris_view_get_layout(void* handle, IrisViewLayout* layout);
 
 /* Upload and present a tightly packed NV12 frame. Returns 0 on success, -1 on error. */
 IRIS_VIEWER_API int iris_view_present(void* handle, const unsigned char* nv12, int width, int height);
