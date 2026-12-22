@@ -5,7 +5,7 @@
 mod invite;
 mod login;
 
-pub use invite::target;
+pub use invite::{target, InviteUpdate, EXPIRED};
 pub use login::Login;
 use url::Url;
 

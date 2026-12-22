@@ -160,6 +160,9 @@ pub struct Status {
     pub phase: Phase,
     pub role: Option<Role>,
     pub invite: String,
+    #[serde(skip)]
+    pub invite_expires: Option<Instant>,
+    pub invite_remaining_secs: u64,
     pub peer: String,
     pub message: String,
     pub route: String,
@@ -175,6 +178,29 @@ pub struct Status {
 pub type Shared = Arc<Mutex<Status>>;
 
 impl Status {
+    pub(crate) fn wait_for_invite(&mut self, invite: String, expires: Instant) {
+        self.set(Phase::Waiting, "等待对方使用共享码");
+        self.invite = invite;
+        self.invite_expires = Some(expires);
+        self.refresh_invite();
+    }
+
+    /// Refresh the outgoing snapshot even while the LAN listener is blocking.
+    pub fn refresh_invite(&mut self) {
+        self.refresh_invite_at(Instant::now());
+    }
+
+    fn refresh_invite_at(&mut self, now: Instant) {
+        if let Some(expires) = self.invite_expires {
+            let remaining = expires.saturating_duration_since(now);
+            self.invite_remaining_secs =
+                remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+            if remaining.is_zero() {
+                self.set(Phase::Error, iris_wan::EXPIRED);
+            }
+        }
+    }
+
     pub fn verified_endpoint(&self, id: &str) -> Result<&str, String> {
         if self.phase != Phase::Streaming || id.is_empty() || self.peer_id != id {
             return Err("当前会话未核验该设备".into());
@@ -215,6 +241,8 @@ impl Status {
         }
         if phase != Phase::Waiting {
             self.invite.clear();
+            self.invite_expires = None;
+            self.invite_remaining_secs = 0;
         }
         if phase != Phase::Approval {
             self.approval_id.clear();
@@ -232,6 +260,38 @@ pub struct Approval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invitation_countdown_rounds_up_and_stops_at_deadline() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(599);
+        let mut status = Status::default();
+        status.wait_for_invite("example".into(), expires);
+        status.refresh_invite_at(now);
+        assert_eq!(status.invite_remaining_secs, 599);
+        status.refresh_invite_at(expires - Duration::from_nanos(1));
+        let snapshot = serde_json::to_value(&status).unwrap();
+        assert_eq!(snapshot["inviteRemainingSecs"], 1);
+        assert!(snapshot.get("inviteExpires").is_none());
+        status.refresh_invite_at(expires);
+        assert_eq!(status.invite_remaining_secs, 0);
+        assert!(status.invite.is_empty() && status.invite_expires.is_none());
+        assert_eq!(status.message, iris_wan::EXPIRED);
+    }
+
+    #[test]
+    fn used_invitation_cannot_expire_during_connection() {
+        let expires = Instant::now() + std::time::Duration::from_secs(1);
+        let mut status = Status::default();
+        status.wait_for_invite("example".into(), expires);
+        status.set(Phase::Connecting, "共享码已使用");
+        status.refresh_invite_at(expires);
+        assert!(status.invite.is_empty() && status.invite_expires.is_none());
+        assert_eq!(status.invite_remaining_secs, 0);
+        assert!(status.phase == Phase::Connecting);
+    }
+
     #[test]
     fn connection_times_cover_all_attempts_and_end_at_presentation() {
         let mut timing = ConnectionTiming::default();

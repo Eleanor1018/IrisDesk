@@ -1,4 +1,4 @@
-use crate::{invite::Invites, parse, valid_id};
+use crate::{invite::Invites, parse, valid_id, InviteUpdate};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -132,6 +132,13 @@ impl Login {
 
     /// Pass through on_signal_message. Unrelated messages do not issue a code.
     pub fn receive(&mut self, message: &[u8]) -> Result<Option<String>, String> {
+        Ok(match self.receive_update(message)? {
+            Some(InviteUpdate::Issued { invite, .. }) => Some(invite),
+            _ => None,
+        })
+    }
+
+    pub fn receive_update(&mut self, message: &[u8]) -> Result<Option<InviteUpdate>, String> {
         if !matches!(self.phase, Phase::Authenticated) {
             return Ok(None);
         }
