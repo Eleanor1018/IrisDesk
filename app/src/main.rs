@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod awake;
+mod desktop;
 mod instance;
+mod tray;
 
 mod calls;
 mod clipboard;
@@ -374,10 +377,30 @@ fn restore_directory(handle: tauri::AppHandle) {
 
 fn main() {
     let mut context = tauri::generate_context!();
-    let smoke = cfg!(debug_assertions) && std::env::args().any(|v| v == "--window-smoke");
+    let tray_smoke = cfg!(debug_assertions) && std::env::args_os().any(|v| v == "--tray-smoke");
+    let smoke = tray_smoke
+        || (cfg!(debug_assertions) && std::env::args_os().any(|v| v == "--window-smoke"));
     // Do not flash a second window before acquiring the profile lock.
     context.config_mut().app.windows[0].visible = false;
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    if !smoke {
+        // macOS reopens the app via the native Reopen event. Avoid forwarding
+        // launch arguments or working directories to a global macOS socket.
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+                desktop::show(app, true);
+            }));
+        }
+        builder = builder
+            .plugin(
+                tauri_plugin_autostart::Builder::new()
+                    .arg("--login")
+                    .build(),
+            )
+            .plugin(tauri_plugin_notification::init());
+    }
+    builder
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
                 .on_navigation(|_, url| origin::allowed(url))
@@ -398,10 +421,8 @@ fn main() {
             app.manage(lock);
             app.manage(Devices::open(&dir.join("devices.sqlite3"))?);
             *app.state::<Controller>().profile.lock().unwrap() = service::Profile::open(&dir);
+            desktop::install(app.handle())?;
             restore_directory(app.handle().clone());
-            app.get_webview_window("main")
-                .ok_or("主窗口不可用")?
-                .show()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -416,14 +437,20 @@ fn main() {
             pin_peer,
             rename_peer,
             forget_peer,
+            desktop::desktop_settings,
+            desktop::set_desktop_setting,
             calls::set_host_media,
             calls::set_access,
             calls::dial_peer,
             calls::set_directory
         ])
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                window.state::<Controller>().shutdown(false);
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && desktop::hide_on_close(window.app_handle()) {
+                    api.prevent_close();
+                } else {
+                    window.state::<Controller>().shutdown(false);
+                }
             }
         })
         .build(context)
@@ -431,6 +458,11 @@ fn main() {
         .run(move |app, event| {
             #[cfg(debug_assertions)]
             if smoke && matches!(event, tauri::RunEvent::Ready) {
+                if tray_smoke {
+                    desktop::smoke(app);
+                    app.exit(0);
+                    return;
+                }
                 extern "C" {
                     fn iris_view_test_cycle(frame: *const u8) -> i32;
                 }
@@ -448,6 +480,10 @@ fn main() {
                 app.exit(0);
             }
 
+            #[cfg(target_os = "macos")]
+            if !smoke && matches!(event, tauri::RunEvent::Reopen { .. }) {
+                desktop::show(app, true);
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<Controller>().shutdown(true);
                 app.state::<calls::Hub>().clear();

@@ -2412,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "irisdesk"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "arboard",
  "crossbeam-channel",
@@ -2434,6 +2434,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tempfile",
+ "windows-sys 0.61.2",
  "zbus 5.19.0",
  "zeroize",
 ]
