@@ -12,7 +12,12 @@ iris-input = { path = "../crates/input" }
 iris-wan = { path = "../crates/wan" }
 iris-link = { path = "../crates/link" }
 iris-directory = { path = "../crates/directory" }
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+keepawake = "0.6.1"
+serde = { version = "1", features = ["derive"] }
 arboard = { version = "3", default-features = false }
 rusqlite = { version = "0.37", features = ["bundled"] }
 rand = "0.9"
@@ -33,4 +38,5 @@ keyring = { version = "3.6.3", features = ["apple-native"] }
 keyring = { version = "3.6.3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
