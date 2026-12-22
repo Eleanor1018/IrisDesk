@@ -11,6 +11,7 @@
  */
 
 #include "viewer.h"
+#include "viewer_controls.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -27,6 +28,7 @@
 #include <unordered_set>
 #include <vector>
 
+static_assert(sizeof(IrisViewLayoutV2) == 8 * sizeof(std::int32_t), "IrisViewLayoutV2 must match Rust Layout");
 static_assert(std::is_standard_layout<IrisEvent>::value, "IrisEvent must be standard-layout");
 static_assert(std::is_trivially_copyable<IrisEvent>::value, "IrisEvent must be trivially copyable");
 static_assert(sizeof(IrisEvent::text) == 256, "IrisEvent::text must be 256 bytes");
@@ -38,6 +40,8 @@ extern "C" void iris_apple_keys_detach(void*);
 #endif
 
 namespace {
+
+using iris_toolbar::Item;
 
 constexpr std::uint64_t kViewerMagic = 0x4952495356494557ULL; // "IRISVIEW"
 constexpr int kMaxDimension = 16384;
@@ -83,6 +87,7 @@ struct IrisViewer {
     SDL_Rect windowed{};
     bool maximized = false;
 
+    iris_toolbar::Controls toolbar;
     bool pixelPerfect = false;
     bool scaleModeSet = false;
     SDL_ScaleMode scaleMode = SDL_SCALEMODE_LINEAR;
@@ -90,7 +95,6 @@ struct IrisViewer {
     bool textMode = false;      // false = USB HID scancodes, true = Chinese IME / UTF-8 text.
     bool imeComposing = false;  // Active pre-edit composition string in local IME.
     bool hasFocus = false;
-    bool blurEmitted = false;
     bool closeEmitted = false;
 
     float lastMouseWinX = -1.0f;
@@ -100,7 +104,6 @@ struct IrisViewer {
 
     std::unordered_set<int> forwardedKeys;      // Scancodes with an active remote key-down.
     std::unordered_set<int> localConsumedKeys;  // Local hotkeys consumed on key-down.
-    std::unordered_set<int> suppressedTextKeys; // Text-mode keys suppressed on key-down.
 
     std::deque<IrisEvent> pendingEvents;
 };
@@ -125,13 +128,11 @@ IrisViewer* validate_handle(void* handle) noexcept {
 
 const char* build_window_title(bool textMode, bool pixelPerfect) noexcept {
     if (textMode) {
-        return pixelPerfect
-                   ? as_utf8(u8"IrisDesk 远程桌面 [中文输入 | 点对点] F8切换键码直通 F11全屏 F12断开")
-                   : as_utf8(u8"IrisDesk 远程桌面 [中文输入 | 适配缩放] F8切换键码直通 F11全屏 F12断开");
+        return pixelPerfect ? as_utf8(u8"IrisDesk 远程桌面 · 中文输入 · 像素对齐")
+                            : as_utf8(u8"IrisDesk 远程桌面 · 中文输入 · 适配缩放");
     }
-    return pixelPerfect
-               ? as_utf8(u8"IrisDesk 远程桌面 [键码直通 | 点对点] F8切换中文输入 F11全屏 F12断开")
-               : as_utf8(u8"IrisDesk 远程桌面 [键码直通 | 适配缩放] F8切换中文输入 F11全屏 F12断开");
+    return pixelPerfect ? as_utf8(u8"IrisDesk 远程桌面 · 键码直通 · 像素对齐")
+                        : as_utf8(u8"IrisDesk 远程桌面 · 键码直通 · 适配缩放");
 }
 
 void update_window_title(IrisViewer& v) noexcept {
@@ -172,7 +173,7 @@ SDL_Renderer* create_preferred_renderer(SDL_Window* window) noexcept {
 
 // The first frame can be a tiny relay preview. Only its aspect ratio matters.
 // SDL screen coordinates size the window; the renderer handles physical pixels.
-SDL_Rect initial_rect(SDL_Rect area, int width, int height, const IrisViewLayout* saved) {
+SDL_Rect initial_rect(SDL_Rect area, int width, int height, const IrisViewLayoutV2* saved) {
     if (saved) {
         // A monitor may have been disconnected while the transport was down.
         const int w = std::min(saved->width, area.w);
@@ -300,6 +301,10 @@ bool refresh_layout(IrisViewer& v, SDL_ScaleMode* outScaleMode = nullptr) noexce
     return (outW > 0 && outH > 0);
 }
 
+iris_toolbar::Layout toolbar_layout(const IrisViewer& v) noexcept {
+    return {v.cachedOutW, v.cachedOutH, SDL_GetWindowDisplayScale(v.window)};
+}
+
 bool render_current_frame(IrisViewer& v) noexcept {
     if (!v.renderer) {
         return false;
@@ -327,10 +332,15 @@ bool render_current_frame(IrisViewer& v) noexcept {
         }
     }
 
+    // Composite only into the local backbuffer; never touch the decoded NV12.
+    const auto& bar = v.toolbar;
+    const bool fullscreen = (SDL_GetWindowFlags(v.window) & SDL_WINDOW_FULLSCREEN) != 0;
+    toolbar_layout(v).draw(v.renderer, bar.expanded(), v.textMode, fullscreen,
+                           v.pixelPerfect, bar.armed(), bar.hover);
     return SDL_RenderPresent(v.renderer);
 }
 
-void map_pointer_to_normalized(IrisViewer& v, float winX, float winY, int& normX, int& normY) noexcept {
+SDL_FPoint window_to_pixels(IrisViewer& v, float winX, float winY) noexcept {
     int outW = 0;
     int outH = 0;
     if (SDL_GetCurrentRenderOutputSize(v.renderer, &outW, &outH) &&
@@ -349,6 +359,11 @@ void map_pointer_to_normalized(IrisViewer& v, float winX, float winY, int& normX
         }
     }
 
+    return {rx, ry};
+}
+
+void map_pointer_to_normalized(const IrisViewer& v, SDL_FPoint point, int& normX, int& normY) noexcept {
+    const auto [rx, ry] = point;
     const double cw = static_cast<double>(v.contentRect.w);
     const double ch = static_cast<double>(v.contentRect.h);
     const double u = (cw > 1.0)
@@ -398,20 +413,15 @@ void emit_close_once(IrisViewer& v) {
     enqueue_event(v, ev);
 }
 
-void emit_release_all(IrisViewer& v, bool markBlurred) {
+void release_on_blur(IrisViewer& v) {
+    v.localConsumedKeys.clear();
+    v.toolbar = {};
+    if (!v.hasFocus) return;
+    v.hasFocus = false;
     v.forwardedKeys.clear();
-    v.suppressedTextKeys.clear();
     v.imeComposing = false;
     v.scrollAccumX = 0.0f;
     v.scrollAccumY = 0.0f;
-
-    if (markBlurred) {
-        v.hasFocus = false;
-        if (v.blurEmitted) {
-            return;
-        }
-        v.blurEmitted = true;
-    }
 
     IrisEvent ev{};
     ev.kind = IRIS_EVENT_RELEASE_ALL;
@@ -467,15 +477,6 @@ int map_mouse_button(Uint8 sdlButton) noexcept {
         case SDL_BUTTON_MIDDLE: return IRIS_BUTTON_MIDDLE;
         default:                return 0;
     }
-}
-
-bool is_local_hotkey(SDL_Scancode sc, SDL_Keymod mod) noexcept {
-    const SDL_Keymod primaryMods = static_cast<SDL_Keymod>(
-        SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT);
-    if ((mod & primaryMods) != 0) {
-        return false;
-    }
-    return sc == SDL_SCANCODE_F8 || sc == SDL_SCANCODE_F11 || sc == SDL_SCANCODE_F12;
 }
 
 #if defined(__APPLE__)
@@ -571,9 +572,7 @@ bool is_text_mode_control_key(SDL_Scancode sc) noexcept {
 }
 
 void toggle_input_mode(IrisViewer& v) {
-    if (!v.forwardedKeys.empty()) {
-        emit_release_all(v, false);
-    }
+    // Forwarded keys keep their matching key-up even across a mode switch.
     v.textMode = !v.textMode;
     v.imeComposing = false;
     if (v.textMode) {
@@ -589,6 +588,29 @@ void toggle_fullscreen(IrisViewer& v) noexcept {
     const bool isFs = (SDL_GetWindowFlags(v.window) & SDL_WINDOW_FULLSCREEN) != 0;
     if (!isFs) remember_windowed_rect(v);
     SDL_SetWindowFullscreen(v.window, !isFs);
+}
+
+void activate_control(IrisViewer& v, Item item, Uint64 now) {
+    auto& bar = v.toolbar;
+    bar.reveal(now);
+    if (item != Item::Disconnect) bar.confirmUntil = 0;
+    switch (item) {
+        case Item::Ime:
+            toggle_input_mode(v);
+            break;
+        case Item::Fullscreen:
+            toggle_fullscreen(v);
+            break;
+        case Item::Scale:
+            v.pixelPerfect = !v.pixelPerfect;
+            update_window_title(v);
+            break;
+        case Item::Disconnect:
+            if (bar.confirmDisconnect(now)) emit_close_once(v);
+            break;
+        default:
+            break;
+    }
 }
 
 bool has_ime_or_text_for_key(const std::vector<RawWindowEvent>& batch, std::size_t keyIdx) noexcept {
@@ -608,12 +630,17 @@ bool has_ime_or_text_for_key(const std::vector<RawWindowEvent>& batch, std::size
 }
 
 void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batch) {
-    bool needsRedraw = false;
+    auto& bar = v.toolbar;
+    const auto now = SDL_GetTicks();
+    const auto before = bar;
+    bool needsRedraw = bar.expire(now);
     bool imeEndedBeforeKey = false;
 
     for (std::size_t i = 0; i < batch.size(); ++i) {
         const SDL_Event& e = batch[i].event;
         const SDL_EventType type = static_cast<SDL_EventType>(e.type);
+        // AppKit and SDL can queue a final commit or drag after focus is lost.
+        if (!v.hasFocus && type >= SDL_EVENT_KEY_DOWN && type <= SDL_EVENT_MOUSE_WHEEL) continue;
 
         switch (type) {
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -624,12 +651,15 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
             case SDL_EVENT_WINDOW_FOCUS_LOST:
             case SDL_EVENT_WINDOW_MINIMIZED:
             case SDL_EVENT_WINDOW_HIDDEN:
-                emit_release_all(v, true);
+                release_on_blur(v);
+                break;
+
+            case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+                bar.motion(Item::None, now);
                 break;
 
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 v.hasFocus = true;
-                v.blurEmitted = false;
                 if (v.textMode && !SDL_TextInputActive(v.window)) {
                     SDL_StartTextInput(v.window);
                     update_ime_candidate_area(v);
@@ -669,32 +699,41 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
                 break;
 
             case SDL_EVENT_MOUSE_MOTION: {
+                const auto point = window_to_pixels(v, e.motion.x, e.motion.y);
+                if (bar.motion(bar.hit(toolbar_layout(v), point), now)) break;
                 v.lastMouseWinX = e.motion.x;
                 v.lastMouseWinY = e.motion.y;
                 IrisEvent out{};
                 out.kind = IRIS_EVENT_MOTION;
-                map_pointer_to_normalized(v, e.motion.x, e.motion.y, out.a, out.b);
+                map_pointer_to_normalized(v, point, out.a, out.b);
                 enqueue_event(v, out);
                 break;
             }
 
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
             case SDL_EVENT_MOUSE_BUTTON_UP: {
-                v.lastMouseWinX = e.button.x;
-                v.lastMouseWinY = e.button.y;
                 const int btn = map_mouse_button(e.button.button);
-                if (btn == 0) {
+                if (btn == 0) break;
+                const auto point = window_to_pixels(v, e.button.x, e.button.y);
+                const auto click = bar.button(bar.hit(toolbar_layout(v), point), e.button.button,
+                                              type == SDL_EVENT_MOUSE_BUTTON_DOWN, now);
+                if (click.local) {
+                    if (click.action != Item::None) {
+                        activate_control(v, click.action, now);
+                        needsRedraw = true;
+                    }
                     break;
                 }
+                v.lastMouseWinX = e.button.x;
+                v.lastMouseWinY = e.button.y;
                 if (type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-                    v.blurEmitted = false;
                     if (v.textMode) {
                         update_ime_candidate_area(v);
                     }
                 }
                 IrisEvent out{};
                 out.kind = IRIS_EVENT_BUTTON;
-                map_pointer_to_normalized(v, e.button.x, e.button.y, out.a, out.b);
+                map_pointer_to_normalized(v, point, out.a, out.b);
                 out.c = btn;
                 out.d = (type == SDL_EVENT_MOUSE_BUTTON_DOWN) ? 1 : 0;
                 enqueue_event(v, out);
@@ -702,6 +741,8 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
             }
 
             case SDL_EVENT_MOUSE_WHEEL: {
+                const auto point = window_to_pixels(v, e.wheel.mouse_x, e.wheel.mouse_y);
+                if (bar.localButtons || bar.hit(toolbar_layout(v), point) != Item::None) break;
                 // SDL3: x positive right, y positive away (up). Protocol: a positive right, b positive down.
                 const float dx = e.wheel.x;
                 const float dy = -e.wheel.y;
@@ -741,8 +782,7 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
             }
 
             case SDL_EVENT_TEXT_INPUT: {
-                if (v.textMode) {
-                    v.blurEmitted = false;
+                if (v.textMode && v.localConsumedKeys.empty()) {
                     emit_utf8_text_chunks(v, batch[i].textCopy);
                 }
                 break;
@@ -754,23 +794,24 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
                     break;
                 }
                 const int scInt = static_cast<int>(sc);
-                v.blurEmitted = false;
 
-                // Local hotkeys always take priority regardless of input mode or IME state.
-                if (is_local_hotkey(sc, e.key.mod)) {
+                // Never intercept the repeat of a key already down remotely.
+                if (v.localConsumedKeys.count(scInt)) break;
+                const auto item = iris_toolbar::shortcut(sc, e.key.mod);
+                if (!e.key.repeat && !v.forwardedKeys.count(scInt) && item != Item::None) {
                     v.localConsumedKeys.insert(scInt);
-                    if (!e.key.repeat) {
-                        if (sc == SDL_SCANCODE_F8) {
-                            toggle_input_mode(v);
-                        } else if (sc == SDL_SCANCODE_F11) {
-                            toggle_fullscreen(v);
-                            needsRedraw = true;
-                        } else if (sc == SDL_SCANCODE_F12) {
-                            emit_close_once(v);
-                        }
-                    }
+                    // Consume only the trigger. Modifiers already forwarded
+                    // still have matching up events, or one release on blur.
+                    activate_control(v, item, now);
+                    needsRedraw = true;
                     break;
                 }
+                if (bar.armed() && sc == SDL_SCANCODE_ESCAPE) {
+                    v.localConsumedKeys.insert(scInt);
+                    bar.confirmUntil = 0;
+                    break;
+                }
+                if (sc < SDL_SCANCODE_LCTRL || sc > SDL_SCANCODE_RGUI) bar.confirmUntil = 0;
 
                 if (v.textMode) {
                     const bool imeOrTextForKey =
@@ -783,12 +824,10 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
                         !imeOrTextForKey && (hasCmdMod || is_text_mode_control_key(sc));
 
                     if (!shouldForward) {
-                        v.suppressedTextKeys.insert(scInt);
                         break;
                     }
                 }
 
-                v.suppressedTextKeys.erase(scInt);
                 v.forwardedKeys.insert(scInt);
                 IrisEvent out{};
                 out.kind = IRIS_EVENT_KEY;
@@ -805,21 +844,10 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
                 }
                 const int scInt = static_cast<int>(sc);
 
-                if (v.localConsumedKeys.erase(scInt) > 0) {
-                    break;
-                }
-
-                if (v.textMode) {
-                    v.suppressedTextKeys.erase(scInt);
-                    if (v.forwardedKeys.erase(scInt) == 0) {
-                        break; // Never emit orphan key-up for IME/character keys.
-                    }
-                } else {
-                    if (v.suppressedTextKeys.erase(scInt) > 0 && v.forwardedKeys.count(scInt) == 0) {
-                        break; // Key was suppressed before an F8 mode switch.
-                    }
-                    v.forwardedKeys.erase(scInt);
-                }
+                // A local shortcut, IME or focus change can consume a down
+                // or release all forwarded keys before the physical key-up.
+                v.localConsumedKeys.erase(scInt);
+                if (!v.forwardedKeys.erase(scInt)) break;
 
                 IrisEvent out{};
                 out.kind = IRIS_EVENT_KEY;
@@ -834,7 +862,8 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
         }
     }
 
-    if (needsRedraw && v.hasFrame) {
+    if (v.hasFrame && (needsRedraw || before.expanded() != bar.expanded() ||
+                       before.armed() != bar.armed() || before.hover != bar.hover)) {
         render_current_frame(v);
     }
 }
@@ -911,7 +940,7 @@ void drain_sdl_event_queue() {
 
 extern "C" {
 
-static void* open_window(int width, int height, bool hidden, const IrisViewLayout* saved = nullptr) {
+static void* open_window(int width, int height, bool hidden, const IrisViewLayoutV2* saved = nullptr) {
     try {
         if (width <= 0 || height <= 0 || width > kMaxDimension || height > kMaxDimension) {
             return nullptr;
@@ -1004,7 +1033,9 @@ static void* open_window(int width, int height, bool hidden, const IrisViewLayou
 #endif
         g_live_viewers.insert(viewer);
         g_viewers_by_window_id[wid] = viewer;
+        viewer->toolbar.reveal(SDL_GetTicks());
         if (saved) {
+            iris_view_scale(viewer, saved->pixel_perfect);
             if (saved->text_mode) toggle_input_mode(*viewer);
             viewer->maximized = saved->maximized != 0;
             if (saved->maximized) SDL_MaximizeWindow(window);
@@ -1020,17 +1051,17 @@ IRIS_VIEWER_API void* iris_view_open(int width, int height) {
     return open_window(width, height, false);
 }
 
-IRIS_VIEWER_API void* iris_view_open_with_layout(int width, int height, const IrisViewLayout* layout) {
+IRIS_VIEWER_API void* iris_view_open_with_layout_v2(int width, int height, const IrisViewLayoutV2* layout) {
     return open_window(width, height, false, layout);
 }
 
-IRIS_VIEWER_API void iris_view_get_layout(void* handle, IrisViewLayout* layout) {
+IRIS_VIEWER_API void iris_view_get_layout_v2(void* handle, IrisViewLayoutV2* layout) {
     auto* v = validate_handle(handle);
     if (!v || !layout) return;
     remember_windowed_rect(*v);
     const auto& rect = v->windowed;
     const bool fullscreen = (SDL_GetWindowFlags(v->window) & SDL_WINDOW_FULLSCREEN) != 0;
-    *layout = {rect.x, rect.y, rect.w, rect.h, fullscreen, v->maximized, v->textMode};
+    *layout = {rect.x, rect.y, rect.w, rect.h, fullscreen, v->maximized, v->textMode, v->pixelPerfect};
 }
 // Run from the Tauri main thread, without reading any display or injecting input.
 IRIS_VIEWER_API int iris_view_test_cycle(const unsigned char* frame) {
@@ -1042,7 +1073,7 @@ IRIS_VIEWER_API int iris_view_test_cycle(const unsigned char* frame) {
     void* handle = open_window(640, 360, true);
     if (!handle) return -1;
     auto* v = validate_handle(handle);
-    IrisViewLayout saved{};
+    IrisViewLayoutV2 saved{};
     bool ok = v && SDL_SetWindowSize(v->window, 800, 450);
     if (ok) {
         ok = iris_view_present(handle, frame, 320, 180) == 0;
@@ -1050,13 +1081,13 @@ IRIS_VIEWER_API int iris_view_test_cycle(const unsigned char* frame) {
         ok = ok && iris_view_present(handle, frame, 640, 360) == 0;
         v->textMode = true;
         v->imeComposing = true;
-        iris_view_get_layout(handle, &saved);
+        iris_view_get_layout_v2(handle, &saved);
     }
     iris_view_close(handle);
     if (ok) {
         handle = open_window(320, 180, true, &saved);
         v = validate_handle(handle);
-        ok = v && v->textMode && !v->imeComposing && !v->hasFrame &&
+        ok = v && v->textMode && v->pixelPerfect && !v->imeComposing && !v->hasFrame &&
              v->pendingEvents.empty() && v->windowed.w == saved.width &&
              v->windowed.h == saved.height;
         iris_view_close(handle);
@@ -1137,6 +1168,8 @@ IRIS_VIEWER_API int iris_view_poll(void* handle, IrisEvent* out) {
             return 1;
         }
 #endif
+        // Even a static desktop can have an expiring disconnect prompt.
+        if (v->toolbar.expire(SDL_GetTicks()) && v->hasFrame) render_current_frame(*v);
         if (v->pendingEvents.empty()) {
             // First consume any events already posted by the host OS/Tauri event loop.
             drain_sdl_event_queue();

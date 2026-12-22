@@ -31,11 +31,14 @@ struct Layout {
     fullscreen: i32,
     maximized: i32,
     text_mode: i32,
+    pixel_perfect: i32,
 }
 
+const _: () = assert!(std::mem::size_of::<Layout>() == 8 * std::mem::size_of::<i32>());
+
 extern "C" {
-    fn iris_view_open_with_layout(w: i32, h: i32, layout: *const Layout) -> *mut c_void;
-    fn iris_view_get_layout(p: *mut c_void, layout: *mut Layout);
+    fn iris_view_open_with_layout_v2(w: i32, h: i32, layout: *const Layout) -> *mut c_void;
+    fn iris_view_get_layout_v2(p: *mut c_void, layout: *mut Layout);
     fn iris_view_scale(p: *mut c_void, pixel: i32);
     fn iris_view_present(p: *mut c_void, data: *const u8, w: i32, h: i32) -> i32;
     fn iris_view_poll(p: *mut c_void, event: *mut Raw) -> i32;
@@ -67,8 +70,11 @@ thread_local! {
 
 impl Window {
     fn open(f: &Frame, owner: u64, pixel: bool, layout: &Layout) -> Option<Self> {
-        let ptr = NonNull::new(unsafe { iris_view_open_with_layout(f.width, f.height, layout) })?;
-        unsafe { iris_view_scale(ptr.as_ptr(), pixel.into()) }
+        let ptr =
+            NonNull::new(unsafe { iris_view_open_with_layout_v2(f.width, f.height, layout) })?;
+        if layout.width <= 0 || layout.height <= 0 {
+            unsafe { iris_view_scale(ptr.as_ptr(), pixel.into()) }
+        }
         Some(Self {
             ptr,
             owner,
@@ -192,7 +198,7 @@ impl Drop for View {
             WINDOW.with_borrow_mut(|w| {
                 if let Some(window) = w.as_ref().filter(|v| v.owner == id) {
                     let mut saved = Layout::default();
-                    unsafe { iris_view_get_layout(window.ptr.as_ptr(), &mut saved) };
+                    unsafe { iris_view_get_layout_v2(window.ptr.as_ptr(), &mut saved) };
                     *layout.lock().unwrap() = saved;
                     *w = None;
                 }

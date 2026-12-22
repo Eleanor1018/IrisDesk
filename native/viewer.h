@@ -31,8 +31,8 @@ extern "C" {
 /* Event kinds produced by iris_view_poll(). */
 enum IrisEventKind {
     IRIS_EVENT_NONE        = 0,
-    IRIS_EVENT_CLOSE       = 1, /* Window close requested or F12 pressed. */
-    IRIS_EVENT_RELEASE_ALL = 2, /* Focus lost / blur (or mode switch cleanup). */
+    IRIS_EVENT_CLOSE       = 1, /* Window close requested or disconnect confirmed. */
+    IRIS_EVENT_RELEASE_ALL = 2, /* Focus lost, window hidden or minimized. */
     IRIS_EVENT_MOTION      = 3, /* a,b normalized 0..65535 on content rect. */
     IRIS_EVENT_BUTTON      = 4, /* a,b normalized; c=1 L / 2 R / 3 M; d=1 down / 0 up. */
     IRIS_EVENT_SCROLL      = 5, /* a,b logical scroll delta (positive right / down). */
@@ -58,15 +58,15 @@ typedef struct IrisEvent {
 
 /* Local presentation preferences only. A zero width/height requests the default.
    The rectangle is the last normal window in SDL screen coordinates. */
-typedef struct IrisViewLayout {
+typedef struct IrisViewLayoutV2 {
     int x, y, width, height;
-    int fullscreen, maximized, text_mode;
-} IrisViewLayout;
+    int fullscreen, maximized, text_mode, pixel_perfect;
+} IrisViewLayoutV2;
 
 /* Open a new session viewer window on the main thread. Returns NULL on error. */
 IRIS_VIEWER_API void* iris_view_open(int width, int height);
-IRIS_VIEWER_API void* iris_view_open_with_layout(int width, int height, const IrisViewLayout* layout);
-IRIS_VIEWER_API void iris_view_get_layout(void* handle, IrisViewLayout* layout);
+IRIS_VIEWER_API void* iris_view_open_with_layout_v2(int width, int height, const IrisViewLayoutV2* layout);
+IRIS_VIEWER_API void iris_view_get_layout_v2(void* handle, IrisViewLayoutV2* layout);
 
 /* Upload and present a tightly packed NV12 frame. Returns 0 on success, -1 on error. */
 IRIS_VIEWER_API int iris_view_present(void* handle, const unsigned char* nv12, int width, int height);
