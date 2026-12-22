@@ -120,6 +120,7 @@ struct Session<'a> {
     control: bool,
     remote_mac: bool,
     share_clipboard: bool,
+    clipboard_warning: &'static str,
     last_seen: Instant,
     deadline: Instant,
     refresh: Option<Refresh>,
@@ -163,6 +164,7 @@ pub fn run(
         control: false,
         remote_mac: false,
         share_clipboard: false,
+        clipboard_warning: "",
         last_seen: now,
         deadline: now,
         refresh: None,
@@ -172,6 +174,7 @@ pub fn run(
     };
     let result = session.drive(app, &stop, commands, local_id);
     session.input.take();
+    session.clipboard.take();
     // Wayland's input queue is part of its capture. Revoke it before any
     // network cleanup, even while the user is still in the portal picker.
     if session.portal {
@@ -391,7 +394,14 @@ impl Session<'_> {
                     }
                     self.last_seen = now;
                     probing = false;
+                    let before = self.capture.is_some();
                     self.receive(msg, &app)?;
+                    // An unattended Request can synchronously initialize the
+                    // capture too. Rebase only across that transition, never on
+                    // ordinary input or heartbeats (the wake guard still applies).
+                    if !before && self.capture.is_some() {
+                        last_tick = SystemTime::now();
+                    }
                 }
                 if let Ok(approval) = commands.try_recv() {
                     if let Some(call) = &self.call {
@@ -513,6 +523,13 @@ impl Session<'_> {
         self.start_capture()
     }
 
+    fn open_clipboard(&mut self) {
+        match Clipboard::new() {
+            Ok(clipboard) => self.clipboard = Some(clipboard),
+            Err(_) => self.clipboard_warning = "无法访问本机剪贴板，本次连接未开启同步",
+        }
+    }
+
     fn start_capture(&mut self) -> Result<(), String> {
         if self.control && !self.portal {
             let mut input = Input::new()?;
@@ -520,7 +537,9 @@ impl Session<'_> {
             self.input = Some(input);
         }
         if self.share_clipboard {
-            self.clipboard = Some(Clipboard::new()?)
+            self.open_clipboard();
+            // If the baseline could not be read, do not grant synchronization.
+            self.share_clipboard = self.clipboard.is_some();
         }
         if self.options.text() {
             self.transport.peer.text_quality(&self.transport.remote)?
@@ -592,8 +611,9 @@ impl Session<'_> {
                 self.screen = screen;
                 self.decoded = report_size.then_some((0, 0));
                 self.control = control;
+                self.share_clipboard = clipboard;
                 if clipboard {
-                    self.clipboard = Some(Clipboard::new()?)
+                    self.open_clipboard();
                 }
                 self.view = Some(View::new(app.clone(), self.options.pixel_perfect));
                 self.transport.peer.accept_frames(&self.transport.remote);
@@ -621,8 +641,18 @@ impl Session<'_> {
                 }
                 self.inject(action)?;
             }
-            Message::Clipboard(text) if self.step == Step::Active => {
-                self.clipboard.as_mut().ok_or(UNEXPECTED)?.apply(&text)?;
+            Message::Clipboard(text) if self.step == Step::Active && self.share_clipboard => {
+                // Local clipboard failures must not interrupt the media/input
+                // channel. Discard the failed write rather than overwriting a
+                // later local copy. Unsolicited messages remain invalid.
+                if let Some(clipboard) = &mut self.clipboard {
+                    let warning = if clipboard.apply(&text).is_ok() {
+                        ""
+                    } else {
+                        "本次剪贴板同步失败，请重新复制"
+                    };
+                    self.status.lock().unwrap().clipboard_warning = warning.into();
+                }
             }
             _ => return Err(UNEXPECTED.into()),
         }
@@ -651,6 +681,7 @@ impl Session<'_> {
         );
         status.control_granted = self.control;
         status.clipboard_granted = self.clipboard.is_some();
+        status.clipboard_warning = self.clipboard_warning.into();
     }
     fn inject(&mut self, action: Action) -> Result<(), String> {
         #[cfg(target_os = "linux")]

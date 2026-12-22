@@ -152,6 +152,7 @@ pub struct Status {
     pub check_code: String,
     pub control_granted: bool,
     pub clipboard_granted: bool,
+    pub clipboard_warning: String,
     pub reconnecting: bool,
     pub view_only: bool,
     pub approval_id: String,
@@ -210,6 +211,7 @@ impl Status {
         if phase != Phase::Streaming {
             self.control_granted = false;
             self.clipboard_granted = false;
+            self.clipboard_warning.clear();
         }
         if phase != Phase::Waiting {
             self.invite.clear();

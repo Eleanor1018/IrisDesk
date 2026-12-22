@@ -141,6 +141,62 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
     });
     end(&host, &viewer);
     assert_eq!(PRESENTED.load(SeqCst), 2);
+
+    calls::set_access(host.clone(), vid.clone(), Access::View)?;
+    mock::SLOW_START.store(true, SeqCst);
+    calls::dial_peer(
+        viewer.clone(),
+        hid.clone(),
+        Quality::Text,
+        true,
+        true,
+        false,
+    )?;
+    wait(
+        "slow unattended capture survives wake guard",
+        &host,
+        &viewer,
+        |h, v| {
+            h.phase == Phase::Streaming
+                && v.phase == Phase::Streaming
+                && !h.control_granted
+                && !v.control_granted
+                && h.fps > 0
+                && v.fps > 0
+        },
+    );
+    end(&host, &viewer);
+    calls::set_access(host.clone(), vid.clone(), Access::Ask)?;
+
+    mock::clipboard::BUSY.store(true, SeqCst);
+    start(
+        manual(Role::Host, alias.clone(), String::new()),
+        host.clone(),
+    )?;
+    wait_state("new invitation", &host, &viewer, |h, _| {
+        !h.invite.is_empty()
+    });
+    let mut request = manual(Role::Viewer, String::new(), host.snapshot().invite);
+    request.clipboard = true;
+    start(request, viewer.clone())?;
+    wait_state("clipboard approval", &host, &viewer, |h, _| {
+        h.phase == Phase::Approval && h.clipboard_requested
+    });
+    let h = host.snapshot();
+    assert_eq!(h.check_code, viewer.snapshot().check_code);
+    approve(h.approval_id, false, true, host.state())?;
+    wait("busy clipboard preserves stream", &host, &viewer, |h, v| {
+        h.phase == Phase::Streaming
+            && v.phase == Phase::Streaming
+            && h.clipboard_granted
+            && v.clipboard_granted
+            && !h.clipboard_warning.is_empty()
+            && !v.clipboard_warning.is_empty()
+            && h.fps > 0
+            && v.fps > 0
+    });
+    end(&host, &viewer);
+    mock::clipboard::BUSY.store(false, SeqCst);
     assert_eq!(*RECEIVED.lock().unwrap(), probe());
     for (device, name) in [(&host, "host"), (&viewer, "viewer")] {
         device.state::<calls::Hub>().clear();

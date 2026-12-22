@@ -71,21 +71,26 @@ pub mod vault {
 }
 
 pub mod clipboard {
-    pub struct Clipboard;
+    use super::*;
+    pub static BUSY: AtomicBool = AtomicBool::new(false);
+    pub struct Clipboard(bool);
     impl Clipboard {
         pub fn new() -> Result<Self, String> {
-            panic!("clipboard not authorized")
+            assert!(BUSY.load(SeqCst), "clipboard not authorized");
+            Ok(Self(true))
         }
-        pub fn apply(&mut self, _: &str) -> Result<(), String> {
-            unreachable!()
+        pub fn apply(&mut self, text: &str) -> Result<(), String> {
+            assert_eq!(text, "fixture clipboard");
+            Err("clipboard busy".into())
         }
         pub fn poll(&mut self) -> Option<String> {
-            unreachable!()
+            std::mem::take(&mut self.0).then(|| "fixture clipboard".into())
         }
     }
 }
 
 pub static CAPTURES: AtomicUsize = AtomicUsize::new(0);
+pub static SLOW_START: AtomicBool = AtomicBool::new(false);
 pub static STARTS: AtomicUsize = AtomicUsize::new(0);
 pub static PRESENTED: AtomicUsize = AtomicUsize::new(0);
 pub static HOLD_PRESENTATION: AtomicBool = AtomicBool::new(false);
@@ -162,6 +167,9 @@ pub mod native {
             assert!(portal_control.is_none());
             assert_eq!(CAPTURES.fetch_add(1, SeqCst), 0);
             STARTS.fetch_add(1, SeqCst);
+            if SLOW_START.swap(false, SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(2150));
+            }
             Ok(Self(Instant::now(), Cell::new(None)))
         }
         pub fn check(&self) -> Result<(), String> {
