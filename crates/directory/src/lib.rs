@@ -70,6 +70,10 @@ pub struct Letter {
 pub struct Hints {
     pub smooth: bool,
     pub ended: Option<EndReason>,
+    // Offer capability only. The authenticated Request and Grant must still
+    // agree on clipboard access for this specific transport.
+    #[serde(default)]
+    pub supports_clipboard: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -457,6 +461,21 @@ fn retry_delay(failures: u32, urgent: bool) -> Duration {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_offers_do_not_support_clipboard_requests() {
+        let mut packet = json!({
+            "when": 1,
+            "letter": {"call": "ab", "round": 0, "note": {"offer": "invite"}},
+        });
+        for hints in [None, Some(json!({"smooth": true, "ended": null}))] {
+            if let Some(old) = hints {
+                packet["hints"] = old;
+            }
+            let offer: Packet = serde_json::from_value(packet.clone()).unwrap();
+            assert!(!offer.hints.supports_clipboard);
+        }
+    }
+
+    #[test]
     fn only_authenticated_disconnects_count_as_handover_evidence() {
         let mut snapshot = Snapshot::default();
         let start = std::time::Instant::now();
@@ -561,12 +580,16 @@ mod tests {
             Letter {
                 call: "ab".repeat(32),
                 round: 1,
-                hints: Hints::default(),
+                hints: Hints {
+                    supports_clipboard: true,
+                    ..Hints::default()
+                },
                 note: Note::Offer("one-use".into())
             }
         ));
         let offer = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(offer.note,Note::Offer(v) if v=="one-use"));
+        assert!(offer.hints.supports_clipboard);
         drop(server);
         wait(&|| !a.sender.snapshot().connected);
         let (_restarted, _) = spawn(&bind);
@@ -577,8 +600,8 @@ mod tests {
                 call: "ab".repeat(32),
                 round: 0,
                 hints: Hints {
-                    smooth: false,
-                    ended: Some(EndReason::Declined)
+                    ended: Some(EndReason::Declined),
+                    ..Hints::default()
                 },
                 note: Note::End,
             }
