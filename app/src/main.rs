@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod instance;
+
 mod calls;
 mod clipboard;
 mod devices;
@@ -346,9 +348,8 @@ fn restore_directory(handle: tauri::AppHandle) {
 fn main() {
     let mut context = tauri::generate_context!();
     let smoke = cfg!(debug_assertions) && std::env::args().any(|v| v == "--window-smoke");
-    if smoke {
-        context.config_mut().app.windows[0].visible = false;
-    }
+    // Do not flash a second window before acquiring the profile lock.
+    context.config_mut().app.windows[0].visible = false;
     tauri::Builder::default()
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
@@ -363,10 +364,17 @@ fn main() {
                 return Ok(());
             }
             let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
+            let Some(lock) = instance::acquire(&dir)? else {
+                app.handle().exit(0);
+                return Ok(());
+            };
+            app.manage(lock);
             app.manage(Devices::open(&dir.join("devices.sqlite3"))?);
             *app.state::<Controller>().profile.lock().unwrap() = service::Profile::open(&dir);
             restore_directory(app.handle().clone());
+            app.get_webview_window("main")
+                .ok_or("主窗口不可用")?
+                .show()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
