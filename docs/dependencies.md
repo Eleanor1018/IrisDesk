@@ -12,6 +12,8 @@
 | [Snow](https://github.com/mcginty/snow) | Noise 加密握手与传输 | 局域网一次性邀请握手，以及已配对设备的目录信封 |
 | [Axum](https://github.com/tokio-rs/axum) 与 [tokio-tungstenite](https://github.com/snapview/tokio-tungstenite) | 在线目录 WebSocket 与重连 | 只转发已配对设备的密封消息，不处理媒体 |
 | [coturn](https://github.com/coturn/coturn) 和 [Caddy](https://github.com/caddyserver/caddy) | 带临时凭据的中继与 WSS 反代 | 部署在自托管服务器，见[版本固定与限制](../deploy/README.md) |
+| [Tauri 托盘](https://v2.tauri.app/learn/system-tray/)、[登录启动](https://v2.tauri.app/plugin/autostart/)与[通知](https://v2.tauri.app/plugin/notification/) | 桌面集成 | 由 Rust 统一处理窗口、登录项和通知。托盘不可用时不隐藏主窗口 |
+| [keepawake](https://github.com/segevfiner/keepawake-rs) | 空闲休眠请求 | 仅在用户主动开启且已开始共享时持有，系统锁屏策略优先 |
 | [Tauri 2](https://v2.tauri.app/)、[React](https://react.dev/)、[Lucide](https://lucide.dev/) | 轻量管理界面 | 本地命令、偏好与低频状态 |
 | [XDG ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) 和 [PipeWire](https://docs.pipewire.org/) | Wayland 选屏及采集 | 只使用门户返回的受限连接和单一显示器 |
 | [XDG RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) | Wayland 控制 | 与选屏共用同一会话，仅申请本次键鼠授权，使用 Notify 系列方法 |
