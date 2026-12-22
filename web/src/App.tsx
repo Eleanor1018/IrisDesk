@@ -176,6 +176,12 @@ export function App() {
   const [serviceInput, setServiceInput] = useState('');
   const [directoryInput, setDirectoryInput] = useState('');
   const [directoryDirty, setDirectoryDirty] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    key: string;
+    expiresAt: number;
+  } | null>(null);
+  const confirmBannerRef = useRef<HTMLDivElement | null>(null);
+
   const [viewerInvite, setViewerInvite] = useState('');
   const [viewerInviteShown, setViewerInviteShown] = useState(false);
   const [viewerClipboard, setViewerClipboard] = useState(false);
@@ -800,6 +806,42 @@ export function App() {
     }, 0);
   }
 
+  useEffect(() => {
+    setPendingConfirm(null);
+  }, [
+    tab,
+    status.directory,
+    status.defaultServer,
+    status.phase,
+    statusStale,
+    serviceInput,
+    directoryInput,
+  ]);
+
+  useEffect(() => {
+    if (!pendingConfirm) return;
+    confirmBannerRef.current?.scrollIntoView({ block: 'nearest' });
+    const remaining = Math.max(0, pendingConfirm.expiresAt - Date.now());
+    const timer = window.setTimeout(() => setPendingConfirm(null), remaining);
+    return () => window.clearTimeout(timer);
+  }, [pendingConfirm]);
+
+  function confirmDirectoryReset(action: string, target: string, needed: boolean): boolean {
+    if (!needed) {
+      setPendingConfirm(null);
+      return true;
+    }
+    const now = Date.now();
+    const key = JSON.stringify([action, target, status.directory, status.defaultServer]);
+    if (pendingConfirm && pendingConfirm.key === key && pendingConfirm.expiresAt > now) {
+      setPendingConfirm(null);
+      return true;
+    }
+    setActionError('');
+    setPendingConfirm({ key, expiresAt: now + 15000 });
+    return false;
+  }
+
   async function handleSaveService(ev: FormEvent) {
     ev.preventDefault();
     if (!desktop) {
@@ -814,6 +856,11 @@ export function App() {
     if (!trimmed || !isValidWssUrl(trimmed)) {
       setActionError('请输入有效的 wss:// 服务器地址。');
       serviceInputRef.current?.focus();
+      return;
+    }
+    // A bound private alias can outlive a missing profile file. An independent
+    // directory may also be the suggested default without being bound to it.
+    if (!confirmDirectoryReset('save-service', trimmed, isPrivateServiceAlias(status.directory))) {
       return;
     }
     setBusy(true);
@@ -848,6 +895,9 @@ export function App() {
     }
     if (!hasStatus || statusStale) {
       setActionError('状态已过期，请稍后重试。');
+      return;
+    }
+    if (!confirmDirectoryReset('clear-service', '', isPrivateServiceAlias(status.directory))) {
       return;
     }
     setBusy(true);
@@ -966,6 +1016,10 @@ export function App() {
       directoryInputRef.current?.focus();
       return;
     }
+    const changing = Boolean(status.directory) && status.directory !== trimmed;
+    if (!confirmDirectoryReset('save-directory', trimmed, changing)) {
+      return;
+    }
     setBusy(true);
     setActionError('');
     try {
@@ -1017,6 +1071,10 @@ export function App() {
       setActionError(validationErr);
       return;
     }
+    const changing = Boolean(status.directory) && status.directory !== target;
+    if (!confirmDirectoryReset('set-directory', target, changing)) {
+      return;
+    }
     setBusy(true);
     setActionError('');
     try {
@@ -1052,6 +1110,9 @@ export function App() {
     }
     if (!hasStatus || statusStale) {
       setActionError('状态已过期，请稍后重试。');
+      return;
+    }
+    if (!confirmDirectoryReset('clear-directory', '', !!status.directory)) {
       return;
     }
     setBusy(true);
@@ -1093,6 +1154,9 @@ export function App() {
     }
     if (!hasStatus || statusStale) {
       setActionError('状态已过期，请稍后重试。');
+      return;
+    }
+    if (!confirmDirectoryReset('disable-identity', '', mustDisableDirectory)) {
       return;
     }
     setBusy(true);
@@ -1517,6 +1581,18 @@ export function App() {
                   onClick={() => void handleDismissResult()}
                 >
                   <X size={15} />
+                </button>
+              </div>
+            ) : null}
+
+            {pendingConfirm ? (
+              <div className="error-banner" role="alert" ref={confirmBannerRef}>
+                <div className="error-banner-text">
+                  <AlertCircle size={17} />
+                  <span>设备保留，免确认权限将重置，请再次点击确认。</span>
+                </div>
+                <button type="button" className="btn btn-tonal-sm" onClick={() => setPendingConfirm(null)}>
+                  取消
                 </button>
               </div>
             ) : null}
