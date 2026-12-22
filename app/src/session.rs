@@ -488,6 +488,11 @@ impl Session<'_> {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    // Surface the stop action before any pixels can leave this
+                    // machine, including while waiting for presentation feedback.
+                    if self.capture.is_some() && sharing.is_none() {
+                        sharing = Some(crate::native::sharing(&app, self.control));
+                    }
                     self.upload(now)?
                 } else if !self.present()? {
                     return Ok(());
@@ -519,9 +524,6 @@ impl Session<'_> {
                 // The viewer has presented the first frame and flushed its
                 // acknowledgement, or the host has received that acknowledgement.
                 if self.step == Step::Active {
-                    if self.options.host() && sharing.is_none() {
-                        sharing = Some(crate::native::sharing(&app, self.control));
-                    }
                     if let Some(local) = local_id.take() {
                         if self.record_stream(&app, stop, &local).is_err() {
                             self.status.lock().unwrap().message =

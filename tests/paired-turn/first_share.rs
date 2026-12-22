@@ -51,6 +51,7 @@ fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
     });
     assert_eq!(INPUTS.load(SeqCst), 0);
     assert_eq!(CAPTURES.load(SeqCst), 0);
+    assert!(!mock::native::SHARING.load(SeqCst));
     assert!(local.snapshot().message.is_empty());
     assert_eq!(remote.snapshot().message, "对方已结束会话");
 }
@@ -100,6 +101,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
     });
     empty(&host.snapshot(), &viewer.snapshot());
     assert_eq!(PRESENTED.load(SeqCst), 0);
+    assert!(mock::native::SHARING.load(SeqCst));
     HOLD_PRESENTATION.store(false, SeqCst);
     let connected = |h: &Status, v: &Status| {
         for (s, remote) in [(h, &vid), (v, &hid)] {

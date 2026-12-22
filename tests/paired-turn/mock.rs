@@ -161,8 +161,17 @@ impl Input {
 
 pub mod native {
     pub fn request_attention(_: &super::AppHandle) {}
-    pub fn sharing(_: &super::AppHandle, _: bool) -> Option<()> {
-        None
+    pub static SHARING: AtomicBool = AtomicBool::new(false);
+    pub struct Sharing;
+    pub fn sharing(_: &super::AppHandle, _: bool) -> Sharing {
+        assert_eq!(CAPTURES.load(SeqCst), 1);
+        assert!(!SHARING.swap(true, SeqCst));
+        Sharing
+    }
+    impl Drop for Sharing {
+        fn drop(&mut self) {
+            assert!(SHARING.swap(false, SeqCst));
+        }
     }
     use super::*;
     use crossbeam_channel::{bounded, Receiver, Sender};
