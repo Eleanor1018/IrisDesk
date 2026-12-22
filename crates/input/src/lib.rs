@@ -18,6 +18,19 @@ enum Control {
     Button(u8),
 }
 
+impl Control {
+    fn forwards_repeat(self) -> bool {
+        // X11 handles held keys on the server. Forward the viewer's repeat
+        // cadence on Mac and Windows, excluding locks and sided modifiers.
+        match self {
+            Self::Key { usb, .. } => {
+                cfg!(any(windows, target_os = "macos")) && !matches!(usb, 57 | 71 | 83 | 224..=231)
+            }
+            Self::Button(_) => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Event<'a> {
     Change(Control, bool),
@@ -139,6 +152,10 @@ impl Input {
     fn change(&mut self, control: Control, down: bool) -> Result<()> {
         let index = self.held.iter().position(|&item| item == control);
         if index.is_some() == down {
+            // Repeated downs share the original press's single pending up.
+            if down && control.forwards_repeat() {
+                return self.send(Event::Change(control, true));
+            }
             return Ok(());
         }
         self.send(Event::Change(control, down))?;
