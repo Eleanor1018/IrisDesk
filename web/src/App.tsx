@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Globe,
+  Info,
   Laptop,
   Monitor,
   Moon,
@@ -29,6 +30,7 @@ import {
   PREVIEW_ACTION_MESSAGE,
   approveConnection,
   dialPeer,
+  dismissResult,
   fetchStatus,
   findSavedPeerById,
   forgetDevice,
@@ -41,6 +43,7 @@ import {
   rememberDevice,
   renamePeer,
   setDirectory,
+  setHostMedia,
   setPeerAccess,
   setService,
   startSession,
@@ -77,6 +80,32 @@ import type { Preferences, ThemeMode } from './lib/storage';
 
 type TabKey = 'connect' | 'devices' | 'settings';
 type NetworkMode = 'public' | 'lan';
+
+const NETWORK_MODE_STORAGE_KEY = 'irisdesk.networkMode';
+
+function loadNetworkMode(): NetworkMode {
+  try {
+    return window.localStorage.getItem(NETWORK_MODE_STORAGE_KEY) === 'lan' ? 'lan' : 'public';
+  } catch {
+    return 'public';
+  }
+}
+
+function saveNetworkMode(mode: NetworkMode): void {
+  try {
+    window.localStorage.setItem(NETWORK_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function formatInviteRemaining(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const total = Math.ceil(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
 
 function isLanInvite(invite: string): boolean {
   return invite.startsWith('iris-lan-v1.');
@@ -142,7 +171,7 @@ export function App() {
   const [status, setStatus] = useState<Status>(INITIAL_IDLE_STATUS);
   const [hasStatus, setHasStatus] = useState(false);
   const [statusStale, setStatusStale] = useState(false);
-  const [networkMode, setNetworkMode] = useState<NetworkMode>('public');
+  const [networkMode, setNetworkMode] = useState<NetworkMode>(() => loadNetworkMode());
   const [explicitServer, setExplicitServer] = useState('');
   const [serviceInput, setServiceInput] = useState('');
   const [directoryInput, setDirectoryInput] = useState('');
@@ -178,6 +207,7 @@ export function App() {
   const appliedSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const lastSyncedDirectoryRef = useRef('');
+  const hostMediaErrorRef = useRef('');
   const shareCopyTimerRef = useRef<number | null>(null);
   const inviteInputRef = useRef<HTMLInputElement | null>(null);
   const serviceInputRef = useRef<HTMLInputElement | null>(null);
@@ -201,6 +231,29 @@ export function App() {
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
   }, [prefs.theme]);
+
+  useEffect(() => {
+    if (!desktop) return;
+    let active = true;
+    const syncHostMedia = async () => {
+      try {
+        await setHostMedia(prefs.quality, prefs.hardware);
+        if (!active || !hostMediaErrorRef.current) return;
+        const prevErr = hostMediaErrorRef.current;
+        hostMediaErrorRef.current = '';
+        setActionError((current) => (current === prevErr ? '' : current));
+      } catch (err) {
+        if (!active) return;
+        const msg = formatBackendError(err);
+        hostMediaErrorRef.current = msg;
+        setActionError(msg);
+      }
+    };
+    void syncHostMedia();
+    return () => {
+      active = false;
+    };
+  }, [desktop, prefs.quality, prefs.hardware]);
 
   const refreshStatus = useCallback(
     async (silent: boolean): Promise<Status | null> => {
@@ -363,6 +416,8 @@ export function App() {
   const isInlineHostActive = isInlineHostStarting || isInlineHostWaiting || startingShare;
   const showSessionPanel = isSessionActive && !isInlineHostStarting && !isInlineHostWaiting;
   const liveShareInvite = isInlineHostWaiting && !statusStale ? status.invite.trim() : '';
+  const shareInviteRemaining =
+    isInlineHostWaiting && !statusStale ? formatInviteRemaining(status.inviteRemainingSecs) : '';
   const shareCopied = Boolean(liveShareInvite) && copiedShareInvite === liveShareInvite;
   const canMutateDesktop = desktop && hasStatus && !statusStale;
 
@@ -391,6 +446,29 @@ export function App() {
       if (mountedRef.current) setBusy(false);
     }
   }, [desktop, refreshStatus]);
+
+  const handleDismissResult = useCallback(async () => {
+    if (!desktop) {
+      setActionError(PREVIEW_ACTION_MESSAGE);
+      return;
+    }
+    if (isSessionActive) {
+      return;
+    }
+    if (status.phase !== 'error' && !status.message.trim()) {
+      return;
+    }
+    setBusy(true);
+    setActionError('');
+    try {
+      await dismissResult(status.message);
+      await refreshStatus(false);
+    } catch (err) {
+      setActionError(formatBackendError(err));
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  }, [desktop, isSessionActive, refreshStatus, status.message, status.phase]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -433,7 +511,7 @@ export function App() {
     }
     const invite = viewerInvite.trim();
     if (!invite) {
-      setActionError('请输入邀请码。');
+      setActionError('请输入共享码。');
       inviteInputRef.current?.focus();
       return;
     }
@@ -442,7 +520,7 @@ export function App() {
       server = '';
     } else if (isWanInvite(invite)) {
       if (!activePublicServer || !isValidWssUrl(activePublicServer)) {
-        setActionError('公网邀请码需要先配置公网服务。');
+        setActionError('公网共享码需要先配置公网服务。');
         return;
       }
       server = activePublicServer;
@@ -707,12 +785,14 @@ export function App() {
   }
 
   function handleSelectPeer(peer: SavedPeer) {
-    setSelectedPeerId(peer.id);
-    const peerEndpoint = peer.endpoint.trim();
-    if (peerEndpoint && isValidWssUrl(peerEndpoint)) {
-      setExplicitServer(peerEndpoint === status.defaultServer.trim() ? '' : peerEndpoint);
-      setNetworkMode('public');
+    if (canDialPeer(peer)) {
+      void handleDialPeer(peer);
+      return;
     }
+    if (desktop && isPeerOnline(peer)) {
+      return;
+    }
+    setSelectedPeerId(peer.id);
     setActionError('');
     setTab('connect');
     window.setTimeout(() => {
@@ -1266,13 +1346,24 @@ export function App() {
       ? approvalDraft.clipboard
       : false;
   const backendErrorText =
-    status.phase === 'error' ? formatBackendError(status.message || '连接已中断。') : '';
+    hasStatus && !statusStale && status.phase === 'error'
+      ? formatBackendError(status.message.trim() || '连接已中断。')
+      : '';
+  const idleNoticeText =
+    hasStatus && !statusStale && status.phase === 'idle' && status.message.trim()
+      ? formatBackendError(status.message.trim())
+      : '';
   const serviceErrorText =
     hasStatus && !statusStale && status.serviceError
       ? formatBackendError(status.serviceError)
       : '';
-  const bannerMessage = backendErrorText || actionError || pollError;
-  const showServiceErrorBanner = Boolean(serviceErrorText) && serviceErrorText !== bannerMessage;
+  const localErrorText = actionError || pollError;
+  const bannerMessage = localErrorText || backendErrorText;
+  const showIdleNotice = !bannerMessage && Boolean(idleNoticeText);
+  const showServiceErrorBanner =
+    Boolean(serviceErrorText) &&
+    serviceErrorText !== bannerMessage &&
+    serviceErrorText !== (showIdleNotice ? idleNoticeText : '');
   const resolvedDark = resolveTheme(prefs.theme) === 'dark';
   const compactPhaseLabel =
     isSessionActive && status.reconnecting ? '重连中' : COMPACT_PHASE[status.phase];
@@ -1325,7 +1416,7 @@ export function App() {
           </nav>
 
           <div className="topbar-end">
-            {status.phase !== 'idle' ? (
+            {isSessionActive ? (
               <div className="live-chip">
                 <button
                   type="button"
@@ -1365,28 +1456,68 @@ export function App() {
                   <AlertCircle size={17} />
                   <span>{bannerMessage}</span>
                 </div>
-                {status.phase === 'error' ? (
-                  <button
-                    type="button"
-                    className="btn btn-text-danger"
-                    disabled={!desktop || busy}
-                    onClick={() => void handleStop()}
-                  >
-                    停止
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="icon-btn-sm"
-                    aria-label="关闭提示"
-                    onClick={() => {
+                <button
+                  type="button"
+                  className="icon-btn-sm"
+                  disabled={!localErrorText && (!desktop || busy)}
+                  aria-label="关闭提示"
+                  onClick={() => {
+                    if (localErrorText) {
                       setActionError('');
                       setPollError('');
-                    }}
-                  >
-                    <X size={15} />
-                  </button>
-                )}
+                      return;
+                    }
+                    void handleDismissResult();
+                  }}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            ) : null}
+
+            {showIdleNotice ? (
+              <div
+                className="status-banner"
+                role="status"
+                aria-live="polite"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '10px 14px',
+                  borderRadius: 14,
+                  fontSize: 13,
+                  lineHeight: 1.45,
+                  border: resolvedDark
+                    ? '1px solid rgba(255, 255, 255, 0.14)'
+                    : '1px solid rgba(15, 23, 42, 0.12)',
+                  background: resolvedDark
+                    ? 'rgba(255, 255, 255, 0.07)'
+                    : 'rgba(15, 23, 42, 0.04)',
+                  color: 'inherit',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    minWidth: 0,
+                  }}
+                >
+                  <Info size={17} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.78 }} />
+                  <span>{idleNoticeText}</span>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn-sm"
+                  disabled={!desktop || busy}
+                  aria-label="关闭提示"
+                  onClick={() => void handleDismissResult()}
+                >
+                  <X size={15} />
+                </button>
               </div>
             ) : null}
 
@@ -1431,6 +1562,7 @@ export function App() {
                         }
                         onClick={() => {
                           setNetworkMode('public');
+                          saveNetworkMode('public');
                           setActionError('');
                         }}
                       >
@@ -1447,6 +1579,7 @@ export function App() {
                         }
                         onClick={() => {
                           setNetworkMode('lan');
+                          saveNetworkMode('lan');
                           setActionError('');
                         }}
                       >
@@ -1538,7 +1671,7 @@ export function App() {
                           ) : null}
 
                           <label htmlFor="viewer-invite-input" className="field-caption">
-                            邀请码
+                            共享码
                           </label>
                           <div className="invite-field">
                             <input
@@ -1549,7 +1682,7 @@ export function App() {
                               value={viewerInvite}
                               disabled={leftCardDisabled}
                               onChange={(ev) => setViewerInvite(ev.target.value)}
-                              placeholder="输入或粘贴邀请码"
+                              placeholder="输入或粘贴共享码"
                               autoComplete="off"
                               spellCheck={false}
                             />
@@ -1557,7 +1690,7 @@ export function App() {
                               type="button"
                               className="icon-btn-sm"
                               disabled={leftCardDisabled}
-                              aria-label={viewerInviteShown ? '隐藏邀请码' : '显示邀请码'}
+                              aria-label={viewerInviteShown ? '隐藏共享码' : '显示共享码'}
                               onClick={() => setViewerInviteShown((shown) => !shown)}
                             >
                               {viewerInviteShown ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -1566,7 +1699,7 @@ export function App() {
                               type="button"
                               className="icon-btn-sm"
                               disabled={leftCardDisabled}
-                              aria-label="粘贴邀请码"
+                              aria-label="粘贴共享码"
                               onClick={() => void handlePasteInvite()}
                             >
                               <ClipboardPaste size={16} />
@@ -1706,7 +1839,13 @@ export function App() {
                                     statusStale ? 'status-dot is-warn' : 'status-dot is-pulse'
                                   }
                                 />
-                                <span>{statusStale ? '等待状态同步' : '等待对方连接'}</span>
+                                <span>
+                                  {statusStale
+                                    ? '等待状态同步'
+                                    : shareInviteRemaining
+                                      ? `等待对方连接 · 剩余 ${shareInviteRemaining}`
+                                      : '等待对方连接'}
+                                </span>
                               </div>
                             </div>
                           </div>
