@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { useDesktopSettings } from './lib/useDesktopSettings';
 import {
   AlertCircle,
   Check,
@@ -194,6 +195,11 @@ export function App() {
   const [confirmDeleteKey, setConfirmDeleteKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
+  const { desktopSettings, changingSetting, changeDesktopSetting } = useDesktopSettings(
+    desktop && tab === 'settings',
+    status.phase === 'streaming' && status.role === 'host',
+    setActionError,
+  );
   const [pollError, setPollError] = useState('');
   const [approvalError, setApprovalError] = useState('');
   const [approvalDraft, setApprovalDraft] = useState<{
@@ -475,17 +481,6 @@ export function App() {
       if (mountedRef.current) setBusy(false);
     }
   }, [desktop, isSessionActive, refreshStatus, status.message, status.phase]);
-
-  useEffect(() => {
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'F12' && !ev.repeat && desktop && status.phase !== 'idle') {
-        ev.preventDefault();
-        void handleStop();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [desktop, handleStop, status.phase]);
 
   function openServiceSettings() {
     setActionError('');
@@ -1209,6 +1204,7 @@ export function App() {
       }
       await dialPeer({
         peerId: freshPeer.id,
+        clipboard: viewerClipboard,
         quality: prefs.quality,
         hardware: prefs.hardware,
         relay: prefs.relay,
@@ -1783,18 +1779,39 @@ export function App() {
                           </div>
                         </div>
 
-                        <button
-                          type="submit"
-                          className="btn btn-filled btn-block"
-                          disabled={
-                            !canMutateDesktop ||
-                            leftCardDisabled ||
-                            !viewerInvite.trim() ||
-                            selectedPeerMissing
-                          }
-                        >
-                          连接
-                        </button>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 12,
+                            }}
+                          >
+                            <span className="setting-label" style={{ fontSize: 13 }}>
+                              同步剪贴板
+                            </span>
+                            <Switch
+                              checked={viewerClipboard}
+                              disabled={busy || leftCardDisabled}
+                              ariaLabel="同步剪贴板"
+                              onChange={setViewerClipboard}
+                            />
+                          </div>
+
+                          <button
+                            type="submit"
+                            className="btn btn-filled btn-block"
+                            disabled={
+                              !canMutateDesktop ||
+                              leftCardDisabled ||
+                              !viewerInvite.trim() ||
+                              selectedPeerMissing
+                            }
+                          >
+                            连接
+                          </button>
+                        </div>
                       </div>
 
                       {recentPeers.length > 0 ? (
@@ -2464,6 +2481,71 @@ export function App() {
                   </div>
                 </section>
 
+                {desktop && desktopSettings && (
+                  <section className="panel-card settings-list">
+                    <div className="setting-row">
+                      <span className="setting-label">
+                        {typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent)
+                          ? '关闭窗口后留在菜单栏'
+                          : '关闭窗口后留在托盘'}
+                      </span>
+                      <Switch
+                        checked={desktopSettings.background}
+                        disabled={changingSetting || !desktopSettings.trayAvailable}
+                        ariaLabel={
+                          typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent)
+                            ? '关闭窗口后留在菜单栏'
+                            : '关闭窗口后留在托盘'
+                        }
+                        onChange={(enabled) => void changeDesktopSetting('background', enabled)}
+                      />
+                    </div>
+                    <div className="setting-row">
+                      <span className="setting-label">登录时自动启动</span>
+                      <Switch
+                        checked={desktopSettings.autostart === true}
+                        disabled={changingSetting || desktopSettings.autostart == null}
+                        ariaLabel="登录时自动启动"
+                        onChange={(enabled) => void changeDesktopSetting('autostart', enabled)}
+                      />
+                    </div>
+                    <div className="setting-row">
+                      <span className="setting-label">连接请求系统通知</span>
+                      <Switch
+                        checked={desktopSettings.notifications}
+                        disabled={changingSetting}
+                        ariaLabel="连接请求系统通知"
+                        onChange={(enabled) => void changeDesktopSetting('notifications', enabled)}
+                      />
+                    </div>
+                    <div className="setting-row">
+                      {desktopSettings.awakeFailed ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, gap: '2px' }}>
+                          <span className="setting-label">屏幕共享时防止休眠</span>
+                          <span
+                            role="alert"
+                            style={{
+                              fontSize: '0.75rem',
+                              lineHeight: 1.4,
+                              color: 'var(--md-sys-color-error, var(--error, var(--danger, #d93025)))',
+                            }}
+                          >
+                            未能阻止系统休眠
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="setting-label">屏幕共享时防止休眠</span>
+                      )}
+                      <Switch
+                        checked={desktopSettings.keepAwake}
+                        disabled={changingSetting}
+                        ariaLabel="屏幕共享时防止休眠"
+                        onChange={(enabled) => void changeDesktopSetting('keepAwake', enabled)}
+                      />
+                    </div>
+                  </section>
+                )}
+
                 <section className="panel-card settings-list">
                   <div className="setting-row">
                     <span className="setting-label">画质</span>
@@ -2496,15 +2578,6 @@ export function App() {
                       checked={prefs.pixelPerfect}
                       ariaLabel="像素对齐"
                       onChange={(pixelPerfect) => updatePrefs({ pixelPerfect })}
-                    />
-                  </div>
-                  <div className="setting-row">
-                    <span className="setting-label">请求剪贴板</span>
-                    <Switch
-                      checked={viewerClipboard}
-                      disabled={busy}
-                      ariaLabel="请求剪贴板"
-                      onChange={setViewerClipboard}
                     />
                   </div>
                   <div className="setting-row">
@@ -2626,6 +2699,7 @@ export function App() {
           savedPeerName={approvalSavedPeer ? approvalSavedPeer.name : ''}
           viewOnly={status.viewOnly}
           approvalId={status.approvalId}
+          remainingSecs={status.approvalRemainingSecs}
           checkCode={status.checkCode}
           clipboardRequested={status.clipboardRequested}
           allowControl={approvalControl}

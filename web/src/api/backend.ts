@@ -35,6 +35,7 @@ export interface SavedPeer {
 export interface Status {
   phase: Phase;
   approvalId: string;
+  approvalRemainingSecs: number;
   clipboardRequested: boolean;
   role: Role;
   server: string;
@@ -66,6 +67,7 @@ export interface Status {
 }
 
 export interface DialPeerOptions {
+  clipboard: boolean;
   peerId: string;
   quality: QualityMode;
   hardware: boolean;
@@ -91,6 +93,7 @@ export interface StartOptions {
 export const INITIAL_IDLE_STATUS: Status = {
   phase: 'idle',
   approvalId: '',
+  approvalRemainingSecs: 0,
   clipboardRequested: false,
   role: null,
   server: '',
@@ -287,6 +290,10 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     phase,
     role,
     approvalId: typeof raw.approvalId === 'string' ? raw.approvalId : '',
+    approvalRemainingSecs:
+      typeof raw.approvalRemainingSecs === 'number' && Number.isFinite(raw.approvalRemainingSecs)
+        ? Math.max(0, Math.ceil(raw.approvalRemainingSecs))
+        : 0,
     clipboardRequested: raw.clipboardRequested === true,
     server: typeof raw.server === 'string' ? raw.server : '',
     defaultServer,
@@ -445,6 +452,7 @@ export async function dialPeer(options: DialPeerOptions): Promise<void> {
     hardware: options.hardware === true,
     relay: options.relay === true,
     pixelPerfect: options.pixelPerfect === true,
+    clipboard: options.clipboard === true,
   });
 }
 
@@ -467,4 +475,22 @@ export async function setHostMedia(quality: QualityMode, hardware: boolean): Pro
     quality: mode,
     hardware: hardware === true,
   });
+}
+
+export type DesktopSetting = 'background' | 'autostart' | 'notifications' | 'keepAwake';
+
+export type DesktopSettings = Record<Exclude<DesktopSetting, 'autostart'>, boolean> & {
+  autostart: boolean | null;
+  trayAvailable: boolean;
+  awakeFailed: boolean;
+};
+
+export function getDesktopSettings(): Promise<DesktopSettings> {
+  assertDesktop();
+  return invoke<DesktopSettings>('desktop_settings');
+}
+
+export function setDesktopSetting(key: DesktopSetting, enabled: boolean): Promise<DesktopSettings> {
+  assertDesktop();
+  return invoke<DesktopSettings>('set_desktop_setting', { key, enabled });
 }

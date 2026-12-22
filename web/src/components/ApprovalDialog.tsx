@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { AlertCircle, BookmarkCheck, Eye, ShieldCheck } from 'lucide-react';
+import { AlertCircle, BookmarkCheck, Clock, Eye, ShieldCheck } from 'lucide-react';
 import { formatShortPeerId, isValidPeerId } from '../api/backend';
 import { Switch } from './UiParts';
 
@@ -10,6 +10,24 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
     (el) => !el.hasAttribute('disabled') && el.getAttribute('aria-hidden') !== 'true',
   );
+}
+
+function formatCountdown(secs: number): string {
+  const minutes = Math.floor(secs / 60);
+  const seconds = secs % 60;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
+function formatCountdownAriaLabel(secs: number): string {
+  const minutes = Math.floor(secs / 60);
+  const seconds = secs % 60;
+  if (minutes > 0 && seconds > 0) {
+    return `剩余时间 ${minutes} 分 ${seconds} 秒`;
+  }
+  if (minutes > 0) {
+    return `剩余时间 ${minutes} 分钟`;
+  }
+  return `剩余时间 ${seconds} 秒`;
 }
 
 interface ApprovalDialogProps {
@@ -28,6 +46,7 @@ interface ApprovalDialogProps {
   onReject: () => void;
   busy: boolean;
   stale: boolean;
+  remainingSecs: number;
   error: string;
 }
 
@@ -47,6 +66,7 @@ export function ApprovalDialog({
   onReject,
   busy,
   stale,
+  remainingSecs,
   error,
 }: ApprovalDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -126,7 +146,14 @@ export function ApprovalDialog({
   const verifiedPeerId = isValidPeerId(peerId) ? peerId : '';
   const verifiedSavedName = verifiedPeerId ? savedPeerName.trim() : '';
   const canApprove =
-    !busy && !stale && approvalId.trim().length > 0 && trimmedCheckCode.length > 0;
+    !busy && !stale && remainingSecs > 0 && approvalId.trim().length > 0 && trimmedCheckCode.length > 0;
+  const normalizedRemainingSecs =
+    Number.isFinite(remainingSecs) && remainingSecs > 0 ? Math.ceil(remainingSecs) : 0;
+  const showCountdown = !stale && normalizedRemainingSecs > 0;
+  const countdownText = showCountdown ? formatCountdown(normalizedRemainingSecs) : '';
+  const countdownAriaLabel = showCountdown
+    ? formatCountdownAriaLabel(normalizedRemainingSecs)
+    : '';
 
   return (
     <div className="modal-scrim" role="presentation">
@@ -142,9 +169,37 @@ export function ApprovalDialog({
           <div className="icon-badge is-primary">
             <ShieldCheck size={22} />
           </div>
-          <h2 id="approval-dialog-title" className="modal-title">
-            连接请求
-          </h2>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flex: '1 1 auto',
+              alignSelf: 'stretch',
+              minWidth: 0,
+            }}
+          >
+            <h2 id="approval-dialog-title" className="modal-title">
+              连接请求
+            </h2>
+            {showCountdown ? (
+              <span
+                className="peer-alias-pill"
+                role="timer"
+                aria-live="off"
+                aria-label={countdownAriaLabel}
+                style={{
+                  flexShrink: 0,
+                  whiteSpace: 'nowrap',
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                <Clock size={13} aria-hidden="true" style={{ flexShrink: 0 }} />
+                <span aria-hidden="true">{countdownText}</span>
+              </span>
+            ) : null}
+          </div>
         </div>
 
         <div className="peer-callout">
