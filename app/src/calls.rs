@@ -180,6 +180,7 @@ pub fn dial_peer(
     hardware: bool,
     relay: bool,
     pixel_perfect: bool,
+    clipboard: Option<bool>,
 ) -> Result<(), String> {
     let route = app.state::<Hub>().route(&peer_id)?;
     let options = Options {
@@ -192,7 +193,7 @@ pub fn dial_peer(
         hardware,
         relay,
         pixel_perfect,
-        clipboard: false,
+        clipboard: clipboard.unwrap_or_default(),
     };
     let id = format!(
         "{:032x}{:032x}",
@@ -398,6 +399,7 @@ pub struct Call {
     rx: Receiver<Letter>,
     pending_dial: Option<Letter>,
     pub access: Access,
+    pub peer_accepts_clipboard: bool,
     offer: Option<String>,
     next: Instant,
 }
@@ -422,17 +424,20 @@ impl Call {
                 rx,
                 pending_dial: None,
                 access,
+                peer_accepts_clipboard: false,
                 offer: None,
                 next: Instant::now(),
             },
         )
     }
 
-    fn send(&self, note: Note) -> bool {
-        self.send_with(note, Hints::default())
+    // Resume can re-establish a screen, but clipboard consent belongs to
+    // the first connection only. Never extend unattended access to copies.
+    pub fn accepts_clipboard(&self) -> bool {
+        self.access == Access::Ask && self.recovery.first_dial.is_some()
     }
 
-    fn send_with(&self, note: Note, hints: Hints) -> bool {
+    fn send(&self, note: Note, hints: Hints) -> bool {
         self.route.sender.send(
             &self.route.peer,
             Letter {
@@ -471,7 +476,13 @@ impl Call {
             self.next = Instant::now();
         }
         if let Some(invite) = self.offer.as_ref().filter(|_| Instant::now() >= self.next) {
-            self.send(Note::Offer(invite.clone()));
+            self.send(
+                Note::Offer(invite.clone()),
+                Hints {
+                    supports_clipboard: self.accepts_clipboard(),
+                    ..Hints::default()
+                },
+            );
             self.next = Instant::now() + Duration::from_secs(2);
         }
     }
@@ -522,11 +533,11 @@ impl Call {
                 // While offline nothing is queued. Notice mutual presence
                 // without spending a full redial interval.
                 dial = Instant::now()
-                    + if self.send_with(
+                    + if self.send(
                         Note::Dial,
                         Hints {
                             smooth: !options.text(),
-                            ended: None,
+                            ..Hints::default()
                         },
                     ) {
                         // Keep the login on this session thread. Only a matching
@@ -568,6 +579,10 @@ impl Call {
                     Note::Busy => return Err("设备忙，请稍后再试".into()),
                     Note::Dial if options.host() => return Ok(None),
                     Note::Offer(invite) if !options.host() => {
+                        // Pre-capability hosts reject the entire call if the media
+                        // request contains clipboard=true, even for a known peer.
+                        self.peer_accepts_clipboard =
+                            msg.hints.supports_clipboard && self.recovery.first_dial.is_some();
                         options.invite = invite;
                         options.validate()?;
                         return Ok(login);
@@ -640,7 +655,7 @@ impl Call {
 }
 impl Drop for Call {
     fn drop(&mut self) {
-        self.send_with(
+        self.send(
             Note::End,
             Hints {
                 ended: self.end_reason,

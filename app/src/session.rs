@@ -135,7 +135,7 @@ struct Session<'a> {
 
 pub fn run(
     app: tauri::AppHandle,
-    options: Options,
+    mut options: Options,
     status: Shared,
     stop: Arc<AtomicBool>,
     commands: Receiver<Approval>,
@@ -146,12 +146,21 @@ pub fn run(
     if let Some(c) = call.as_ref() {
         c.check_key(identity.as_ref())?;
     }
+    let portal = Capture::portal_required();
+    let mut clipboard_warning = "";
+    if !options.host()
+        && options.clipboard
+        && (portal || call.as_ref().is_some_and(|c| !c.peer_accepts_clipboard))
+    {
+        options.clipboard = false;
+        clipboard_warning = "本次连接未开启剪贴板同步";
+    }
     let local_id = identity.as_ref().map(|key| key.id());
     let transport = Transport::open(&options, status.clone(), &stop, identity, login)?;
     let now = Instant::now();
     let mut session = Session {
         call,
-        portal: options.host() && Capture::portal_required(),
+        portal: options.host() && portal,
         network_lost: false,
         report_end: false,
         remote_end: None,
@@ -169,7 +178,7 @@ pub fn run(
         control: false,
         remote_mac: false,
         share_clipboard: false,
-        clipboard_warning: "",
+        clipboard_warning,
         last_seen: now,
         deadline: now,
         refresh: None,
@@ -318,6 +327,8 @@ impl Session<'_> {
         commands: Receiver<Approval>,
         mut local_id: Option<String>,
     ) -> Result<(), String> {
+        // Scope the system activity guard to the currently presented stream.
+        let mut sharing = None;
         let mut clipboard_at = Instant::now();
         let mut stats_at = Instant::now();
         let mut heartbeat = Instant::now();
@@ -488,9 +499,7 @@ impl Session<'_> {
                     heartbeat = now + HEARTBEAT;
                 }
                 if self.step == Step::Active && now >= clipboard_at {
-                    if let Some(text) = self.clipboard.as_mut().and_then(Clipboard::poll) {
-                        self.transport.send(Message::Clipboard(text))?
-                    }
+                    self.poll_clipboard()?;
                     clipboard_at = now + Duration::from_millis(450);
                 }
                 if now.duration_since(stats_at) >= HEARTBEAT {
@@ -510,6 +519,9 @@ impl Session<'_> {
                 // The viewer has presented the first frame and flushed its
                 // acknowledgement, or the host has received that acknowledgement.
                 if self.step == Step::Active {
+                    if self.options.host() && sharing.is_none() {
+                        sharing = Some(crate::native::sharing(&app, self.control));
+                    }
                     if let Some(local) = local_id.take() {
                         if self.record_stream(&app, stop, &local).is_err() {
                             self.status.lock().unwrap().message =
@@ -556,8 +568,29 @@ impl Session<'_> {
         self.start_capture()
     }
 
+    fn poll_clipboard(&mut self) -> Result<(), String> {
+        let Some(clipboard) = &mut self.clipboard else {
+            return Ok(());
+        };
+        let warning = match clipboard.poll() {
+            Ok(None) => return Ok(()),
+            Ok(Some(message)) => {
+                self.transport.send(message)?;
+                ""
+            }
+            Err(warning) => warning,
+        };
+        // A successful outbound copy must not erase an inbound write error.
+        let mut status = self.status.lock().unwrap();
+        if !warning.is_empty() || status.clipboard_warning == self.clipboard_warning {
+            status.clipboard_warning = warning.into();
+        }
+        self.clipboard_warning = warning;
+        Ok(())
+    }
+
     fn open_clipboard(&mut self) {
-        match Clipboard::new() {
+        match Clipboard::new(self.call.is_some()) {
             Ok(clipboard) => self.clipboard = Some(clipboard),
             Err(_) => self.clipboard_warning = "无法访问本机剪贴板，本次连接未开启同步",
         }
@@ -611,22 +644,20 @@ impl Session<'_> {
                     .to_owned();
                 self.status.lock().unwrap().peer_id = id.clone();
                 if let Some(call) = &self.call {
-                    if clipboard
-                        || id.is_empty()
-                        || id != self.options.expected_peer
-                        || check >= 1_000_000
-                    {
+                    if id.is_empty() || id != self.options.expected_peer || check >= 1_000_000 {
                         return Err(UNEXPECTED.into());
                     }
                     call.check_access(app)?;
+                    self.share_clipboard &= call.accepts_clipboard();
                     if let Some(approval) = automatic_approval(call.access, self.portal) {
                         return self.approve(approval);
                     }
                 }
-                self.status
-                    .lock()
-                    .unwrap()
-                    .request(self.share_clipboard, check)?;
+                {
+                    let mut status = self.status.lock().unwrap();
+                    status.request(self.share_clipboard, check)?;
+                    status.approval_expires = Some(self.deadline);
+                }
                 crate::native::request_attention(app);
             }
             Message::Grant {
@@ -650,6 +681,8 @@ impl Session<'_> {
                 self.share_clipboard = clipboard;
                 if clipboard {
                     self.open_clipboard();
+                } else if self.options.clipboard {
+                    self.clipboard_warning = "对方未开启本次剪贴板同步";
                 }
                 self.view = Some(View::new(app.clone(), self.options.pixel_perfect));
                 self.transport.peer.accept_frames(&self.transport.remote);
@@ -683,7 +716,7 @@ impl Session<'_> {
                 // later local copy. Unsolicited messages remain invalid.
                 if let Some(clipboard) = &mut self.clipboard {
                     let warning = if clipboard.apply(&text).is_ok() {
-                        ""
+                        self.clipboard_warning
                     } else {
                         "本次剪贴板同步失败"
                     };
