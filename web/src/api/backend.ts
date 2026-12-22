@@ -48,6 +48,8 @@ export interface Status {
   reconnecting: boolean;
   viewOnly: boolean;
   invite: string;
+  inviteRemainingSecs: number;
+  clipboardWarning: string;
   peer: string;
   peerId: string;
   message: string;
@@ -102,6 +104,8 @@ export const INITIAL_IDLE_STATUS: Status = {
   reconnecting: false,
   viewOnly: false,
   invite: '',
+  inviteRemainingSecs: 0,
+  clipboardWarning: '',
   peer: '',
   peerId: '',
   message: '',
@@ -295,6 +299,13 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     reconnecting: raw.reconnecting === true,
     viewOnly: raw.viewOnly === true,
     invite: typeof raw.invite === 'string' ? raw.invite : '',
+    inviteRemainingSecs:
+      typeof raw.inviteRemainingSecs === 'number' &&
+      Number.isFinite(raw.inviteRemainingSecs) &&
+      raw.inviteRemainingSecs > 0
+        ? Math.floor(raw.inviteRemainingSecs)
+        : 0,
+    clipboardWarning: typeof raw.clipboardWarning === 'string' ? raw.clipboardWarning.trim() : '',
     peer: typeof raw.peer === 'string' ? raw.peer : '',
     peerId,
     message: typeof raw.message === 'string' ? raw.message : '',
@@ -442,4 +453,18 @@ export async function setPeerAccess(peerId: string, access: PeerAccess): Promise
   if (!isValidPeerId(peerId)) throw new Error('设备 ID 无效。');
   if (!VALID_PEER_ACCESS.has(access)) throw new Error('访问权限无效。');
   await invoke<void>('set_access', { peerId, access });
+}
+
+export async function dismissResult(message: string): Promise<void> {
+  assertDesktop();
+  await invoke<void>('dismiss_result', { message });
+}
+
+export async function setHostMedia(quality: QualityMode, hardware: boolean): Promise<void> {
+  assertDesktop();
+  const mode: QualityMode = quality === 'smooth' ? 'smooth' : 'text';
+  await invoke<void>('set_host_media', {
+    quality: mode,
+    hardware: hardware === true,
+  });
 }

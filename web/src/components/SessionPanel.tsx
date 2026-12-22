@@ -91,17 +91,26 @@ export function SessionPanel({
   const canPin = isStreaming && peerId.length > 0;
   const effectiveControlGranted = isViewOnlyHost ? false : status.controlGranted;
   const effectiveClipboardGranted = isViewOnlyHost ? false : status.clipboardGranted;
-  const rawMessage = status.message.trim();
-  const maskedMessage =
-    invite.length >= 4 && rawMessage.includes(invite)
-      ? rawMessage.split(invite).join('***')
-      : rawMessage;
-  const safeStatusMessage = sanitizePrivateAlias(maskedMessage);
-  const showViewOnlyNote =
-    isViewOnlyHost &&
+  const sanitizeSessionText = (value: string): string => {
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    const masked =
+      invite.length >= 4 && trimmed.includes(invite)
+        ? trimmed.split(invite).join('***')
+        : trimmed;
+    return sanitizePrivateAlias(masked);
+  };
+  const safeStatusMessage = sanitizeSessionText(status.message);
+  const safeClipboardWarning = sanitizeSessionText(status.clipboardWarning);
+  const sessionTitle = isReconnecting ? '正在重连' : PHASE_LABELS[status.phase];
+  const hasMeaningfulStatusMessage =
     safeStatusMessage.length > 0 &&
-    (status.phase === 'connecting' ||
-      (status.phase === 'starting' && safeStatusMessage !== PHASE_LABELS[status.phase]));
+    safeStatusMessage !== PHASE_LABELS[status.phase] &&
+    safeStatusMessage !== sessionTitle;
+  const showStatusNote =
+    hasMeaningfulStatusMessage &&
+    (status.phase === 'connecting' || (isViewOnlyHost && status.phase === 'starting'));
+  const showClipboardWarning = isStreaming && safeClipboardWarning.length > 0;
   const hasPeerInfo = status.peer.trim().length > 0 || peerId.length > 0;
   const showInvitePanel =
     invite.length > 0 &&
@@ -298,10 +307,17 @@ export function SessionPanel({
         </button>
       </div>
 
-      {showViewOnlyNote ? (
+      {showStatusNote ? (
         <div className="session-note" role="status">
           <Monitor size={15} />
           <span>{safeStatusMessage}</span>
+        </div>
+      ) : null}
+
+      {showClipboardWarning ? (
+        <div className="session-note" role="status">
+          <Clipboard size={15} />
+          <span>{safeClipboardWarning}</span>
         </div>
       ) : null}
 
@@ -414,7 +430,7 @@ export function SessionPanel({
       {showInvitePanel ? (
         <div className="invite-panel">
           <div className="invite-panel-top">
-            <span className="field-caption">邀请码</span>
+            <span className="field-caption">共享码</span>
             <div className="invite-actions">
               <button
                 type="button"
