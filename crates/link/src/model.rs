@@ -156,6 +156,9 @@ pub struct Status {
     pub reconnecting: bool,
     pub view_only: bool,
     pub approval_id: String,
+    #[serde(skip)]
+    pub approval_expires: Option<Instant>,
+    pub approval_remaining_secs: u64,
     pub clipboard_requested: bool,
     pub phase: Phase,
     pub role: Option<Role>,
@@ -177,25 +180,32 @@ pub struct Status {
 }
 pub type Shared = Arc<Mutex<Status>>;
 
+fn seconds_left(expires: Instant, now: Instant) -> u64 {
+    let remaining = expires.saturating_duration_since(now);
+    remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
+}
+
 impl Status {
     pub(crate) fn wait_for_invite(&mut self, invite: String, expires: Instant) {
         self.set(Phase::Waiting, "等待对方使用共享码");
         self.invite = invite;
         self.invite_expires = Some(expires);
-        self.refresh_invite();
+        self.refresh_deadlines();
     }
 
-    /// Refresh the outgoing snapshot even while the LAN listener is blocking.
-    pub fn refresh_invite(&mut self) {
-        self.refresh_invite_at(Instant::now());
+    /// Refresh the outgoing snapshot even while a listener or an OS prompt is blocking.
+    pub fn refresh_deadlines(&mut self) {
+        let now = Instant::now();
+        self.refresh_invite_at(now);
+        self.approval_remaining_secs = self
+            .approval_expires
+            .map_or(0, |expires| seconds_left(expires, now));
     }
 
     fn refresh_invite_at(&mut self, now: Instant) {
         if let Some(expires) = self.invite_expires {
-            let remaining = expires.saturating_duration_since(now);
-            self.invite_remaining_secs =
-                remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-            if remaining.is_zero() {
+            self.invite_remaining_secs = seconds_left(expires, now);
+            if self.invite_remaining_secs == 0 {
                 self.set(Phase::Error, iris_wan::EXPIRED);
             }
         }
@@ -226,6 +236,9 @@ impl Status {
             && !self.check_code.is_empty()
             && !id.is_empty()
             && id == self.approval_id
+            && self
+                .approval_expires
+                .is_none_or(|until| Instant::now() < until)
             && !(self.view_only && (control || clipboard))
             && (!clipboard || self.clipboard_requested)
     }
@@ -246,6 +259,8 @@ impl Status {
         }
         if phase != Phase::Approval {
             self.approval_id.clear();
+            self.approval_expires = None;
+            self.approval_remaining_secs = 0;
             self.clipboard_requested = false;
         }
         self.phase = phase;
@@ -260,6 +275,25 @@ pub struct Approval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_and_countdown_use_the_same_monotonic_deadline() {
+        use std::time::Duration;
+        let mut status = Status::default();
+        status.request(false, 123456).unwrap();
+        let id = status.approval_id.clone();
+        let now = Instant::now();
+        assert_eq!(seconds_left(now + Duration::from_millis(1250), now), 2);
+        status.approval_expires = Some(now + Duration::from_secs(100));
+        status.refresh_deadlines();
+        assert!(status.approval_remaining_secs > 0 && status.permit(&id, false, false));
+        status.approval_expires = Some(now);
+        status.refresh_deadlines();
+        assert_eq!(status.approval_remaining_secs, 0);
+        assert!(!status.permit(&id, false, false));
+        status.set(Phase::Connecting, "");
+        assert!(status.approval_expires.is_none());
+    }
 
     #[test]
     fn invitation_countdown_rounds_up_and_stops_at_deadline() {

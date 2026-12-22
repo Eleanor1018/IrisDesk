@@ -86,7 +86,7 @@ fn status(
     s.directory = devices.directory()?;
     service.profile.lock().unwrap().fill(&mut s);
     hub.fill(&mut s);
-    s.refresh_invite();
+    s.refresh_deadlines();
     Ok(s)
 }
 #[tauri::command]
