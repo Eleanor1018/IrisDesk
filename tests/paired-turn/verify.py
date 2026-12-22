@@ -22,7 +22,7 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target):
+def build(repo, temp, target, fail_once):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
@@ -49,6 +49,30 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
         body = (app / file).read_text().replace("#[tauri::command]", "")
         if file != "devices.rs":
             body = replace_once(body, "crate::vault::local_key(", "crate::vault::local_key(&app, ")
+        if file == "session.rs" and fail_once:
+            # Inject one failure in the temporary session copy only. The last
+            # case lets a now-obsolete invitation race the next round's Dial.
+            if fail_once == "host-after-offer":
+                anchor = "call.publish(self.transport.take_private_invite(), self.transport.ready());"
+                before = """
+                let offer = self.transport.take_private_invite();
+                let inject = offer.is_some() && call.recovering();
+                call.publish(offer, self.transport.ready());
+                """
+                after = ""
+            else:
+                anchor = "pending.extend(self.transport.poll()?);"
+                role = "self.options.host()" if fail_once == "host" else "!self.options.host()"
+                before = f"let inject = {role} && self.call.as_ref().is_some_and(|c| c.recovering());"
+                after = anchor
+            body = replace_once(body, anchor, before + """
+            static FAILED: AtomicBool = AtomicBool::new(false);
+            if inject && !FAILED.swap(true, Ordering::AcqRel) {
+                std::fs::write("failed-once", b"").unwrap();
+                self.network_lost = true;
+                return Err(LOST.into());
+            }
+            """ + after)
         (src / file).write_text(body)
 
     # Apple native-tls doesn't consult SSL_CERT_FILE. Trust only the fixture's
@@ -197,6 +221,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="IrisDesk checkout")
     parser.add_argument("--target-dir", type=Path, help="optional, reusable Cargo build directory")
+    parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer"],
+                        help="also simulate one unilateral failure during recovery")
     options = parser.parse_args()
     repo = options.repo.resolve()
     if sys.platform not in {"darwin", "linux"}:
@@ -213,9 +239,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="iris-turn-") as work:
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
-        build(repo, temp, target)
+        build(repo, temp, target, options.fail_once)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice))
+        if options.fail_once and not (temp / "failed-once").exists():
+            raise RuntimeError("Single-sided recovery fault was not exercised")
     print("PASS paired TURN interruption and recovery")
 
 

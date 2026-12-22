@@ -1,0 +1,104 @@
+--- a/src/transport/desktop_startup.h
++++ b/src/transport/desktop_startup.h
+@@ -21,23 +21,43 @@
+   struct Limit {
+     int pixels = 0;
+     size_t bytes = 0;
++    int fallback_pixels = 0;
++
++    bool RestoreAfterProbe() {
++      if (!fallback_pixels) return false;
++      pixels = fallback_pixels;
++      fallback_pixels = 0;
++      return true;
++    }
+   };
+
+-  static constexpr Limit kRelay{960 * 540, 26 * 1024};
+-  static constexpr Limit kWeak{640 * 360, 22 * 1024};
+-  static constexpr Limit kVeryWeak{480 * 270, 14 * 1024};
+-  static constexpr Limit kFloor{320 * 180, 9 * 1024};
++  static constexpr Limit kRelay{960 * 540, 26 * 1024, 0};
++  static constexpr Limit kWeak{640 * 360, 22 * 1024, 0};
++  static constexpr Limit kVeryWeak{480 * 270, 14 * 1024, 0};
++  static constexpr Limit kFloor{320 * 180, 9 * 1024, 0};
+   static constexpr int64_t kEncodeTimeoutMs = 1500;
+   static constexpr int64_t kProbeGuardMs = 200;
+
+-  static Limit InitialLimit(bool relay, int64_t bps, int64_t rtt_ms) {
++  static Limit InitialLimit(bool relay, int64_t bps, int64_t rtt_ms,
++                            int64_t probe_pixels = 0) {
+     // ICE measures latency before the first bandwidth report. A relay
+     // starting rate can substantially overestimate a cellular downlink.
+-    if ((bps > 0 && bps < 400'000) || rtt_ms >= 180) return kVeryWeak;
+-    if ((bps > 0 && bps < 800'000) || rtt_ms >= 90)
+-      return kWeak;
+-    if (relay || rtt_ms >= 60) return kRelay;
+-    return {};
++    constexpr int64_t kWeakBps = 800'000;
++    Limit limit;
++    if ((bps > 0 && bps < 400'000) || rtt_ms >= 180)
++      limit = kVeryWeak;
++    else if ((bps > 0 && bps < kWeakBps) || rtt_ms >= 90)
++      limit = kWeak;
++    else if (relay || rtt_ms >= 60)
++      limit = kRelay;
++
++    // A long route alone need not shrink an inexpensive desktop IDR.
++    // Try the source only within the normal relay ceiling. Keep the RTT
++    // byte budget so a dense picture still shrinks before packetization.
++    if (relay && bps >= kWeakBps && probe_pixels > limit.pixels &&
++        probe_pixels <= kRelay.pixels)
++      return {static_cast<int>(probe_pixels), limit.bytes, limit.pixels};
++    return limit;
+   }
+
+   // Only a receiver refresh request or an abandoned IDR can step down a
+@@ -63,6 +83,7 @@
+
+   int64_t OnQueued(int64_t now_ms, int pixels, size_t bytes, int64_t bps,
+                    int64_t rtt_ms) {
++    limit.fallback_pixels = 0;
+     sent_pixels = pixels;
+     if (!recovery_until_ms)
+       recovery_until_ms = now_ms + video_recovery::kKeyframeAssemblyLimitMs;
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -1660,8 +1660,13 @@
+   const bool first = !startup.attempted;
+   const bool retry = startup.retry;
+   if (first || retry) {
++    const bool probe = adaptive && first && !retry &&
++        video_codec_type_ == VideoCodecType::H264 &&
++        !context->resolution_upgrade_network_blocked && !is_congested_.load() &&
++        cwnd_reduce_ratio_ <= 0.01;
+     const auto limit = DesktopStartup::InitialLimit(
+-        relay_path_state_.load() == 1, frame_bitrate, startup_rtt_ms_.load());
++        relay_path_state_.load() == 1, frame_bitrate, startup_rtt_ms_.load(),
++        probe ? int64_t(context->source_width) * context->source_height : 0);
+     startup.attempted = true;
+     if (retry)
+       startup.StepDown(limit);
+@@ -3303,6 +3308,22 @@
+         context->resolution_upgrade_probe_bps =
+             std::min(context->resolution_upgrade_probe_bps, usable_bps);
+       }
++      // A speculative IDR has spent no wire time. Try the original RTT
++      // tier once before charging a resize retry or recording a failed size.
++      if (limited && startup.limit.RestoreAfterProbe()) {
++        // Discard callbacks still in flight at the speculative size.
++        ++context->video_settings_generation;
++        LOG_INFO("Startup probe over budget: bytes={} budget={} fallback_pixels={}",
++                 encoded_frame.Size(), budget, startup.limit.pixels);
++
++        std::tie(context->target_width, context->target_height) =
++            context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
++        context->discarded_keyframe_capture_us =
++            std::max(context->discarded_keyframe_capture_us,
++                     encoded_frame.CapturedTimestamp());
++        FullIntraRequest(channel_name);
++        return 0;
++      }
+       bool startup_retry = false;
+       if (startup.pending) {
+         startup_retry = ++startup.oversizes <= (limited ? 3 : 1);

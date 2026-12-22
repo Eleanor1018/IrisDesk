@@ -2,7 +2,7 @@
   "bundle": {
     "linux": {
       "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libxkbcommon0", "libxcb1", "libsystemd0", "libpipewire-0.3-0t64 | libpipewire-0.3-0", "xdg-desktop-portal"],
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libxkbcommon0", "libxcb1", "libsystemd0", "libssl3t64 | libssl3", "libpipewire-0.3-0t64 | libpipewire-0.3-0", "xdg-desktop-portal"],
         "files": { "/usr/lib/irisdesk/libiris_native.so": "../native/out/libiris_native.so" }
       }
     }

@@ -29,7 +29,8 @@ def prepare(desktop=True):
         run("git", "-c", "core.autocrlf=false", "checkout", "--detach", REVISION)
     elif head != REVISION:
         sys.exit("Unexpected checkout in .native/minirtc. Move it aside before building.")
-    for name in ("require-srtp.patch", "verify-channel.patch", "relay-idr.patch"):
+    for name in ("require-srtp.patch", "verify-channel.patch", "relay-idr.patch",
+                 "relay-startup.patch"):
         patch = NATIVE / name
         if subprocess.run(["git", "apply", "--reverse", "--check", patch],
                           cwd=TREE, stderr=subprocess.DEVNULL).returncode:
@@ -53,6 +54,8 @@ def notices():
         shutil.copyfile(TREE / name, target)
     shutil.copyfile(ROOT / "docs" / "dependencies.md", output / "dependencies.md")
     shutil.copyfile(NATIVE / "bridge.lua", output / "bridge.lua")
+    if sys.platform == "linux":
+        shutil.copyfile(NATIVE / "iris_native.map", output / "iris_native.map")
     for patch in NATIVE.glob("*.patch"):
         shutil.copyfile(patch, output / patch.name)
 

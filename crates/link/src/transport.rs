@@ -14,6 +14,52 @@ use std::{
 const TIMEOUT: &str = "连接超时，请检查网络和防火墙后重新邀请";
 const OFFLINE: &str = "网络连接中断，已撤销授权。请重新生成一次性邀请";
 
+// MiniRTC's JoinFailureStatus also maps throttling, unauthenticated joins
+// and unknown rejections to Failed (4). Never treat those as ICE failures.
+fn interrupted(code: i32, id: &str, expected: Option<&str>, ice_started: bool) -> bool {
+    match code {
+        3 | 4 => ice_started && (id.is_empty() || expected.is_none_or(|peer| peer == id)),
+        // A previous host may disappear just as its one-use offer arrives.
+        // Only NoSuchTransmissionId / RemoteUnavailable for that exact target
+        // are transient. IncorrectPassword (6) always terminates the call.
+        7 | 8 => !ice_started && !id.is_empty() && expected == Some(id),
+        _ => false,
+    }
+}
+
+// KCP data and the DTLS connected notification use different callbacks.
+// Keep only the short, ordered prelude. Never select a peer from a data
+// packet or deliver anything until the connection has identified its peer.
+#[derive(Default)]
+struct Prelude(Vec<(String, Vec<u8>)>);
+
+impl Prelude {
+    fn push(&mut self, remote: String, bytes: Vec<u8>) -> Result<(), String> {
+        // The native callback also caps each packet at 32 KiB.
+        if self.0.len() >= 16 || bytes.len() > 32768 {
+            return Err("连接握手队列溢出，已断开".into());
+        }
+        self.0.push((remote, bytes));
+        Ok(())
+    }
+
+    fn drain(
+        &mut self,
+        peer: &str,
+        wire: &mut Wire,
+        inbox: &mut Vec<Message>,
+    ) -> Result<(), String> {
+        for (remote, bytes) in self.0.drain(..) {
+            if remote == peer {
+                if let Some(msg) = wire.read(&bytes, false)? {
+                    inbox.push(msg);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Transport {
     pub peer: Peer,
     pub remote: String,
@@ -24,6 +70,8 @@ pub struct Transport {
     target: Option<String>,
     login_id: Option<String>,
     require_relay: bool,
+    prelude: Prelude,
+    ice_started: bool,
     connected: bool,
     secure: bool,
     interrupted: bool,
@@ -91,6 +139,8 @@ impl Transport {
             target,
             login_id: None,
             require_relay: o.relay,
+            prelude: Prelude::default(),
+            ice_started: false,
             connected: false,
             secure: false,
             interrupted: false,
@@ -99,7 +149,8 @@ impl Transport {
             deadline: Instant::now() + Duration::from_secs(45),
         })
     }
-    /// Only explicit ICE loss/failed signals justify re-establishing a stream.
+    /// A network interruption is distinct from authentication, peer rejection,
+    /// a deliberate close, or a protocol error. The call owns the retry policy.
     pub fn interrupted(&self) -> bool {
         self.interrupted
     }
@@ -193,6 +244,7 @@ impl Transport {
             return Err("原生事件队列溢出，已断开".into());
         }
         if !self.ready() && Instant::now() > self.deadline {
+            self.interrupted = self.login_id.is_some() && !self.connected;
             return Err(TIMEOUT.into());
         }
         if let Some(link) = &mut self.link {
@@ -227,17 +279,31 @@ impl Transport {
                     let link = self.link.as_mut().ok_or(OFFLINE)?;
                     link.send(&direct::translate(&msg, &link.session(), !self.host)?)?;
                 }
-                Event::Connection(1, id) => self.connected(id)?,
-                Event::Connection(0 | 2, _) => {}
-                Event::Connection(3 | 4, ref id)
-                    if self.connected && (id.is_empty() || id == &self.remote) =>
-                {
-                    self.interrupted = !inbox.contains(&Message::Bye);
-                    return Err(OFFLINE.into());
+                Event::Connection(1, id) => {
+                    self.connected(id)?;
+                    self.prelude
+                        .drain(&self.remote, &mut self.wire, &mut inbox)?;
                 }
-                Event::Connection(6..=8, _) => return Err("邀请无效或设备离线，请重新邀请".into()),
-                Event::Connection(9, _) => return Err("TURN 不可用，请检查自托管中继配置".into()),
-                Event::Connection(..) => return Err(OFFLINE.into()),
+                Event::Connection(0 | 2, _) => self.ice_started = true,
+                Event::Connection(code, ref id) => {
+                    let expected = if self.connected {
+                        Some(self.remote.as_str())
+                    } else {
+                        self.target
+                            .as_deref()
+                            .and_then(|t| t.split_once('@'))
+                            .map(|(id, _)| id)
+                    };
+                    self.interrupted = self.login_id.is_some()
+                        && interrupted(code, id, expected, self.connected || self.ice_started)
+                        && !inbox.contains(&Message::Bye);
+                    return Err(match code {
+                        6..=8 => "邀请无效或设备离线，请重新邀请",
+                        9 => "TURN 不可用，请检查自托管中继配置",
+                        _ => OFFLINE,
+                    }
+                    .into());
+                }
                 Event::Stats {
                     remote,
                     relay,
@@ -261,6 +327,13 @@ impl Transport {
                     if !backend.is_empty() {
                         s.hardware = backend
                     }
+                }
+                Event::Data {
+                    remote,
+                    fast: false,
+                    bytes,
+                } if !self.connected => {
+                    self.prelude.push(remote, bytes)?;
                 }
                 // Connected is emitted only after DTLS is ready. The first signed
                 // request can precede the receiver's first network stats sample.
@@ -286,6 +359,52 @@ mod tests {
     use crate::model::{Quality, Role};
     use crate::native::Frame;
     use std::{sync::Arc, thread};
+
+    #[test]
+    fn early_request_precedes_the_next_reliable_packet() -> Result<(), String> {
+        let mut viewer = Wire::new(false, [1; 32]);
+        let mut host = Wire::new(true, [1; 32]);
+        viewer.enqueue(Message::request(false, false, 123456))?;
+        viewer.enqueue(Message::Alive)?;
+        let mut packets = Vec::new();
+        viewer.flush(|packet, _| {
+            packets.push(packet.to_vec());
+            Ok(true)
+        })?;
+
+        let mut early = Prelude::default();
+        early.push("other".into(), vec![0])?;
+        early.push("viewer".into(), packets[0].clone())?;
+        let mut inbox = Vec::new();
+        early.drain("viewer", &mut host, &mut inbox)?;
+        assert!(matches!(
+            inbox.as_slice(),
+            [Message::Request {
+                check: 123456,
+                nonce: Some(_),
+                ..
+            }]
+        ));
+        assert_eq!(host.read(&packets[1], false)?, Some(Message::Alive));
+        assert!(early.0.is_empty());
+
+        // No relaxed sequencing and no bypass for unauthenticated data.
+        let mut fresh = Wire::new(true, [1; 32]);
+        assert!(fresh.read(&packets[1], false).is_err());
+        early.push("viewer".into(), vec![0; 64])?;
+        assert!(early.drain("viewer", &mut fresh, &mut inbox).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn early_handshake_is_bounded() {
+        let mut early = Prelude::default();
+        assert!(early.push("peer".into(), vec![0; 32769]).is_err());
+        for _ in 0..16 {
+            early.push("peer".into(), vec![0; 64]).unwrap();
+        }
+        assert!(early.push("peer".into(), vec![0; 64]).is_err());
+    }
 
     fn options(host: bool, invite: String, server: &str, relay: bool) -> Options {
         Options {
@@ -507,5 +626,31 @@ mod tests {
             eprintln!("Media backend: {}", s.hardware);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::interrupted;
+
+    #[test]
+    fn only_a_matching_stale_join_target_can_retry_before_ice() {
+        let target = Some("host");
+        for code in [7, 8] {
+            assert!(interrupted(code, "host", target, false));
+            assert!(!interrupted(code, "other", target, false));
+            assert!(!interrupted(code, "", target, false));
+            assert!(!interrupted(code, "host", None, false));
+            assert!(!interrupted(code, "host", target, true));
+        }
+        for code in [3, 4] {
+            assert!(!interrupted(code, "host", target, false));
+            assert!(interrupted(code, "host", target, true));
+            assert!(!interrupted(code, "other", target, true));
+        }
+        for code in [5, 6, 9, 99] {
+            assert!(!interrupted(code, "host", target, false));
+            assert!(!interrupted(code, "host", target, true));
+        }
     }
 }

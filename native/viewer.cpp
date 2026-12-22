@@ -32,7 +32,8 @@ static_assert(std::is_trivially_copyable<IrisEvent>::value, "IrisEvent must be t
 static_assert(sizeof(IrisEvent::text) == 256, "IrisEvent::text must be 256 bytes");
 
 #if defined(__APPLE__)
-extern "C" void* iris_apple_keys_attach(void*, void*, int (*)(void*, int, int, bool, bool));
+extern "C" void* iris_apple_keys_attach(void*, void*, int (*)(void*, int, int, bool, bool),
+                                        bool (*)(void*, float, float, int, bool));
 extern "C" void iris_apple_keys_detach(void*);
 #endif
 
@@ -448,6 +449,31 @@ bool is_local_hotkey(SDL_Scancode sc, SDL_Keymod mod) noexcept {
 }
 
 #if defined(__APPLE__)
+// Keep AppKit clicks in the same ordered queue and use the same high-DPI
+// conversion as other SDL backends. Cocoa numbers its buttons left/right/middle.
+bool dispatch_apple_pointer(void* context, float x, float y, int button, bool down) {
+    IrisViewer* v = validate_handle(context);
+    if (!v || SDL_GetKeyboardFocus() != v->window) return false;
+    SDL_Event event{};
+    if (button < 0) {
+        event.type = SDL_EVENT_MOUSE_MOTION;
+        event.motion.windowID = v->windowID;
+        event.motion.x = x;
+        event.motion.y = y;
+    } else {
+        constexpr Uint8 buttons[] = {SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT, SDL_BUTTON_MIDDLE};
+        if (button > 2) return false;
+        event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        event.button.windowID = v->windowID;
+        event.button.x = x;
+        event.button.y = y;
+        event.button.button = buttons[button];
+        event.button.down = down;
+    }
+    if (!SDL_PushEvent(&event)) v->appleInputOverflow = true;
+    return true;
+}
+
 // Enqueue before interpretKeyEvents so the existing batch filter can associate
 // each raw key with its following composition/commit. No nested AppKit pump.
 int dispatch_apple_key(void* context, int usb, int modifiers, bool down, bool repeat) {
@@ -929,7 +955,8 @@ static void* open_window(int width, int height, bool hidden) {
 #if defined(__APPLE__)
         void* cocoa = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
                                              SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
-        viewer->appleKeys = iris_apple_keys_attach(cocoa, viewer, dispatch_apple_key);
+        viewer->appleKeys = iris_apple_keys_attach(cocoa, viewer, dispatch_apple_key,
+                                                    dispatch_apple_pointer);
         if (!viewer->appleKeys) {
             delete viewer;
             SDL_DestroyRenderer(renderer);
