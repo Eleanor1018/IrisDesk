@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
-const INVALID: &str = "外网邀请码格式不正确。";
+const INVALID: &str = "外网共享码格式不正确。";
 const UNAVAILABLE: &str = "一次性邀请不可用，请重新发起共享。";
 pub const EXPIRED: &str = "共享码已过期，请重新生成";
 

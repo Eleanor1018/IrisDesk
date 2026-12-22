@@ -10,8 +10,8 @@ use std::{
 };
 
 const DB_ERROR: &str = "无法访问本地地址簿";
-const BAD_NAME: &str = "请输入 1 到 40 个字符的备注，不能包含凭据或邀请码";
-const BAD_URL: &str = "地址簿只能保存不含凭据或邀请码的 WSS 地址";
+const BAD_NAME: &str = "请输入 1 到 40 个字符的备注，不能包含凭据或共享码";
+const BAD_URL: &str = "地址簿只能保存不含凭据或共享码的 WSS 地址";
 
 pub struct Devices(Mutex<Connection>);
 

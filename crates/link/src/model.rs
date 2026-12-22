@@ -80,11 +80,11 @@ impl Options {
             return Err("已保存设备无效".into());
         }
         if self.invite.len() > 256 || (self.host() != self.invite.is_empty()) {
-            return Err("请检查一次性邀请码".into());
+            return Err("请检查一次性共享码".into());
         }
         if self.server.is_empty() {
             if !self.host() && !self.invite.starts_with("iris-lan-v1.") {
-                return Err("请使用局域网邀请码，外网连接需要填写 WSS 地址".into());
+                return Err("请使用局域网共享码，外网连接需要填写 WSS 地址".into());
             }
             self.relay = false;
         } else {
