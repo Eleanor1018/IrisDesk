@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "irisdesk"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "arboard",
  "crossbeam-channel",
@@ -2296,6 +2296,7 @@ dependencies = [
  "sha2 0.10.9",
  "tauri",
  "tauri-build",
+ "tempfile",
  "zeroize",
 ]
 

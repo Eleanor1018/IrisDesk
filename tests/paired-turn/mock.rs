@@ -3,7 +3,7 @@ use crate::{calls::Hub, protocol::Action, Controller, Devices, Status};
 use std::{
     any::Any,
     sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
 };
@@ -23,8 +23,12 @@ struct Context {
 
 impl AppHandle {
     pub fn new() -> Self {
+        Self::open(std::path::Path::new(":memory:"))
+    }
+
+    pub fn open(path: &std::path::Path) -> Self {
         Self(Arc::new(Context {
-            devices: Devices::open(std::path::Path::new(":memory:")).unwrap(),
+            devices: Devices::open(path).unwrap(),
             directory: Hub::default(),
             service: Controller::default(),
             seed: rand::random(),
@@ -84,6 +88,8 @@ pub mod clipboard {
 pub static CAPTURES: AtomicUsize = AtomicUsize::new(0);
 pub static STARTS: AtomicUsize = AtomicUsize::new(0);
 pub static PRESENTED: AtomicUsize = AtomicUsize::new(0);
+pub static HOLD_PRESENTATION: AtomicBool = AtomicBool::new(false);
+pub static HELD_FRAMES: AtomicUsize = AtomicUsize::new(0);
 pub static INPUTS: AtomicUsize = AtomicUsize::new(0);
 pub static RECEIVED: Mutex<Vec<Action>> = Mutex::new(Vec::new());
 
@@ -208,6 +214,10 @@ pub mod native {
         }
         pub fn tick(&self, frame: Option<Frame>) -> Result<(), String> {
             let Some(frame) = frame else { return Ok(()) };
+            if HOLD_PRESENTATION.load(SeqCst) {
+                HELD_FRAMES.fetch_add(1, SeqCst);
+                return Ok(());
+            }
             if !self.shown.replace(true) {
                 let luma = &frame.bytes[..(frame.width * frame.height) as usize];
                 assert!(luma.iter().any(|&y| y < 90) && luma.iter().any(|&y| y > 180));

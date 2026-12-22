@@ -226,7 +226,13 @@ impl Transport {
         };
         {
             let mut s = status.lock().unwrap();
-            s.set(Phase::Connecting, "正在建立加密连接");
+            if host && link.is_none() && o.expected_peer.is_empty() {
+                // Keep the manual host in the share card until the server
+                // returns its one-time code. No peer is connecting yet.
+                s.set(Phase::Starting, "正在生成共享码");
+            } else {
+                s.set(Phase::Connecting, "正在建立加密连接");
+            }
             if let Some(l) = &link {
                 s.peer = l.remote();
             }

@@ -1,12 +1,14 @@
 //! One serial owner for one invitation. No input or capture capability is shared
 //! with Tauri commands. Dropping the session releases keys before joining capture.
 use crate::{
-    calls::Call,
+    calls::{Call, Hub},
     clipboard::Clipboard,
+    devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, Feedback, Frame, View},
     protocol::{Action, Message},
     transport::{Transport, ViewerLogin},
+    Controller,
 };
 use crossbeam_channel::Receiver;
 use iris_input::Input;
@@ -17,6 +19,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+use tauri::Manager;
 
 const UNEXPECTED: &str = "会话消息与当前授权状态不符";
 const LOST: &str = "连接已中断，按键和权限已释放。请重新邀请";
@@ -139,6 +142,7 @@ pub fn run(
     if let Some(c) = call.as_ref() {
         c.check_key(identity.as_ref())?;
     }
+    let local_id = identity.as_ref().map(|key| key.id());
     let transport = Transport::open(&options, status.clone(), &stop, identity, login)?;
     let now = Instant::now();
     let mut session = Session {
@@ -166,7 +170,7 @@ pub fn run(
         dimensions: (0, 0),
         decoded: None,
     };
-    let result = session.drive(app, &stop, commands);
+    let result = session.drive(app, &stop, commands, local_id);
     session.input.take();
     // Wayland's input queue is part of its capture. Revoke it before any
     // network cleanup, even while the user is still in the portal picker.
@@ -229,11 +233,59 @@ impl Session<'_> {
     fn phase(&self, phase: Phase, text: &str) {
         self.status.lock().unwrap().set(phase, text)
     }
+
+    fn record_stream(
+        &self,
+        app: &tauri::AppHandle,
+        stop: &Arc<AtomicBool>,
+        local: &str,
+    ) -> Result<(), String> {
+        let Some(peer) = self
+            .transport
+            .wire
+            .verified_peer()
+            .filter(|&id| id != local)
+        else {
+            return Ok(());
+        };
+        // Serialize with forget_peer and shutdown. An invitation can reveal
+        // its peer after that peer was removed, before revoke could match it.
+        let service = app.state::<Controller>();
+        let current = service.current.lock().unwrap();
+        let Some(run) = current.as_ref() else {
+            return Ok(());
+        };
+        if !Arc::ptr_eq(&run.halt, stop)
+            || stop.load(Ordering::Acquire)
+            || run.forgotten.contains(peer)
+        {
+            return Ok(());
+        }
+        // Only the public alias may be stored. options.server is private.
+        let server = self
+            .status
+            .lock()
+            .unwrap()
+            .verified_endpoint(peer)?
+            .to_owned();
+        let hub = app.state::<Hub>();
+        if server.is_empty() || !hub.matches(local, &server) {
+            return Ok(());
+        }
+        let devices = app.state::<Devices>();
+        let allow_new = self.call.is_none() && self.options.expected_peer.is_empty();
+        if devices.record_stream(peer, &server, allow_new)? {
+            hub.refresh(&devices)?;
+        }
+        Ok(())
+    }
+
     fn drive(
         &mut self,
         app: tauri::AppHandle,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         commands: Receiver<Approval>,
+        mut local_id: Option<String>,
     ) -> Result<(), String> {
         let mut clipboard_at = Instant::now();
         let mut stats_at = Instant::now();
@@ -412,6 +464,16 @@ impl Session<'_> {
                     stats_at = now;
                 }
                 self.transport.flush()?;
+                // The viewer has presented the first frame and flushed its
+                // acknowledgement, or the host has received that acknowledgement.
+                if self.step == Step::Active {
+                    if let Some(local) = local_id.take() {
+                        if self.record_stream(&app, stop, &local).is_err() {
+                            self.status.lock().unwrap().message =
+                                "串流已建立，未能更新最近设备".into();
+                        }
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(if self.view.is_some() {
                 6

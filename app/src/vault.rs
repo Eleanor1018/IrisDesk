@@ -11,6 +11,10 @@ pub fn local_key(enabled: bool) -> Result<Option<DeviceKey>, String> {
     if !enabled {
         return Ok(None);
     }
+    // A first manual connection may race with directory registration.
+    // Serialize read/create so that both use the same persistent identity.
+    static IDENTITY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = IDENTITY.lock().map_err(|_| LOCKED)?;
     let entry = Entry::new("com.irisdesk.desktop", "device-ed25519-v1").map_err(|_| LOCKED)?;
     load_or_create(&entry).map(Some)
 }

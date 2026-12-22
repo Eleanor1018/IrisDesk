@@ -44,6 +44,11 @@ impl Devices {
                  id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 64),
                  name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(name) BETWEEN 1 AND 40),
                  endpoint TEXT NOT NULL CHECK (length(endpoint) <= 250)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS peer_activity (
+                 sequence INTEGER PRIMARY KEY,
+                 peer TEXT NOT NULL UNIQUE REFERENCES peers(id) ON DELETE CASCADE,
+                 connected INTEGER NOT NULL
              ) STRICT;",
         )
         .map_err(|_| DB_ERROR)?;
@@ -85,7 +90,9 @@ impl Devices {
         let mut statement = db
             .prepare(
                 "SELECT id, name, endpoint, permission FROM peers
-                      LEFT JOIN direct_access ON peer=id ORDER BY name COLLATE NOCASE",
+                      LEFT JOIN direct_access ON direct_access.peer=id
+                      LEFT JOIN peer_activity ON peer_activity.peer=id
+                      ORDER BY connected DESC, sequence DESC, name COLLATE NOCASE",
             )
             .map_err(|_| DB_ERROR)?;
         let rows = statement
@@ -114,6 +121,17 @@ impl Devices {
             }
         }
         Ok(peers)
+    }
+
+    /// An empty saved value is an explicit opt-out, distinct from first run.
+    pub fn directory_configured(&self) -> Result<bool, String> {
+        self.connection()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM directory WHERE slot=1)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| DB_ERROR.into())
     }
 
     pub fn directory(&self) -> Result<String, String> {
@@ -243,6 +261,60 @@ impl Devices {
         Ok(())
     }
 
+    /// Record one confirmed stream. Only a new contact changes the directory
+    /// subscription. Never replace a peer row: doing so would cascade its grants.
+    pub fn record_stream(&self, id: &str, server: &str, allow_new: bool) -> Result<bool, String> {
+        if !valid_peer_id(id) || server.is_empty() {
+            return Ok(false);
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(|_| DB_ERROR)?;
+        let (matching, known): (bool, bool) = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM directory WHERE slot=1 AND server=?1),
+                        EXISTS(SELECT 1 FROM peers WHERE id=?2)",
+                [server, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| DB_ERROR)?;
+        if !matching || (!known && !allow_new) {
+            return Ok(false);
+        }
+        if !known {
+            let address = public_address(server)?;
+            let count: usize = tx
+                .query_row("SELECT count(*) FROM peers", [], |row| row.get(0))
+                .map_err(|_| DB_ERROR)?;
+            // Keep the directory's 128-contact watch list usable. Every name
+            // is derived locally, including ties with user-chosen nicknames.
+            if count >= 128 {
+                return Err("设备列表已满".into());
+            }
+            let base = format!("设备 {}", &id[..8]);
+            for n in 0..=count {
+                let name = if n == 0 {
+                    base.clone()
+                } else {
+                    format!("{base} ({})", n + 1)
+                };
+                if tx.execute(
+                    "INSERT INTO peers(id,name,endpoint) VALUES(?1,?2,?3) ON CONFLICT(name) DO NOTHING",
+                    params![id, name, address],
+                ).map_err(|_| DB_ERROR)? == 1 {
+                    break;
+                }
+            }
+        }
+        // Replacing only the child row also orders two sessions in one second.
+        tx.execute(
+            "INSERT OR REPLACE INTO peer_activity(peer,connected) VALUES(?1,unixepoch())",
+            [id],
+        )
+        .map_err(|_| DB_ERROR)?;
+        tx.commit().map_err(|_| DB_ERROR)?;
+        Ok(!known)
+    }
+
     pub fn rename_peer(&self, id: &str, name: &str) -> Result<(), String> {
         let name = alias(name)?;
         let count = self
@@ -336,6 +408,66 @@ mod tests {
 
     fn memory() -> Devices {
         Devices::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn initial_directory_import_respects_explicit_disable() {
+        let db = memory();
+        assert!(!db.directory_configured().unwrap());
+        db.set_directory("").unwrap();
+        assert!(db.directory_configured().unwrap());
+        assert!(db.directory().unwrap().is_empty());
+    }
+
+    #[test]
+    fn streams_only_add_verified_contacts_for_the_configured_service() {
+        let db = memory();
+        let id = "a".repeat(64);
+        let server = "wss://one.test:443";
+        assert!(!db.record_stream(&id, server, true).unwrap());
+        db.set_directory(server).unwrap();
+        assert!(!db.record_stream(&id, "", true).unwrap());
+        assert!(!db.record_stream(&id, "wss://two.test:443", true).unwrap());
+        assert!(!db.record_stream("wan1-not-an-id", server, true).unwrap());
+        assert!(!db.record_stream(&id, server, false).unwrap());
+        assert!(db.peers().unwrap().is_empty());
+        assert!(db.record_stream(&id, server, true).unwrap());
+        let saved = db.peers().unwrap().pop().unwrap();
+        assert_eq!(saved.id, id);
+        assert_eq!(saved.access, Access::Ask);
+        assert_eq!(saved.endpoint, server);
+        db.forget_peer(&id).unwrap();
+        assert!(!db.record_stream(&id, server, false).unwrap());
+        assert!(db.peers().unwrap().is_empty());
+        let count: usize = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM peer_activity", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn recent_order_preserves_existing_names_routes_and_permissions() {
+        let db = memory();
+        let server = "wss://one.test:443";
+        db.set_directory(server).unwrap();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        db.pin(&a, "设备 bbbbbbbb", "").unwrap();
+        db.set_access(&a, Access::Control).unwrap();
+        assert!(db.record_stream(&b, server, true).unwrap());
+        assert_eq!(db.ids().unwrap(), [b.clone(), a.clone()]);
+        assert!(!db.record_stream(&a, server, false).unwrap());
+        let peers = db.peers().unwrap();
+        assert_eq!(peers[0].id, a);
+        assert_eq!(peers[0].name, "设备 bbbbbbbb");
+        assert_eq!(peers[0].access, Access::Control);
+        assert!(peers[0].endpoint.is_empty());
+        assert_eq!(peers[1].access, Access::Ask);
+        db.rename_peer(&b, "书房").unwrap();
+        assert!(!db.record_stream(&b, server, true).unwrap());
+        assert_eq!(db.ids().unwrap(), [b, a]);
+        assert_eq!(db.peers().unwrap()[0].name, "书房");
     }
 
     #[test]

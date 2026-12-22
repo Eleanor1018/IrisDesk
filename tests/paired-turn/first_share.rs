@@ -1,0 +1,153 @@
+//! Two empty, private profiles. No pre-pinning, access grants or synthetic invites.
+use super::*;
+use mock::{HELD_FRAMES, HOLD_PRESENTATION};
+use model::{Presence, Role};
+use std::path::Path;
+
+fn device(dir: &Path, address: &str) -> Result<AppHandle, String> {
+    let app = AppHandle::open(&dir.join("devices.sqlite"));
+    let mut profile = service::Profile::open(dir);
+    profile.save(address)?;
+    let alias = profile.name().to_owned();
+    assert!(!alias.is_empty() && alias != address);
+    *app.state::<Controller>().profile.lock().unwrap() = profile;
+    app.state::<calls::Hub>().install(&app, &alias)?;
+    Ok(app)
+}
+
+fn manual(role: Role, server: String, invite: String) -> Options {
+    Options {
+        role,
+        server,
+        invite,
+        identity: true,
+        expected_peer: String::new(),
+        quality: Quality::Text,
+        hardware: true,
+        relay: true,
+        pixel_perfect: false,
+        clipboard: false,
+    }
+}
+
+fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), String> {
+    let (h, v) = (host.snapshot(), viewer.snapshot());
+    assert!(h.phase == Phase::Approval && h.peer_id == viewer.id());
+    assert!(!h.approval_id.is_empty() && h.check_code.len() == 6 && h.check_code == v.check_code);
+    assert!(h.invite.is_empty() && v.invite.is_empty());
+    assert_eq!(CAPTURES.load(SeqCst), 0);
+    assert_eq!(INPUTS.load(SeqCst), 0);
+    approve(h.approval_id, control, false, host.state())
+}
+
+fn end(host: &AppHandle, viewer: &AppHandle) {
+    viewer.state::<Controller>().shutdown(false);
+    wait("clean stop", host, viewer, |_, _| {
+        host.finished() && viewer.finished()
+    });
+    assert_eq!(INPUTS.load(SeqCst), 0);
+    assert_eq!(CAPTURES.load(SeqCst), 0);
+}
+
+pub fn run(server: &str, path: &str) -> Result<(), String> {
+    assert!(path.starts_with("/fixture-"));
+    let url = format!("{server}{path}");
+    let root = tempfile::tempdir().unwrap();
+    let host = device(&root.path().join("host"), &url)?;
+    let viewer = device(&root.path().join("viewer"), &url)?;
+    let (hid, vid) = (host.id(), viewer.id());
+    let alias = host.snapshot().default_server;
+    assert!(!alias.contains(path) && !alias.contains(server));
+    let empty = |h: &Status, v: &Status| {
+        for s in [h, v] {
+            assert!(s.peers.is_empty() && s.devices.is_empty());
+            assert!(s.default_server == alias && s.directory == alias);
+        }
+    };
+    wait("empty directories online", &host, &viewer, |h, v| {
+        empty(h, v);
+        h.presence == Presence::Online && v.presence == Presence::Online
+    });
+    start(
+        manual(Role::Host, alias.clone(), String::new()),
+        host.clone(),
+    )?;
+    wait_state("one-time WSS invitation", &host, &viewer, |h, v| {
+        empty(h, v);
+        h.phase == Phase::Waiting && h.invite.starts_with("WAN1-")
+    });
+    let invite = host.snapshot().invite;
+    start(manual(Role::Viewer, String::new(), invite), viewer.clone())?;
+    wait_state("manual approval required", &host, &viewer, |h, v| {
+        empty(h, v);
+        assert!(v.invite.is_empty() && v.server == alias && h.server == alias);
+        h.phase == Phase::Approval
+    });
+    HOLD_PRESENTATION.store(true, SeqCst);
+    confirm(&host, &viewer, true)?;
+    wait("no contacts before presentation", &host, &viewer, |h, v| {
+        empty(h, v);
+        assert!(h.phase != Phase::Streaming && v.phase != Phase::Streaming);
+        // Let the first decoded frame finish a full session tick before checking.
+        HELD_FRAMES.load(SeqCst) >= 2 && h.peer_id == vid && v.peer_id == hid
+    });
+    empty(&host.snapshot(), &viewer.snapshot());
+    assert_eq!(PRESENTED.load(SeqCst), 0);
+    HOLD_PRESENTATION.store(false, SeqCst);
+    let connected = |h: &Status, v: &Status| {
+        for (s, remote) in [(h, &vid), (v, &hid)] {
+            if s.phase != Phase::Streaming || s.peers.is_empty() || !s.peers[0].online {
+                return false;
+            }
+            assert!(s.server == alias && s.directory == alias && s.default_server == alias);
+            assert!(s.devices.is_empty() && s.peers.len() == 1);
+            let p = &s.peers[0];
+            assert!(p.id == *remote && p.endpoint == alias && p.access == Access::Ask);
+        }
+        true
+    };
+    wait(
+        "mutual contacts after first frame",
+        &host,
+        &viewer,
+        |h, v| {
+            connected(h, v)
+                && h.control_granted
+                && v.control_granted
+                && RECEIVED.lock().unwrap().len() == probe().len()
+        },
+    );
+    end(&host, &viewer);
+    calls::dial_peer(
+        viewer.clone(),
+        hid.clone(),
+        Quality::Text,
+        true,
+        true,
+        false,
+    )?;
+    wait(
+        "directory redial requires approval",
+        &host,
+        &viewer,
+        |h, _| {
+            assert_eq!(STARTS.load(SeqCst), 1);
+            h.phase == Phase::Approval
+        },
+    );
+    confirm(&host, &viewer, false)?;
+    wait("confirmed view-only redial", &host, &viewer, |h, v| {
+        connected(h, v) && !h.control_granted && !v.control_granted
+    });
+    end(&host, &viewer);
+    assert_eq!(PRESENTED.load(SeqCst), 2);
+    assert_eq!(*RECEIVED.lock().unwrap(), probe());
+    for (device, name) in [(&host, "host"), (&viewer, "viewer")] {
+        device.state::<calls::Hub>().clear();
+        let db = std::fs::read(root.path().join(name).join("devices.sqlite")).unwrap();
+        for secret in [path.as_bytes(), b"WAN1-"] {
+            assert!(!db.windows(secret.len()).any(|w| w == secret));
+        }
+    }
+    Ok(())
+}

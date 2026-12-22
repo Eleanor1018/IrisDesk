@@ -4,8 +4,24 @@ use std::{
     sync::atomic::Ordering::SeqCst,
     time::{Duration, Instant},
 };
+mod first_share;
 
 fn wait(
+    name: &str,
+    host: &AppHandle,
+    viewer: &AppHandle,
+    mut check: impl FnMut(&Status, &Status) -> bool,
+) {
+    wait_state(name, host, viewer, |h, v| {
+        assert!(
+            h.invite.is_empty() && v.invite.is_empty(),
+            "private invitation exposed"
+        );
+        check(h, v)
+    })
+}
+
+fn wait_state(
     name: &str,
     host: &AppHandle,
     viewer: &AppHandle,
@@ -14,10 +30,6 @@ fn wait(
     let start = Instant::now();
     loop {
         let (h, v) = (host.snapshot(), viewer.snapshot());
-        assert!(
-            h.invite.is_empty() && v.invite.is_empty(),
-            "private invitation exposed"
-        );
         assert!(!h.clipboard_granted && !v.clipboard_granted);
         assert!(
             h.phase != Phase::Error && v.phase != Phase::Error,
@@ -50,6 +62,10 @@ fn main() -> Result<(), String> {
             .unwrap()
             .parse::<u16>()
             .is_ok());
+        let path = std::env::var("IRIS_FIXTURE_PROFILE_PATH").unwrap_or_default();
+        if !path.is_empty() {
+            return first_share::run(&server, &path);
+        }
         server
     };
     let (host, viewer) = (AppHandle::new(), AppHandle::new());

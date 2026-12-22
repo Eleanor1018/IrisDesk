@@ -21,10 +21,19 @@ pub struct Hub(Mutex<Option<Registration>>);
 
 struct Registration {
     directory: Directory,
+    server: String,
     generation: Arc<()>,
 }
 
 impl Hub {
+    pub fn matches(&self, local: &str, server: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|reg| reg.directory.id == local && reg.server == server)
+    }
+
     pub fn fill(&self, status: &mut Status) {
         let hub = self.0.lock().unwrap();
         let Some(Registration { directory: dir, .. }) = hub.as_ref() else {
@@ -63,17 +72,24 @@ impl Hub {
             return Ok(());
         }
         let endpoint = iris_directory::endpoint(server)?;
+        let address = app
+            .state::<Controller>()
+            .profile
+            .lock()
+            .unwrap()
+            .resolve(&endpoint)?;
         let key = crate::vault::local_key(true)?.ok_or("请先启用设备身份")?;
         let app_handle = app.clone();
         let mut guard = self.0.lock().unwrap();
         let generation = Arc::new(());
         let source = generation.clone();
-        let directory = Directory::connect(&endpoint, key, db.ids()?, move |from, msg| {
+        let directory = Directory::connect(&address, key, db.ids()?, move |from, msg| {
             incoming(&app_handle, &source, from, msg);
         })?;
         db.set_directory(&endpoint)?;
         *guard = Some(Registration {
             directory,
+            server: endpoint,
             generation,
         });
         Ok(())
@@ -95,7 +111,7 @@ impl Hub {
             return Err("该设备已离线".into());
         }
         Ok(Route {
-            server: dir.endpoint.clone(),
+            server: registration.server.clone(),
             local: dir.id.clone(),
             peer: peer.into(),
             sender: dir.sender.clone(),
@@ -107,6 +123,10 @@ impl Hub {
 #[tauri::command]
 pub fn set_directory(app: AppHandle, server: String) -> Result<(), String> {
     let service = app.state::<Controller>();
+    let _settings = service
+        .configuration
+        .try_lock()
+        .map_err(|_| "正在载入连接配置，请稍后重试")?;
     let guard = service.current.lock().unwrap();
     if guard
         .as_ref()
@@ -114,7 +134,9 @@ pub fn set_directory(app: AppHandle, server: String) -> Result<(), String> {
     {
         return Err("请先结束在线会话".into());
     }
-    app.state::<Hub>().install(&app, &server)
+    app.state::<Hub>().install(&app, &server)?;
+    service.profile.lock().unwrap().error.clear();
+    Ok(())
 }
 
 #[tauri::command]
