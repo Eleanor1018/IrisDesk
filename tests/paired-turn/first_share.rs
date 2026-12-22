@@ -40,13 +40,19 @@ fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), St
     approve(h.approval_id, control, false, host.state())
 }
 
-fn end(host: &AppHandle, viewer: &AppHandle) {
-    viewer.state::<Controller>().shutdown(false);
+fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
+    let (local, remote) = match stopped_by {
+        Role::Host => (host, viewer),
+        Role::Viewer => (viewer, host),
+    };
+    local.state::<Controller>().shutdown(false);
     wait("clean stop", host, viewer, |_, _| {
         host.finished() && viewer.finished()
     });
     assert_eq!(INPUTS.load(SeqCst), 0);
     assert_eq!(CAPTURES.load(SeqCst), 0);
+    assert!(local.snapshot().message.is_empty());
+    assert_eq!(remote.snapshot().message, "对方已结束会话");
 }
 
 pub fn run(server: &str, path: &str) -> Result<(), String> {
@@ -118,7 +124,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
                 && RECEIVED.lock().unwrap().len() == probe().len()
         },
     );
-    end(&host, &viewer);
+    end(&host, &viewer, Role::Viewer);
     calls::dial_peer(
         viewer.clone(),
         hid.clone(),
@@ -140,7 +146,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
     wait("confirmed view-only redial", &host, &viewer, |h, v| {
         connected(h, v) && !h.control_granted && !v.control_granted
     });
-    end(&host, &viewer);
+    end(&host, &viewer, Role::Host);
     assert_eq!(PRESENTED.load(SeqCst), 2);
 
     calls::set_access(host.clone(), vid.clone(), Access::View)?;
@@ -166,7 +172,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
                 && v.fps > 0
         },
     );
-    end(&host, &viewer);
+    end(&host, &viewer, Role::Viewer);
     calls::set_access(host.clone(), vid.clone(), Access::Ask)?;
 
     mock::clipboard::BUSY.store(true, SeqCst);
@@ -196,7 +202,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
             && h.fps > 0
             && v.fps > 0
     });
-    end(&host, &viewer);
+    end(&host, &viewer, Role::Host);
     mock::clipboard::BUSY.store(false, SeqCst);
     for paired in [false, true] {
         if paired {
