@@ -109,7 +109,18 @@ impl Profile {
 
     pub fn replace(&mut self, input: &str, db: &crate::Devices) -> Result<bool, String> {
         let previous = self.address.clone();
-        let old = self.alias.clone();
+        // A missing or unreadable connection.wss can leave the only copy
+        // of our alias in SQLite. Recover it on save, even before a restart.
+        let old = if self.alias.is_empty() {
+            let saved = db.directory()?;
+            if Self::reserved(&saved) {
+                saved
+            } else {
+                String::new()
+            }
+        } else {
+            self.alias.clone()
+        };
         self.save(input)?;
         match db.rebind_profile(&old, self.name()) {
             Ok(bound) => Ok(bound),
@@ -241,6 +252,33 @@ mod tests {
         assert!(db.directory_configured().unwrap());
         assert!(db.directory().unwrap().is_empty());
         assert!(db.peers().unwrap()[1].endpoint.is_empty());
+    }
+
+    #[test]
+    fn restoring_a_missing_profile_reconnects_only_its_own_directory() {
+        use crate::model::Access;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("devices.sqlite")).unwrap();
+        let mut p = Profile::open(dir.path());
+        p.save("wss://example.org/one").unwrap();
+        db.set_directory(p.name()).unwrap();
+        let id = "a".repeat(64);
+        db.pin(&id, "home", p.name()).unwrap();
+        db.set_access(&id, Access::Control).unwrap();
+        std::fs::remove_file(&p.file).unwrap();
+        let mut repaired = Profile::open(dir.path());
+        assert!(repaired.replace("wss://example.org/two", &db).unwrap());
+        assert_eq!(db.directory().unwrap(), repaired.name());
+        assert_eq!(db.peers().unwrap()[0].endpoint, repaired.name());
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
+
+        for independent in ["wss://other.org:443", ""] {
+            db.set_directory(independent).unwrap();
+            std::fs::remove_file(&repaired.file).unwrap();
+            let mut missing = Profile::open(dir.path());
+            assert!(!missing.replace("wss://example.org/one", &db).unwrap());
+            assert_eq!(db.directory().unwrap(), independent);
+        }
     }
 
     #[test]
