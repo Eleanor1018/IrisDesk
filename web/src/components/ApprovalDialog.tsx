@@ -254,12 +254,12 @@ export function ApprovalDialog({
               </div>
               {clipboardRequested ? (
                 <div className="setting-row">
-                  <span className="setting-label">剪贴板同步</span>
+                  <span className="setting-label">跨设备同步剪贴板</span>
                   <Switch
                     checked={allowClipboard}
                     onChange={onToggleClipboard}
                     disabled={busy}
-                    ariaLabel="剪贴板同步"
+                    ariaLabel="跨设备同步剪贴板"
                   />
                 </div>
               ) : null}
