@@ -165,6 +165,31 @@ impl Devices {
         tx.commit().map_err(|_| DB_ERROR.into())
     }
 
+    /// Profile aliases belong to this user, not to the peer's identity. Move
+    /// only references to this profile. Never transfer unattended access.
+    pub fn rebind_profile(&self, old: &str, new: &str) -> Result<bool, String> {
+        if old.is_empty() || old == new {
+            return Ok(false);
+        }
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(|_| DB_ERROR)?;
+        let bound = tx
+            .execute(
+                "UPDATE directory SET server=?2 WHERE slot=1 AND server=?1",
+                [old, new],
+            )
+            .map_err(|_| DB_ERROR)?
+            != 0;
+        if bound {
+            tx.execute("DELETE FROM direct_access", [])
+                .map_err(|_| DB_ERROR)?;
+        }
+        tx.execute("UPDATE peers SET endpoint=?2 WHERE endpoint=?1", [old, new])
+            .map_err(|_| DB_ERROR)?;
+        tx.commit().map_err(|_| DB_ERROR)?;
+        Ok(bound)
+    }
+
     // Claim before launching, even on Busy. Store only a digest for the
     // dial window plus clock skew, so a lost End cannot resurrect a call
     // after a restart or a directory reconnect.

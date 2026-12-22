@@ -123,16 +123,19 @@ fn set_service(server: String, app: tauri::AppHandle) -> Result<(), String> {
     if guard.as_ref().is_some_and(|run| !run.task.is_finished()) {
         return Err("请先结束当前会话".into());
     }
-    let old = controller.profile.lock().unwrap().name().to_owned();
-    let bound = !old.is_empty() && app.state::<Devices>().directory()? == old;
+    let db = app.state::<Devices>();
     let mut profile = controller.profile.lock().unwrap();
-    profile.save(&server)?;
-    let changed = old != profile.name();
+    let rebound = profile.replace(&server, &db)?;
+    let activate = !profile.name().is_empty()
+        && (rebound || !db.directory_configured()? || db.directory()? == profile.name());
     drop(profile);
-    if bound && changed {
-        app.state::<calls::Hub>().install(&app, "")?;
-    } else if !server.is_empty() && !app.state::<Devices>().directory_configured()? {
-        drop(guard);
+    if rebound {
+        // Invalidate old routes while launches are still excluded. Reopen
+        // outside the session lock, including slow OS credential lookups.
+        app.state::<calls::Hub>().clear();
+    }
+    drop(guard);
+    if activate {
         restore_directory(app.clone());
     }
     Ok(())
