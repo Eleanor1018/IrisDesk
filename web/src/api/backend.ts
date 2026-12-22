@@ -35,9 +35,12 @@ export interface SavedPeer {
 export interface Status {
   phase: Phase;
   approvalId: string;
+  approvalRemainingSecs: number;
   clipboardRequested: boolean;
   role: Role;
   server: string;
+  defaultServer: string;
+  serviceError: string;
   directory: string;
   presence: PresenceState;
   checkCode: string;
@@ -46,6 +49,8 @@ export interface Status {
   reconnecting: boolean;
   viewOnly: boolean;
   invite: string;
+  inviteRemainingSecs: number;
+  clipboardWarning: string;
   peer: string;
   peerId: string;
   message: string;
@@ -54,12 +59,15 @@ export interface Status {
   rtt: number;
   width: number;
   height: number;
+  connectMs: number;
+  recoveryMs: number;
   hardware: string;
   devices: SavedDevice[];
   peers: SavedPeer[];
 }
 
 export interface DialPeerOptions {
+  clipboard: boolean;
   peerId: string;
   quality: QualityMode;
   hardware: boolean;
@@ -85,9 +93,12 @@ export interface StartOptions {
 export const INITIAL_IDLE_STATUS: Status = {
   phase: 'idle',
   approvalId: '',
+  approvalRemainingSecs: 0,
   clipboardRequested: false,
   role: null,
   server: '',
+  defaultServer: '',
+  serviceError: '',
   directory: '',
   presence: 'off',
   checkCode: '',
@@ -96,6 +107,8 @@ export const INITIAL_IDLE_STATUS: Status = {
   reconnecting: false,
   viewOnly: false,
   invite: '',
+  inviteRemainingSecs: 0,
+  clipboardWarning: '',
   peer: '',
   peerId: '',
   message: '',
@@ -104,6 +117,8 @@ export const INITIAL_IDLE_STATUS: Status = {
   rtt: 0,
   width: 0,
   height: 0,
+  connectMs: 0,
+  recoveryMs: 0,
   hardware: '',
   devices: [],
   peers: [],
@@ -186,6 +201,24 @@ export function isValidDirectoryUrl(value: string): boolean {
   return validateDirectoryUrl(value) === null;
 }
 
+export function isValidServiceUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'wss:' && parsed.host.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+const PRIVATE_ALIAS_PATTERN =
+  /(?:wss:\/\/)?[^\s/:]*\.irisdesk\.invalid(?::\d+)?(?:\/[^\s]*)?/gi;
+
+export function sanitizePrivateAlias(text: string): string {
+  return text.replace(PRIVATE_ALIAS_PATTERN, '公网服务');
+}
+
 export function formatShortPeerId(peerId: string): string {
   const trimmed = peerId.trim();
   if (trimmed.length <= 14) return trimmed;
@@ -219,6 +252,10 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     : [];
 
   const peerId = typeof raw.peerId === 'string' && isValidPeerId(raw.peerId) ? raw.peerId : '';
+  const rawDefaultServer = typeof raw.defaultServer === 'string' ? raw.defaultServer.trim() : '';
+  const defaultServer =
+    rawDefaultServer && isValidServiceUrl(rawDefaultServer) ? rawDefaultServer : '';
+  const serviceError = typeof raw.serviceError === 'string' ? raw.serviceError.trim() : '';
   const rawDirectory = typeof raw.directory === 'string' ? raw.directory.trim() : '';
   const directory = rawDirectory && isValidDirectoryUrl(rawDirectory) ? rawDirectory : '';
   const presence: PresenceState =
@@ -253,8 +290,14 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     phase,
     role,
     approvalId: typeof raw.approvalId === 'string' ? raw.approvalId : '',
+    approvalRemainingSecs:
+      typeof raw.approvalRemainingSecs === 'number' && Number.isFinite(raw.approvalRemainingSecs)
+        ? Math.max(0, Math.ceil(raw.approvalRemainingSecs))
+        : 0,
     clipboardRequested: raw.clipboardRequested === true,
     server: typeof raw.server === 'string' ? raw.server : '',
+    defaultServer,
+    serviceError,
     directory,
     presence,
     checkCode: typeof raw.checkCode === 'string' ? raw.checkCode : '',
@@ -263,6 +306,13 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     reconnecting: raw.reconnecting === true,
     viewOnly: raw.viewOnly === true,
     invite: typeof raw.invite === 'string' ? raw.invite : '',
+    inviteRemainingSecs:
+      typeof raw.inviteRemainingSecs === 'number' &&
+      Number.isFinite(raw.inviteRemainingSecs) &&
+      raw.inviteRemainingSecs > 0
+        ? Math.floor(raw.inviteRemainingSecs)
+        : 0,
+    clipboardWarning: typeof raw.clipboardWarning === 'string' ? raw.clipboardWarning.trim() : '',
     peer: typeof raw.peer === 'string' ? raw.peer : '',
     peerId,
     message: typeof raw.message === 'string' ? raw.message : '',
@@ -271,10 +321,18 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     rtt: typeof raw.rtt === 'number' && Number.isFinite(raw.rtt) ? raw.rtt : 0,
     width: typeof raw.width === 'number' && Number.isFinite(raw.width) ? raw.width : 0,
     height: typeof raw.height === 'number' && Number.isFinite(raw.height) ? raw.height : 0,
+    connectMs: normalizeDurationMs(raw.connectMs),
+    recoveryMs: normalizeDurationMs(raw.recoveryMs),
     hardware: typeof raw.hardware === 'string' ? raw.hardware : '',
     devices,
     peers,
   };
+}
+
+function normalizeDurationMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  if (value <= 0 || value > 86_400_000) return 0;
+  return Math.round(value);
 }
 
 /**
@@ -300,9 +358,9 @@ export function formatBackendError(error: unknown, sensitiveSecret?: string): st
 
   const secret = sensitiveSecret?.trim();
   if (secret && secret.length >= 4 && raw.includes(secret)) {
-    return raw.split(secret).join('***');
+    raw = raw.split(secret).join('***');
   }
-  return raw;
+  return sanitizePrivateAlias(raw);
 }
 
 function assertDesktop(): void {
@@ -365,6 +423,15 @@ export async function forgetPeer(peerId: string): Promise<void> {
   await invoke<void>('forget_peer', { peerId });
 }
 
+export async function setService(server: string): Promise<void> {
+  assertDesktop();
+  const trimmed = server.trim();
+  if (trimmed && !isValidServiceUrl(trimmed)) {
+    throw new Error('请输入有效的 wss:// 服务器地址。');
+  }
+  await invoke<void>('set_service', { server: trimmed });
+}
+
 export async function setDirectory(server: string): Promise<void> {
   assertDesktop();
   const trimmed = server.trim();
@@ -385,6 +452,7 @@ export async function dialPeer(options: DialPeerOptions): Promise<void> {
     hardware: options.hardware === true,
     relay: options.relay === true,
     pixelPerfect: options.pixelPerfect === true,
+    clipboard: options.clipboard === true,
   });
 }
 
@@ -393,4 +461,36 @@ export async function setPeerAccess(peerId: string, access: PeerAccess): Promise
   if (!isValidPeerId(peerId)) throw new Error('设备 ID 无效。');
   if (!VALID_PEER_ACCESS.has(access)) throw new Error('访问权限无效。');
   await invoke<void>('set_access', { peerId, access });
+}
+
+export async function dismissResult(message: string): Promise<void> {
+  assertDesktop();
+  await invoke<void>('dismiss_result', { message });
+}
+
+export async function setHostMedia(quality: QualityMode, hardware: boolean): Promise<void> {
+  assertDesktop();
+  const mode: QualityMode = quality === 'smooth' ? 'smooth' : 'text';
+  await invoke<void>('set_host_media', {
+    quality: mode,
+    hardware: hardware === true,
+  });
+}
+
+export type DesktopSetting = 'background' | 'autostart' | 'notifications' | 'keepAwake';
+
+export type DesktopSettings = Record<Exclude<DesktopSetting, 'autostart'>, boolean> & {
+  autostart: boolean | null;
+  trayAvailable: boolean;
+  awakeFailed: boolean;
+};
+
+export function getDesktopSettings(): Promise<DesktopSettings> {
+  assertDesktop();
+  return invoke<DesktopSettings>('desktop_settings');
+}
+
+export function setDesktopSetting(key: DesktopSetting, enabled: boolean): Promise<DesktopSettings> {
+  assertDesktop();
+  return invoke<DesktopSettings>('set_desktop_setting', { key, enabled });
 }

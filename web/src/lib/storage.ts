@@ -89,11 +89,58 @@ export function isValidWssUrl(value: string): boolean {
   }
 }
 
+export function isPrivateServiceAlias(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      parsed.protocol === 'wss:' &&
+      (host === 'irisdesk.invalid' || host.endsWith('.irisdesk.invalid'))
+    );
+  } catch {
+    return trimmed.toLowerCase().includes('.irisdesk.invalid');
+  }
+}
+
+export function hasCredentialPath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.pathname !== '' && parsed.pathname !== '/') ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0 ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function maskServerUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (isPrivateServiceAlias(trimmed)) return '专属公网服务';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'wss:' || !parsed.host) return 'wss://•••';
+    const base = `wss://${parsed.host}`;
+    return hasCredentialPath(trimmed) ? `${base}/•••` : base;
+  } catch {
+    return 'wss://•••';
+  }
+}
+
 export function formatServerHost(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return '局域网';
+  if (isPrivateServiceAlias(trimmed)) return '公网';
   try {
-    return new URL(trimmed).host || trimmed;
+    return new URL(trimmed).host || '公网';
   } catch {
     return trimmed;
   }

@@ -1,0 +1,110 @@
+// Standalone C++17 regression test. No bus, display, portal or input devices.
+#include "portal_input_linux.hpp"
+
+#include <cassert>
+#include <tuple>
+
+namespace {
+using namespace iris::linux_capture;
+using namespace std::chrono_literals;
+constexpr Monitor screen{73, 1, 0, 1440, 900};
+constexpr PortalEvent blur{IRIS_EVENT_RELEASE_ALL, 0, 0, 0, 0};
+constexpr PortalEvent ctrl{IRIS_EVENT_KEY, 29, 1, 0, 0};
+constexpr PortalEvent press{IRIS_EVENT_BUTTON, 65535, 65535, 1, 1};
+constexpr PortalEvent wheel{IRIS_EVENT_SCROLL, 50, -2, 0, 0};
+
+struct Recorder {
+  using Event = std::tuple<int, int, int>;
+  std::vector<Event> events;
+  PortalInput input;
+  bool granted = true;
+
+  bool dispatch(PortalEvent event) { return input.dispatch(*this, screen, event); }
+  bool motion(uint32_t node, double x, double y) {
+    assert(node == screen.node && x >= 0 && x < screen.width && y >= 0 && y < screen.height);
+    if (!granted)
+      return false;
+    events.emplace_back(IRIS_EVENT_MOTION, int(x), int(y));
+    return true;
+  }
+  bool change(int kind, int code, bool pressed) {
+    if (!granted)
+      return false;
+    events.emplace_back(kind, code, pressed);
+    return true;
+  }
+  bool axis(uint32_t axis, int steps) {
+    events.emplace_back(IRIS_EVENT_SCROLL, axis, steps);
+    return true;
+  }
+};
+
+void permissions() {
+  for (auto devices : {0u, 1u, 2u, 4u, 7u})
+    assert(!screen.can_control(devices));
+  assert(screen.can_control(3u));
+  auto stream = screen;
+  stream.source = 2;
+  assert(!stream.can_control(3));
+  stream = screen;
+  stream.height = 0;
+  assert(!stream.can_control(3));
+  stream = screen;
+  stream.node = 0;
+  assert(!stream.can_control(3));
+  Recorder out;
+  out.granted = false;
+  assert(!out.dispatch(press) && !out.dispatch(ctrl) && out.events.empty());
+}
+
+void pointer_and_focus() {
+  Recorder out;
+  assert(out.dispatch(wheel) && out.events.empty());
+  assert(out.dispatch(ctrl) && out.dispatch(ctrl));
+  assert(out.dispatch(press) && out.dispatch(press));
+  assert(out.dispatch(wheel) && out.dispatch(blur) && out.dispatch(blur));
+  assert(out.dispatch(wheel)); // No position after blur.
+  assert((out.events == std::vector<Recorder::Event>{
+      {IRIS_EVENT_KEY, 29, 1}, {IRIS_EVENT_MOTION, 1439, 899},
+      {IRIS_EVENT_BUTTON, 1, 1}, {IRIS_EVENT_MOTION, 1439, 899},
+      {IRIS_EVENT_SCROLL, 1, 32}, {IRIS_EVENT_SCROLL, 0, -2},
+      {IRIS_EVENT_BUTTON, 1, 0}, {IRIS_EVENT_KEY, 29, 0}}));
+}
+
+void text() {
+  Recorder out;
+  assert(out.dispatch(ctrl));
+  assert(out.dispatch({IRIS_EVENT_TEXT, 'A', 0, 0, 0}));
+  assert(out.dispatch({IRIS_EVENT_TEXT, 0x96ea, 0, 0, 0}));
+  assert((out.events == std::vector<Recorder::Event>{
+      {IRIS_EVENT_KEY, 29, 1}, {IRIS_EVENT_KEY, 29, 0},
+      {IRIS_EVENT_TEXT, 'A', 1}, {IRIS_EVENT_TEXT, 'A', 0},
+      {IRIS_EVENT_TEXT, 0x010096ea, 1}, {IRIS_EVENT_TEXT, 0x010096ea, 0}}));
+  for (int code : {-1, 0, 9, 10, 127, 0x80, 0x9f, 0xd800, 0xdfff, 0x110000})
+    assert(!out.dispatch({IRIS_EVENT_TEXT, code, 0, 0, 0}));
+}
+
+void backlog() {
+  PortalQueue queue;
+  Recorder out;
+  assert(!queue.push({IRIS_EVENT_MOTION, -1, 0, 0, 0}));
+  assert(!queue.push({IRIS_EVENT_BUTTON, 0, 0, 4, 1}));
+  assert(!queue.push({IRIS_EVENT_KEY, 248, 1, 0, 0}));
+  for (int i = 0; i < 1024; ++i)
+    assert(queue.push({IRIS_EVENT_MOTION, i, i, 0, 0}));
+  assert(queue.drain(out) && out.events.size() == 1);
+  for (int i = 0; i < 512; ++i)
+    assert(queue.push(ctrl));
+  assert(!queue.push(press));
+  assert(queue.push(blur) && queue.drain(out) && out.events.size() == 1);
+  assert(queue.push(press, std::chrono::steady_clock::now() - 2s));
+  assert(!queue.drain(out) && out.events.size() == 1);
+}
+} // namespace
+
+int main() {
+  permissions();
+  pointer_and_focus();
+  text();
+  backlog();
+}

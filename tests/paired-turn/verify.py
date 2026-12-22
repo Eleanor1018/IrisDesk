@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import importlib.util
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -22,10 +23,12 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target, fail_once):
+def build(repo, temp, target, fail_once, force_both, *, live=False):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
+    if live:
+        manifest = replace_once(manifest, 'path = "directory"', 'path = ' + crates + 'directory"')
     (temp / "Cargo.toml").write_text(manifest)
     shutil.copy(repo / "Cargo.lock", temp / "Cargo.lock")
     src = temp / "src"
@@ -45,11 +48,24 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     main = head + main.replace("#[tauri::command]", "") + (HERE / "scenario.rs").read_text()
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
+    shutil.copy(HERE / "first_share.rs", src)
+    shutil.copy(app / "service.rs", src)
     for file in ("session.rs", "calls.rs", "devices.rs"):
         body = (app / file).read_text().replace("#[tauri::command]", "")
+        if force_both and file == "calls.rs":
+            # Match the viewer's forced policy on the fixture's host as well.
+            body = replace_once(body, "relay: false,", "relay: true,")
         if file != "devices.rs":
             body = replace_once(body, "crate::vault::local_key(", "crate::vault::local_key(&app, ")
-        if file == "session.rs" and fail_once:
+        if fail_once == "allocation" and file == "calls.rs":
+            # Observe the real retry without injecting an error into Rust.
+            anchor = "self.recovery.advance(Instant::now())?;"
+            body = replace_once(body, anchor, anchor + """
+                if self.recovery.round == 1 {
+                    std::fs::write("failed-once", b"").unwrap();
+                }
+            """)
+        elif file == "session.rs" and fail_once and fail_once != "allocation":
             # Inject one failure in the temporary session copy only. The last
             # case lets a now-obsolete invitation race the next round's Dial.
             if fail_once == "host-after-offer":
@@ -61,9 +77,11 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
                 """
                 after = ""
             else:
-                anchor = "pending.extend(self.transport.poll()?);"
-                role = "self.options.host()" if fail_once == "host" else "!self.options.host()"
-                before = f"let inject = {role} && self.call.as_ref().is_some_and(|c| c.recovering());"
+                anchor = "pending.extend(messages);"
+                role = "self.options.host()" if fail_once.endswith("host") else "!self.options.host()"
+                when = ("self.transport.checking_ice() && self.step == Step::Connecting"
+                        if fail_once.startswith("initial-") else "self.call.as_ref().is_some_and(|c| c.recovering())")
+                before = f"let inject = {role} && {when};"
                 after = anchor
             body = replace_once(body, anchor, before + """
             static FAILED: AtomicBool = AtomicBool::new(false);
@@ -74,6 +92,13 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
             }
             """ + after)
         (src / file).write_text(body)
+
+    cargo = ["cargo", "build", "--offline", "-j", "2", "--target-dir", str(target)]
+    env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0")
+    if live:
+        # Use the unmodified directory client and the platform trust store.
+        subprocess.run(cargo, check=True, cwd=temp, env=env)
+        return
 
     # Apple native-tls doesn't consult SSL_CERT_FILE. Trust only the fixture's
     # additional CA in the generated directory client, with hostname checks on.
@@ -93,30 +118,126 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
         let connector = tokio_tungstenite::Connector::NativeTls(tls);
         let (mut socket, _) = connect_async_tls_with_config(url, Some(config), true, Some(connector))""")
     (copy / "src/lib.rs").write_text(client)
-    cargo = ["cargo", "build", "--offline", "-j", "2", "--target-dir", str(target)]
-    env = dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0")
     subprocess.run(cargo, check=True, cwd=temp, env=env)
     subprocess.run(cargo + ["--locked", "--manifest-path", str(repo / "server/Cargo.toml")],
                    check=True, cwd=temp, env=env)
 
 
-async def copy_stream(reader, writer):
+class Network:
+    """Only the fixture's existing sockets are cut. The system route never changes."""
+    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation, first_share=False):
+        self.profile_path = f"/fixture-{os.urandom(12).hex()}" if first_share else ""
+        self.fail_allocation = fail_allocation
+        self.rejected = 0
+        self.handover = handover
+        self.slow_turn = slow_turn
+        self.stop = stop
+        self.replacement = replacement
+        self.source = IP
+        self.reopened = set()
+        self.connections = {"TURN": set(), "signal": set(), "presence": set()}
+        self.offline = False
+        self.retired = set()
+        self.discarded = 0
+
+    def discard(self, writer):
+        if writer not in self.retired:
+            return False
+        self.discarded += 1
+        return True
+
+    def blocked(self, kind):
+        return self.offline and (self.handover != "directory" or kind == "presence")
+
+    async def interrupt(self):
+        groups = self.connections if self.handover else {"TURN": self.connections["TURN"]}
+        if self.handover == "directory":
+            groups = {"presence": self.connections["presence"]}
+        if not all(groups.values()):
+            raise RuntimeError("Expected open connections on every affected path")
+        self.offline = bool(self.handover)
+        for name, streams in groups.items():
+            print(f"Interrupting {len(streams)} {name} connections", flush=True)
+            for front, back in list(streams):
+                if self.handover in ("stall", "jitter"):
+                    # Simulate an old NAT binding that silently drops traffic.
+                    self.retired.update([front, back])
+                else:
+                    front.transport.abort()
+                    back.transport.abort()
+        if self.handover == "jitter":
+            await asyncio.sleep(1.2)
+            self.retired.clear()
+            self.offline = False
+            if not self.discarded:
+                raise RuntimeError("No traffic discarded during jitter")
+            print("Original route available again", flush=True)
+        elif self.offline:
+            await asyncio.sleep(4)
+            self.source = self.replacement or IP
+            self.offline = False
+            print("Replacement route available", flush=True)
+
+
+async def copy_stream(reader, writer, network):
     while chunk := await reader.read(65536):
+        if network.discard(writer):
+            continue
         writer.write(chunk)
         await writer.drain()
 
 
-async def bridge(reader, writer, port, *, streams=None, header=b"", tls=None):
-    upstream = None
+async def delayed_stream(reader, writer, network):
+    # Delay each packet independently. Sleeping in copy_stream would also
+    # throttle throughput and distort the traffic that triggers ICE checks.
+    queue = asyncio.Queue(maxsize=64)
+    loop = asyncio.get_running_loop()
+
+    async def collect():
+        while True:
+            try:
+                chunk = await reader.read(65536)
+            except OSError:
+                chunk = b""
+            await queue.put((loop.time() + 0.290, chunk))
+            if not chunk:
+                return
+
+    task = asyncio.create_task(collect())
     try:
-        other, upstream = await asyncio.open_connection(IP, port, ssl=tls)
+        while True:
+            due, chunk = await queue.get()
+            if not chunk:
+                return
+            await asyncio.sleep(max(0, due - loop.time()))
+            if not network.discard(writer):
+                writer.write(chunk)
+                await writer.drain()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def bridge(reader, writer, port, network, kind, *, header=b"", tls=None):
+    upstream = None
+    streams = network.connections[kind]
+    try:
+        if network.blocked(kind):
+            return
+        source = network.source
+        other, upstream = await asyncio.open_connection(
+            IP, port, ssl=tls, local_addr=(source, 0))
+        if network.blocked(kind) or network.source != source:
+            return
+        if network.replacement and upstream.get_extra_info("sockname")[0] == network.replacement:
+            network.reopened.add(kind)
         if header:
             upstream.write(header)
             await upstream.drain()
-        if streams is not None:
-            streams.add((writer, upstream))
-        pipes = [asyncio.create_task(copy_stream(reader, upstream)),
-                 asyncio.create_task(copy_stream(other, writer))]
+        streams.add((writer, upstream))
+        downstream = delayed_stream if kind == "TURN" and network.slow_turn else copy_stream
+        pipes = [asyncio.create_task(copy_stream(reader, upstream, network)),
+                 asyncio.create_task(downstream(other, writer, network))]
         try:
             await asyncio.wait(pipes, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -126,8 +247,7 @@ async def bridge(reader, writer, port, *, streams=None, header=b"", tls=None):
     except (OSError, asyncio.IncompleteReadError):
         pass
     finally:
-        if streams is not None:
-            streams.discard((writer, upstream))
+        streams.discard((writer, upstream))
         writer.close()
         if upstream:
             upstream.close()
@@ -137,25 +257,29 @@ def local_port(server):
     return server.sockets[0].getsockname()[1]
 
 
-async def run_client(binary, repo, temp, ca, wss, streams):
+async def run_client(binary, repo, temp, ca, wss, network):
     env = dict(os.environ, IRIS_WSS_URL=f"wss://{IP}:{local_port(wss)}",
                SSL_CERT_FILE=str(ca), RUST_BACKTRACE="0", HOME=str(temp), TMPDIR=str(temp))
     variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     env[variable] = str(repo / "native/out")
+    env["IRIS_FIXTURE_STOP"] = network.stop or ""
+    env["IRIS_FIXTURE_HANDOVER"] = network.handover or ""
+    env["IRIS_FIXTURE_PROFILE_PATH"] = network.profile_path
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
             marker = temp / "cut-turn"
             while child.returncode is None and not marker.exists():
                 await asyncio.sleep(.01)
-            if child.returncode is not None or not streams:
-                raise RuntimeError("First stream did not establish any TURN connections")
-            print(f"Closing {len(streams)} existing TURN/TCP connections", flush=True)
-            for front, back in list(streams):
-                front.transport.abort()
-                back.transport.abort()
+            if child.returncode is not None:
+                raise RuntimeError("Session failed before network interruption")
+            await network.interrupt()
             if await child.wait() != 0:
                 raise RuntimeError("Session assertions failed")
+            if network.replacement:
+                if network.reopened != set(network.connections):
+                    raise RuntimeError("Some services did not use the replacement source")
+                print("PASS fresh source IP for TURN, signaling and presence")
         await asyncio.wait_for(exercise(), timeout=150)
     finally:
         if child.returncode is None:
@@ -163,14 +287,17 @@ async def run_client(binary, repo, temp, ca, wss, streams):
             await child.wait()
 
 
-async def run(repo, temp, target, fixture, ice):
+async def run(repo, temp, target, fixture, ice, network):
     # Only the relay address advertised by this isolated CrossDesk is changed.
-    streams = set()
     original = json.loads(ice["CROSSDESK_ICE_SERVERS"])[0]["urls"][0]
     turn_port = int(re.fullmatch(r"turn:127\.0\.0\.1:(\d+)\?transport=tcp", original)[1])
 
     async def turn(reader, writer):
-        await bridge(reader, writer, turn_port, streams=streams)
+        if network.fail_allocation and not (temp / "failed-once").exists():
+            network.rejected += 1
+            writer.transport.abort()
+            return
+        await bridge(reader, writer, turn_port, network, "TURN")
 
     gate = await asyncio.start_server(turn, IP, 0)
     async with gate:
@@ -203,12 +330,22 @@ async def run(repo, temp, target, fixture, ice):
                         except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
                             writer.close()
                             return
+                        if network.profile_path:
+                            # Both WebSocket services must use the private path.
+                            # Simulate the reverse proxy stripping this prefix.
+                            prefix = b"GET " + network.profile_path.encode()
+                            if not request.startswith((prefix + b"/", prefix + b" ")):
+                                writer.close()
+                                return
+                            suffix = request[len(prefix):]
+                            request = b"GET /" + suffix.removeprefix(b"/")
                         directory = request.startswith(b"GET /iris/presence ")
-                        await bridge(reader, writer, presence if directory else port,
+                        await bridge(reader, writer, presence if directory else port, network,
+                                     "presence" if directory else "signal",
                                      header=request, tls=None if directory else outgoing)
 
                     async with await asyncio.start_server(route, IP, 0, ssl=incoming) as wss:
-                        await run_client(target / "debug/iris-turn-check", repo, temp, ca, wss, streams)
+                        await run_client(target / "debug/iris-turn-check", repo, temp, ca, wss, network)
                 finally:
                     if broker.returncode is None:
                         broker.terminate()
@@ -221,9 +358,32 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="IrisDesk checkout")
     parser.add_argument("--target-dir", type=Path, help="optional, reusable Cargo build directory")
-    parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer"],
-                        help="also simulate one unilateral failure during recovery")
+    parser.add_argument("--first-share", action="store_true",
+                        help="start from empty profiles, share by code, then call from the directory")
+    parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
+                                                "initial-host", "initial-viewer", "allocation"],
+                        help="simulate one failure during initial ICE or recovery")
+    parser.add_argument("--handover", choices=["drop", "stall", "directory", "jitter"],
+                        help="replace all routes, disconnect only presence, or briefly drop traffic")
+    parser.add_argument("--replacement-source", type=ipaddress.IPv4Address,
+                        help="a second local IPv4 source to bind on new loopback upstream sockets")
+    parser.add_argument("--slow-turn", action="store_true",
+                        help="force both peers through TURN with 290 ms per downstream leg")
+    parser.add_argument("--stop-offline", choices=["host", "viewer"],
+                        help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
+    if options.first_share and any((options.handover, options.fail_once, options.stop_offline,
+                                    options.replacement_source, options.slow_turn)):
+        parser.error("--first-share is independent of fault and delay scenarios")
+    if options.handover in ("directory", "jitter") and (options.fail_once or options.replacement_source):
+        parser.error("continuity tests require the original route and no additional failure")
+    if options.stop_offline and (options.handover != "drop" or options.fail_once
+                                 or options.replacement_source):
+        parser.error("--stop-offline requires --handover drop without another fault or source change")
+    source = options.replacement_source
+    if source and (not options.handover or source.is_unspecified or source.is_multicast
+                   or str(source) == IP):
+        parser.error("--replacement-source requires --handover and a different local address")
     repo = options.repo.resolve()
     if sys.platform not in {"darwin", "linux"}:
         parser.error("Use a macOS or Linux host")
@@ -239,12 +399,25 @@ def main():
     with tempfile.TemporaryDirectory(prefix="iris-turn-") as work:
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
-        build(repo, temp, target, options.fail_once)
+        allocation = options.fail_once == "allocation"
+        build(repo, temp, target, options.fail_once, options.slow_turn or allocation)
+        network = Network(options.handover, str(source) if source else None,
+                          options.slow_turn, options.stop_offline, allocation, options.first_share)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
-            asyncio.run(run(repo, temp, target, fixture, ice))
+            asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():
-            raise RuntimeError("Single-sided recovery fault was not exercised")
-    print("PASS paired TURN interruption and recovery")
+            raise RuntimeError("Requested fault did not exercise a retry")
+        if allocation:
+            if not network.rejected:
+                raise RuntimeError("No initial TURN connections were rejected")
+            print(f"PASS retried after {network.rejected} rejected TURN connections")
+    if options.first_share:
+        print("PASS first share and confirmed directory redial")
+    elif options.handover in ("directory", "jitter"):
+        print("PASS paired TURN stream continuity")
+    else:
+        print("PASS paired TURN offline stop" if options.stop_offline
+              else "PASS paired TURN interruption and recovery")
 
 
 if __name__ == "__main__":

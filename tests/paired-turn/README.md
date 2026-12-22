@@ -1,6 +1,6 @@
-# 已配对设备的 TURN 断线恢复验收
+# 首次共享与已配对设备的 TURN 断线恢复验收
 
-本机运行两个临时客户端、IrisDesk 在线目录、CrossDesk 信令和 Pion TURN/TCP。两个身份预先互存到独立的内存数据库，测试从已配对状态开始。会话建立并完成首帧确认后，夹具关闭本次测试已经建立的中继 TCP 连接，保留监听端口与信令，等待双方自行恢复。全程使用真实 MiniRTC，不改动心跳、超时或重连状态。
+本机运行两个临时客户端、IrisDesk 在线目录、CrossDesk 信令和 Pion TURN/TCP。默认测试从已配对状态开始，两个身份预先互存到独立的内存数据库。会话建立并完成首帧确认后，夹具关闭本次测试已经建立的中继 TCP 连接，保留监听端口与信令，等待双方自行恢复。全程使用真实 MiniRTC，不改动心跳、超时或重连状态。
 
 ## 准备
 
@@ -23,6 +23,22 @@ cargo fetch --locked --manifest-path server/Cargo.toml
 python3 tests/paired-turn/verify.py
 ```
 
+## 首次共享
+
+```sh
+python3 tests/paired-turn/verify.py --first-share
+```
+
+两台临时设备各自启用身份与在线目录，从空数据库开始。回环代理要求信令和在线目录都使用同一随机私有路径。共享端选择服务别名，主控端只输入一次性邀请码，后端负责选择默认服务。双方核对后首次允许控制，夹具在解码后暂停展示，检查此时双方都没有联系人。首帧展示并确认后，两端应互相显示为在线，权限均为每次询问。断开后从设备列表再次拨号，必须重新确认。第二次只允许观看，验证没有新增键鼠输入，数据库也没有私有路径或邀请码。
+
+再从设备列表申请剪贴板，先拒绝同步并继续观看，再重新申请、单独授权并双向传输 16 KiB 测试文本。夹具切断本次 TURN 连接，检查重连时旧授权失效，恢复画面后同步仍关闭。免确认设备收到请求也不会开启剪贴板。
+
+夹具还会模拟免确认时采集启动超过 2 秒、剪贴板写入失败以及手动和设备列表呼叫被拒绝。检查慢启动和写入失败时仍能传输画面、双方均可主动结束会话并看到正确提示、拒绝后不启动采集。系统采集、输入和剪贴板由测试替身提供。
+
+此场景可复用 `--target-dir`，单独运行，不叠加断网或延迟选项。
+
+## 故障恢复
+
 以下附加用例在真实中继断开后，让测试副本中的一端在首次重连时报告一次网络故障。`host` 在发布邀请前失败，`viewer` 在加入前失败，`host-after-offer` 在邀请发出后立即失败，考验主控收到旧邀请与新轮次通知时的处理。双方必须在同一呼叫内协调下一轮 `Dial`，重新核验身份、授权、首帧和输入。
 
 ```sh
@@ -31,17 +47,68 @@ python3 tests/paired-turn/verify.py --fail-once viewer
 python3 tests/paired-turn/verify.py --fail-once host-after-offer
 ```
 
+首次建连也有三个独立用例。`initial-host` 和 `initial-viewer` 在指定端开始 ICE 后模拟一次中断。`allocation` 在 TCP 层拒绝首轮所有 TURN 连接，直到客户端自行发起下一轮。该用例强制双方使用中继，不向 Rust 注入报错。三项都要求第一次出画前只启动一次采集，之后切断中继还要能再次恢复。
+
+```sh
+python3 tests/paired-turn/verify.py --fail-once initial-host --slow-turn
+python3 tests/paired-turn/verify.py --fail-once initial-viewer --slow-turn
+python3 tests/paired-turn/verify.py --fail-once allocation
+```
+
+## 自动化换网
+
+两种模式都先确认有实际的 TURN、WSS 信令和在线目录连接，再将三类连接一起切断，模拟 4 秒无网络。`drop` 立即关闭旧套接字。`stall` 让旧连接继续接受写入但不再转发任何字节，模拟旧路由失效后 TCP 未及时报告断开的情况。恢复后只允许新连接通过。
+
+```sh
+python3 tests/paired-turn/verify.py --handover drop
+python3 tests/paired-turn/verify.py --handover stall
+```
+
+可选的 `--replacement-source` 参数让测试代理在新连接上绑定另一个已存在的本机 IPv4 地址。测试会核对三类连接的实际源地址，目标始终为本机回环地址。不会切换网卡、加入 Wi-Fi 或修改路由。macOS 示例使用当前 Wi-Fi 接口的地址，若接口名称不同请相应替换。
+
+```sh
+python3 tests/paired-turn/verify.py --handover stall --replacement-source "$(ipconfig getifaddr en0)"
+```
+
+从触发中断到重新确认首帧的总时长包含断网、检测、释放旧资源、目录上线和重新协商。此测试覆盖服务端观察到的源地址变化，真实无线接入、DHCP、运营商 NAT 和跨设备时延仍需单独验收。
+
+附加 `--slow-turn` 可以让测试副本中的两端都强制中继，并给每条中继下行增加 290 毫秒的固定延迟。这样一次往返至少需要 580 毫秒，可在高延迟下验证首次出画和换网后的重新协商。该选项可单独使用，也可和以上两种中断模式组合。
+
+用 `--handover drop --stop-offline host` 或 `--handover drop --stop-offline viewer` 检查离线期间主动结束的情况。两端的旧输入和采集都退出且双方目录都离线后，指定的一端停止。重新上线后双方都必须退出原呼叫，总共只能有一次采集和一次首帧确认。
+
+## 验证串流连续性
+
+`directory` 只中断在线目录 4 秒，要求双方先看到目录离线，再恢复互见。信令和中继照常传输。`jitter` 将三类连接的流量丢弃 1.2 秒，保留原套接字并恢复转发。代理会核对故障期间确有数据被丢弃。
+
+```sh
+python3 tests/paired-turn/verify.py --handover directory
+python3 tests/paired-turn/verify.py --handover jitter
+```
+
+这两种测试不更换源地址，不叠加其他故障。连续观察至少 9 秒，须保持同一场串流、一次采集、一次首帧确认、原键鼠权限和输入记录。主控应再次收到画面。随后撤权，双方都应退出。成功时输出 `PASS paired TURN stream continuity`。
+
 验收使用 Cargo 离线构建，默认将源码副本、编译产物和证书放在临时目录。反复运行可用 `--target-dir ./target` 保留编译缓存。首次准备完成后，运行无需云服务、真实设备、辅助功能、真实键鼠输入、屏幕录制或系统信任库变更。
 
 ## 验收标准
 
 1. 在线目录确认双方互见。主控用 `dial_peer` 拨号，强制 TURN。两端进入串流，主控解码出带移动色块的合成帧并确认显示。
 2. 仅允许首帧确认后的 6 个操作，包含按键、中文、鼠标和释放事件。模拟输入只写入内存。剪贴板未授权，若尝试初始化则测试失败。
-3. TCP 连接中断后，双方进入重连，旧采集和输入对象全部释放。双方沿 TURN 重新建立连接，再次确认画面与输入，身份一致且旧会话资源未复用。
-4. 被控端将权限改为每次询问后，双方会话停止。Pion 报告实际转发数大于零，脚本以退出码 0 和 `PASS paired TURN interruption and recovery` 结束。
+3. 中继确实断开且没有主动停止时，双方进入重连，旧采集和输入对象全部释放。双方沿 TURN 重新建立连接，再次确认画面与输入，身份一致且旧会话资源未复用。
+4. 被控端将权限改为每次询问后，双方会话停止。Pion 报告实际转发数大于零，脚本以退出码 0 和对应测试的 `PASS` 消息结束。
 
 ## 范围
 
 `verify.py` 在临时目录生成独立 Rust 包，读取仓库中的 `app/src/main.rs` 启动逻辑、`calls.rs`、`session.rs`、`devices.rs` 和 `crates/directory`。它剥离 Tauri 命令标记与窗口入口，给密钥接口传入各自的模拟应用对象，并为目录客户端显式添加临时 CA，保留主机名验证。媒体、协议及服务器直接使用仓库实现。源码接口变化时需同步检查替换锚点。
 
 该验证覆盖回环环境中已配对的会话和真实中继断开。原生窗口呈现、系统采集与注入、不同物理设备、弱网、NAT 及公网路由需要单独验收。
+
+## 可选的公网首帧测量
+
+使用自己的独立部署和临时配对身份。每次运行 1 至 5 场串行会话，会占用服务器的连接和中继配额。先按上文构建桌面原生库。请在提示符下输入完整的 WSS 地址，或通过标准输入传递。地址不会回显。此测试沿用系统证书校验，不接受测试 CA 环境变量。
+
+```sh
+python3 tests/paired-turn/benchmark.py --mode auto --runs 5
+python3 tests/paired-turn/benchmark.py --mode relay --runs 5
+```
+
+主控从发起拨号计时，直到收到并呈现合成画面。脚本打印双方实际选定的路径和成功样本的中位数。自动模式允许直连或中继，强制中继要求两端均选中 TURN。任一场失败时退出码非零。两端都运行在本机，使用测试显示器与内存输入，测量不包含实际屏幕刷新，不能代替两条家庭宽带的跨网实测。

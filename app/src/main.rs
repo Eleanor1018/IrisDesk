@@ -1,11 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod awake;
+mod desktop;
+mod instance;
+mod tray;
+
 mod calls;
 mod clipboard;
 mod devices;
 use iris_link::{model, transport};
 mod native;
 mod origin;
+mod service;
 use iris_protocol as protocol;
 mod session;
 mod vault;
@@ -24,7 +30,9 @@ use tauri::{Manager, State};
 
 struct Running {
     expected_peer: String,
+    forgotten: std::collections::HashSet<String>,
     halt: Arc<AtomicBool>,
+    remote_end: Arc<Mutex<Option<protocol::EndReason>>>,
     approvals: Sender<Approval>,
     task: JoinHandle<()>,
     inbox: Option<calls::Inbox>,
@@ -39,6 +47,10 @@ impl Running {
 #[derive(Default)]
 struct Controller {
     current: Mutex<Option<Running>>,
+    // Serialize startup with explicit settings changes without keeping the
+    // window-close/session mutex locked while the OS credential store opens.
+    configuration: Mutex<()>,
+    profile: Mutex<service::Profile>,
     exiting: AtomicBool,
     status: Shared,
 }
@@ -75,13 +87,65 @@ fn status(
     s.devices = devices.list()?;
     s.peers = devices.peers()?;
     s.directory = devices.directory()?;
+    service.profile.lock().unwrap().fill(&mut s);
     hub.fill(&mut s);
+    s.refresh_deadlines();
     Ok(s)
 }
 #[tauri::command]
 fn start(mut options: Options, app: tauri::AppHandle) -> Result<(), String> {
+    // A code specifies its protocol. A public code must never fall through
+    // to LAN merely because a previous session used the local network.
+    if !options.host() {
+        options.invite = options.invite.trim().to_owned();
+        if options.invite.starts_with("iris-lan-v1.") {
+            options.server.clear();
+        } else if options.invite.starts_with("WAN1-") && options.server.is_empty() {
+            let controller = app.state::<Controller>();
+            let db = app.state::<Devices>();
+            let mut saved = Status {
+                directory: db.directory()?,
+                devices: db.list()?,
+                ..Status::default()
+            };
+            controller.profile.lock().unwrap().fill(&mut saved);
+            options.server = saved.default_server;
+            if options.server.is_empty() {
+                return Err("这是公网共享码，请在设置中配置与共享端相同的公网服务".into());
+            }
+        }
+    }
     options.validate()?;
     launch(app, options, None)
+}
+
+#[tauri::command]
+fn set_service(server: String, app: tauri::AppHandle) -> Result<(), String> {
+    let controller = app.state::<Controller>();
+    let _settings = controller
+        .configuration
+        .try_lock()
+        .map_err(|_| "正在载入连接配置，请稍后重试")?;
+    let guard = controller.current.lock().unwrap();
+    if guard.as_ref().is_some_and(|run| !run.task.is_finished()) {
+        return Err("请先结束当前会话".into());
+    }
+    let db = app.state::<Devices>();
+    let mut profile = controller.profile.lock().unwrap();
+    let rebound = profile.replace(&server, &db)?;
+    let activate = !profile.name().is_empty()
+        && (rebound || !db.directory_configured()? || db.directory()? == profile.name());
+    drop(profile);
+    if rebound {
+        // Invalidate old routes while launches are still excluded. Reopen
+        // outside the session lock, including slow OS credential lookups.
+        app.state::<calls::Hub>().clear();
+    }
+    drop(guard);
+    if activate {
+        restore_directory(app.clone());
+    }
+    Ok(())
 }
 
 fn launch(
@@ -118,15 +182,22 @@ fn launch(
     let (approvals, rx) = bounded(1);
     let halt = Arc::new(AtomicBool::new(false));
     let stop = halt.clone();
-    *status.lock().unwrap() = Status {
+    let remote_end = Arc::new(Mutex::new(None));
+    let end = remote_end.clone();
+    let mut initial = Status {
         phase: Phase::Starting,
         role: Some(options.role),
         server: options.server.clone(),
-        view_only: options.host() && native::Capture::view_only(),
         message: "正在准备连接".into(),
         ..Default::default()
     };
+    if !options.host() {
+        initial.timing.start(std::time::Instant::now());
+    }
     let expected_peer = options.expected_peer.clone();
+    let mut options = options;
+    options.server = service.profile.lock().unwrap().resolve(&options.server)?;
+    *status.lock().unwrap() = initial;
     let task = std::thread::Builder::new()
         .name("iris-session".into())
         .spawn(move || {
@@ -134,10 +205,13 @@ fn launch(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut options = options;
                     loop {
-                        if let Some(call) = paired.as_mut() {
-                            call.prepare(&mut options, &status, &stop)?;
+                        let login = if let Some(call) = paired.as_mut() {
+                            let login = call.prepare(&mut options, &status, &stop)?;
                             call.check_access(&app)?;
-                        }
+                            login
+                        } else {
+                            None
+                        };
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
@@ -148,7 +222,12 @@ fn launch(
                             stop.clone(),
                             rx.clone(),
                             paired.as_mut(),
+                            login,
                         )?;
+                        if let session::Exit::Remote(reason) = exit {
+                            *end.lock().unwrap() = Some(reason);
+                            return Ok(());
+                        }
                         if exit == session::Exit::Finished || stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
@@ -158,12 +237,20 @@ fn launch(
                     }
                 }))
                 .unwrap_or_else(|_| Err("会话异常终止，请重新连接".into()));
+            use protocol::EndReason;
+            let reason = *end.lock().unwrap();
             let mut s = status.lock().unwrap();
             *s = Status::default();
-            if !stop.load(Ordering::Acquire) {
-                if let Err(message) = result {
-                    s.set(Phase::Error, &message)
+            match reason {
+                Some(EndReason::Declined) => s.set(Phase::Idle, "对方拒绝了连接请求"),
+                Some(EndReason::Stopped) => s.set(Phase::Idle, "对方已结束会话"),
+                Some(EndReason::Failed) => s.set(Phase::Error, "对方的会话发生错误，连接已结束"),
+                None if !stop.load(Ordering::Acquire) => {
+                    if let Err(message) = result {
+                        s.set(Phase::Error, &message)
+                    }
                 }
+                None => {}
             }
         })
         .map_err(|_| {
@@ -172,8 +259,10 @@ fn launch(
         })?;
     *guard = Some(Running {
         expected_peer,
+        forgotten: Default::default(),
         inbox,
         halt,
+        remote_end,
         approvals,
         task,
     });
@@ -198,6 +287,15 @@ fn approve(
     s.set(Phase::Connecting, "正在应用本次授权");
     Ok(())
 }
+#[tauri::command]
+fn dismiss_result(message: String, service: State<Controller>) {
+    // Dismissing a stale banner must never cancel a new incoming call.
+    let mut status = service.status.lock().unwrap();
+    if matches!(status.phase, Phase::Idle | Phase::Error) && status.message == message {
+        *status = Status::default();
+    }
+}
+
 #[tauri::command]
 fn stop(service: State<Controller>) {
     service.shutdown(false)
@@ -239,9 +337,10 @@ fn forget_peer(
     service: State<Controller>,
     hub: State<calls::Hub>,
 ) -> Result<(), String> {
-    let guard = service.current.lock().unwrap();
+    let mut guard = service.current.lock().unwrap();
     devices.forget_peer(&peer_id)?;
-    if let Some(r) = guard.as_ref() {
+    if let Some(r) = guard.as_mut() {
+        r.forgotten.insert(peer_id.clone());
         r.revoke(&peer_id, &service.status);
         if let Some(inbox) = r
             .inbox
@@ -254,13 +353,54 @@ fn forget_peer(
     hub.refresh(&devices)
 }
 
+fn restore_directory(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let service = handle.state::<Controller>();
+        let _settings = service.configuration.lock().unwrap();
+        let db = handle.state::<Devices>();
+        let restore = || -> Result<(), String> {
+            let server = service.profile.lock().unwrap().directory_for_startup(&db)?;
+            let hub = handle.state::<calls::Hub>();
+            if !server.is_empty()
+                && !service.exiting.load(Ordering::Acquire)
+                && !hub.registered(&server)
+            {
+                hub.install(&handle, &server)?;
+            }
+            Ok(())
+        };
+        if let Err(message) = restore() {
+            service.profile.lock().unwrap().error = message;
+        }
+    });
+}
+
 fn main() {
     let mut context = tauri::generate_context!();
-    let smoke = cfg!(debug_assertions) && std::env::args().any(|v| v == "--window-smoke");
-    if smoke {
-        context.config_mut().app.windows[0].visible = false;
+    let tray_smoke = cfg!(debug_assertions) && std::env::args_os().any(|v| v == "--tray-smoke");
+    let smoke = tray_smoke
+        || (cfg!(debug_assertions) && std::env::args_os().any(|v| v == "--window-smoke"));
+    // Do not flash a second window before acquiring the profile lock.
+    context.config_mut().app.windows[0].visible = false;
+    let mut builder = tauri::Builder::default();
+    if !smoke {
+        // macOS reopens the app via the native Reopen event. Avoid forwarding
+        // launch arguments or working directories to a global macOS socket.
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+                desktop::show(app, true);
+            }));
+        }
+        builder = builder
+            .plugin(
+                tauri_plugin_autostart::Builder::new()
+                    .arg("--login")
+                    .build(),
+            )
+            .plugin(tauri_plugin_notification::init());
     }
-    tauri::Builder::default()
+    builder
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("local-navigation")
                 .on_navigation(|_, url| origin::allowed(url))
@@ -274,37 +414,43 @@ fn main() {
                 return Ok(());
             }
             let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
+            let Some(lock) = instance::acquire(&dir)? else {
+                app.handle().exit(0);
+                return Ok(());
+            };
+            app.manage(lock);
             app.manage(Devices::open(&dir.join("devices.sqlite3"))?);
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                let service = handle.state::<Controller>();
-                let _guard = service.current.lock().unwrap();
-                if let Ok(server) = handle.state::<Devices>().directory() {
-                    if !server.is_empty() {
-                        let _ = handle.state::<calls::Hub>().install(&handle, &server);
-                    }
-                }
-            });
+            *app.state::<Controller>().profile.lock().unwrap() = service::Profile::open(&dir);
+            desktop::install(app.handle())?;
+            restore_directory(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             status,
             start,
+            set_service,
             approve,
+            dismiss_result,
             stop,
             remember,
             forget,
             pin_peer,
             rename_peer,
             forget_peer,
+            desktop::desktop_settings,
+            desktop::set_desktop_setting,
+            calls::set_host_media,
             calls::set_access,
             calls::dial_peer,
             calls::set_directory
         ])
         .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                window.state::<Controller>().shutdown(false);
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && desktop::hide_on_close(window.app_handle()) {
+                    api.prevent_close();
+                } else {
+                    window.state::<Controller>().shutdown(false);
+                }
             }
         })
         .build(context)
@@ -312,6 +458,11 @@ fn main() {
         .run(move |app, event| {
             #[cfg(debug_assertions)]
             if smoke && matches!(event, tauri::RunEvent::Ready) {
+                if tray_smoke {
+                    desktop::smoke(app);
+                    app.exit(0);
+                    return;
+                }
                 extern "C" {
                     fn iris_view_test_cycle(frame: *const u8) -> i32;
                 }
@@ -329,6 +480,10 @@ fn main() {
                 app.exit(0);
             }
 
+            #[cfg(target_os = "macos")]
+            if !smoke && matches!(event, tauri::RunEvent::Reopen { .. }) {
+                desktop::show(app, true);
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<Controller>().shutdown(true);
                 app.state::<calls::Hub>().clear();

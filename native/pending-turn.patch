@@ -1,0 +1,72 @@
+diff --git a/thirdparty/libnice/xmake.lua b/thirdparty/libnice/xmake.lua
+--- a/thirdparty/libnice/xmake.lua
++++ b/thirdparty/libnice/xmake.lua
+@@ -57,6 +57,10 @@
+     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "multi_exit_0.1.24.patch"),
+         "2f72f0df29463b613df0df8f802c9855fedf975cdc4852ed98b02e16db1ffc03")
+     add_configs("multi_exit_revision", {description = "Interleave ICE checks across observed exits", default = "2f72f0df2946", type = "string", readonly = true})
++    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "iris_pending_turn.patch"),
++        "eb4e96d093cdc3d97aa625a5e61c8cc7d95325f4e0a924cd1166af1ad1c2b4e4")
++    add_configs("iris_pending_turn", {description = "Release pending UDP allocations on close",
++        default = "eb4e96d093cd", type = "string", readonly = true})
+     if is_plat("macosx", "iphoneos") then
+         add_patches("0.1.24", path.join(os.scriptdir(), "patches", "apple_sockaddr_length_0.1.24.patch"),
+             "66a3e346b893efda9e22fb56c5bf7563c60f67f28284b1065f664da8ee6bc27c")
+diff --git a/thirdparty/libnice/patches/iris_pending_turn.patch b/thirdparty/libnice/patches/iris_pending_turn.patch
+new file mode 100644
+--- /dev/null
++++ b/thirdparty/libnice/patches/iris_pending_turn.patch
+@@ -0,0 +1,53 @@
++--- a/agent/discovery.c
+++++ b/agent/discovery.c
++@@ -90,6 +90,40 @@
++   }
++ }
++-
+++
+++/* A short direct call can end after TURN authenticated the UDP Allocate
+++ * but before we receive its success. There is no CandidateRefresh to prune
+++ * yet. Reuse the challenged transaction's socket and credentials to ask
+++ * for deletion before that socket disappears. Never wait for a response. */
+++static void
+++release_pending_turn_udp (NiceAgent *agent, CandidateDiscovery *cand)
+++{
+++  StunTransactionId id;
+++  size_t len;
+++
+++  if (!agent->close_task || cand->type != NICE_CANDIDATE_TYPE_RELAYED ||
+++      !cand->turn || cand->turn->type != NICE_RELAY_TYPE_TURN_UDP ||
+++      !cand->pending || cand->done || !cand->stun_resp_msg.buffer ||
+++      !cand->stun_message.buffer || !cand->turn->username || !cand->turn->password ||
+++      agent_to_turn_compatibility (agent) != STUN_USAGE_TURN_COMPATIBILITY_RFC5766 ||
+++      !stun_message_has_attribute (&cand->stun_message, STUN_ATTRIBUTE_MESSAGE_INTEGRITY))
+++    return;
+++
+++  stun_message_id (&cand->stun_message, id);
+++  stun_agent_forget_transaction (&cand->stun_agent, id);
+++  len = stun_usage_turn_create_refresh (&cand->stun_agent, &cand->stun_message,
+++      cand->stun_buffer, sizeof (cand->stun_buffer), &cand->stun_resp_msg, 0,
+++      (uint8_t *) cand->turn->username, strlen (cand->turn->username),
+++      (uint8_t *) cand->turn->password, strlen (cand->turn->password),
+++      agent_to_turn_compatibility (agent));
+++  if (len > 0) {
+++    /* Same bounded best-effort retransmission as forced refresh teardown. */
+++    agent_socket_send (cand->nicesock, &cand->server, len, (gchar *) cand->stun_buffer);
+++    agent_socket_send (cand->nicesock, &cand->server, len, (gchar *) cand->stun_buffer);
+++    stun_message_id (&cand->stun_message, id);
+++    stun_agent_forget_transaction (&cand->stun_agent, id);
+++  }
+++}
+++
++ /*
++  * Prunes the list of discovery processes for items related
++  * to stream 'stream_id'.
++@@ -105,6 +139,7 @@
++     GSList *next = i->next;
++-
+++
++     if (cand->stream_id == stream_id) {
+++      release_pending_turn_udp (agent, cand);
++       agent->discovery_list = g_slist_remove (agent->discovery_list, cand);
++       discovery_free_item (cand);
++     }

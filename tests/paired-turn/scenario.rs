@@ -4,21 +4,35 @@ use std::{
     sync::atomic::Ordering::SeqCst,
     time::{Duration, Instant},
 };
+mod first_share;
 
 fn wait(
     name: &str,
     host: &AppHandle,
     viewer: &AppHandle,
-    check: impl Fn(&Status, &Status) -> bool,
+    mut check: impl FnMut(&Status, &Status) -> bool,
 ) {
-    let start = Instant::now();
-    loop {
-        let (h, v) = (host.snapshot(), viewer.snapshot());
+    wait_state(name, host, viewer, |h, v| {
         assert!(
             h.invite.is_empty() && v.invite.is_empty(),
             "private invitation exposed"
         );
-        assert!(!h.clipboard_granted && !v.clipboard_granted);
+        check(h, v)
+    })
+}
+
+fn wait_state(
+    name: &str,
+    host: &AppHandle,
+    viewer: &AppHandle,
+    mut check: impl FnMut(&Status, &Status) -> bool,
+) {
+    let start = Instant::now();
+    loop {
+        let (h, v) = (host.snapshot(), viewer.snapshot());
+        if !mock::clipboard::BUSY.load(SeqCst) && !mock::clipboard::PAIRED.load(SeqCst) {
+            assert!(!h.clipboard_granted && !v.clipboard_granted);
+        }
         assert!(
             h.phase != Phase::Error && v.phase != Phase::Error,
             "session failed while waiting for {name}"
@@ -36,12 +50,26 @@ fn wait(
 }
 
 fn main() -> Result<(), String> {
-    let server = std::env::var("IRIS_WSS_URL").unwrap();
-    assert!(server
-        .strip_prefix("wss://127.0.0.1:")
-        .unwrap()
-        .parse::<u16>()
-        .is_ok());
+    let benchmark = std::env::args().nth(1);
+    let force = benchmark.as_deref() != Some("auto");
+    let server = if let Some(mode) = &benchmark {
+        assert!(matches!(mode.as_str(), "auto" | "relay"));
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map_err(|_| "missing endpoint")?;
+        iris_wan::endpoint(line.trim())?
+    } else {
+        let server = std::env::var("IRIS_WSS_URL").unwrap();
+        assert!(server
+            .strip_prefix("wss://127.0.0.1:")
+            .unwrap()
+            .parse::<u16>()
+            .is_ok());
+        let path = std::env::var("IRIS_FIXTURE_PROFILE_PATH").unwrap_or_default();
+        if !path.is_empty() {
+            return first_share::run(&server, &path);
+        }
+        server
+    };
     let (host, viewer) = (AppHandle::new(), AppHandle::new());
     let (hid, vid) = (host.id(), viewer.id());
     host.state::<Devices>().pin(&vid, "viewer", &server)?;
@@ -57,19 +85,31 @@ fn main() -> Result<(), String> {
         hid.clone(),
         Quality::Text,
         true,
-        true,
+        force,
         false,
+        None,
     )?;
 
+    let mut interrupted = None::<Instant>;
     for round in 1..=2 {
-        wait("both peers streaming over TURN", &host, &viewer, |h, v| {
+        wait("both peers streaming", &host, &viewer, |h, v| {
             h.phase == Phase::Streaming
                 && v.phase == Phase::Streaming
-                && h.route == "TURN"
-                && v.route == "TURN"
+                && h.peers[0].online
+                && v.peers[0].online
+                && matches!(h.route.as_str(), "P2P" | "TURN")
+                && matches!(v.route.as_str(), "P2P" | "TURN")
+                && (!force || (h.route == "TURN" && v.route == "TURN"))
                 && PRESENTED.load(SeqCst) == round
         });
         let (h, v) = (host.snapshot(), viewer.snapshot());
+        if let Some(start) = interrupted {
+            println!("PASS interruption to resumed stream ({:?})", start.elapsed());
+        }
+        assert!(v.timing.connect_ms > 0);
+        assert_eq!(v.timing.recovery_ms > 0, round > 1);
+        assert_eq!(h.timing.connect_ms, 0);
+        println!("TIMING connect={}ms recovery={}ms", v.timing.connect_ms, v.timing.recovery_ms);
         assert!(h.peer_id == vid && v.peer_id == hid);
         assert!(h.control_granted && v.control_granted);
         assert!(!h.reconnecting && !v.reconnecting);
@@ -84,8 +124,36 @@ fn main() -> Result<(), String> {
         );
         let expected: Vec<_> = (0..round).flat_map(|_| probe()).collect();
         assert_eq!(*RECEIVED.lock().unwrap(), expected);
+        if benchmark.is_some() {
+            println!("MEASURE {} {} {}", h.route, v.route, v.timing.connect_ms);
+            break;
+        }
         if round == 1 {
+            interrupted = Some(Instant::now());
             std::fs::write("cut-turn", b"").unwrap();
+            let fault = std::env::var("IRIS_FIXTURE_HANDOVER").unwrap_or_default();
+            if matches!(fault.as_str(), "directory" | "jitter") {
+                let mut saw_offline = false;
+                // Observe beyond the full media grace window. A route must
+                // recover in place, with the same authorization and capture.
+                wait("single continuous stream", &host, &viewer, |h, v| {
+                    saw_offline |= !h.peers[0].online && !v.peers[0].online;
+                    assert!(h.phase == Phase::Streaming && v.phase == Phase::Streaming);
+                    assert!(h.control_granted && v.control_granted);
+                    assert!(h.route == "TURN" && v.route == "TURN");
+                    assert_eq!(STARTS.load(SeqCst), 1);
+                    assert_eq!(PRESENTED.load(SeqCst), 1);
+                    assert_eq!(CAPTURES.load(SeqCst), 1);
+                    assert_eq!(INPUTS.load(SeqCst), 1);
+                    interrupted.unwrap().elapsed() >= Duration::from_secs(9)
+                        && h.peers[0].online
+                        && v.peers[0].online
+                        && v.fps > 0
+                });
+                assert!(fault != "directory" || saw_offline);
+                assert_eq!(*RECEIVED.lock().unwrap(), expected);
+                break;
+            }
             wait(
                 "both peers released old capture and input",
                 &host,
@@ -97,6 +165,25 @@ fn main() -> Result<(), String> {
                         && CAPTURES.load(SeqCst) == 0
                 },
             );
+            let side = std::env::var("IRIS_FIXTURE_STOP").unwrap_or_default();
+            if !side.is_empty() {
+                wait("both directories offline", &host, &viewer, |h, v| {
+                    !h.peers[0].online && !v.peers[0].online
+                });
+                let local = if side == "host" { &host } else { &viewer };
+                local.state::<Controller>().shutdown(false);
+                wait("offline stop honored after re-login", &host, &viewer, |h, v| {
+                    host.finished() && viewer.finished() && h.peers[0].online && v.peers[0].online
+                });
+                assert!(interrupted.unwrap().elapsed() < Duration::from_secs(20));
+                assert_eq!(STARTS.load(SeqCst), 1);
+                assert_eq!(PRESENTED.load(SeqCst), 1);
+                assert_eq!(INPUTS.load(SeqCst), 0);
+                assert_eq!(CAPTURES.load(SeqCst), 0);
+                host.state::<calls::Hub>().clear();
+                viewer.state::<calls::Hub>().clear();
+                return Ok(());
+            }
         }
     }
     calls::set_access(host.clone(), vid, Access::Ask)?;

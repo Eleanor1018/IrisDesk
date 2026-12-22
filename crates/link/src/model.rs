@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Serialize, Clone)]
 pub struct Device {
@@ -79,11 +80,11 @@ impl Options {
             return Err("已保存设备无效".into());
         }
         if self.invite.len() > 256 || (self.host() != self.invite.is_empty()) {
-            return Err("请检查一次性邀请码".into());
+            return Err("请检查一次性共享码".into());
         }
         if self.server.is_empty() {
             if !self.host() && !self.invite.starts_with("iris-lan-v1.") {
-                return Err("请使用局域网邀请码，外网连接需要填写 WSS 地址".into());
+                return Err("请使用局域网共享码，外网连接需要填写 WSS 地址".into());
             }
             self.relay = false;
         } else {
@@ -106,22 +107,65 @@ pub enum Phase {
     Error,
 }
 
+/// Monotonic, viewer-only measurements. The clock never crosses IPC.
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTiming {
+    #[serde(skip)]
+    since: Option<Instant>,
+    pub connect_ms: u64,
+    pub recovery_ms: u64,
+}
+
+impl ConnectionTiming {
+    pub fn start(&mut self, now: Instant) {
+        // Several attempts before the next frame belong to one wait.
+        self.since.get_or_insert(now);
+    }
+
+    pub fn presented(&mut self, now: Instant) {
+        let Some(start) = self.since.take() else {
+            return;
+        };
+        let ms = now
+            .saturating_duration_since(start)
+            .as_millis()
+            .clamp(1, u64::MAX as u128) as u64;
+        if self.connect_ms == 0 {
+            self.connect_ms = ms;
+        } else {
+            self.recovery_ms = ms;
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
+    #[serde(flatten)]
+    pub timing: ConnectionTiming,
     pub directory: String,
+    pub default_server: String,
+    pub service_error: String,
     pub presence: Presence,
     pub server: String,
     pub check_code: String,
     pub control_granted: bool,
     pub clipboard_granted: bool,
+    pub clipboard_warning: String,
     pub reconnecting: bool,
     pub view_only: bool,
     pub approval_id: String,
+    #[serde(skip)]
+    pub approval_expires: Option<Instant>,
+    pub approval_remaining_secs: u64,
     pub clipboard_requested: bool,
     pub phase: Phase,
     pub role: Option<Role>,
     pub invite: String,
+    #[serde(skip)]
+    pub invite_expires: Option<Instant>,
+    pub invite_remaining_secs: u64,
     pub peer: String,
     pub message: String,
     pub route: String,
@@ -136,7 +180,37 @@ pub struct Status {
 }
 pub type Shared = Arc<Mutex<Status>>;
 
+fn seconds_left(expires: Instant, now: Instant) -> u64 {
+    let remaining = expires.saturating_duration_since(now);
+    remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
+}
+
 impl Status {
+    pub(crate) fn wait_for_invite(&mut self, invite: String, expires: Instant) {
+        self.set(Phase::Waiting, "等待对方使用共享码");
+        self.invite = invite;
+        self.invite_expires = Some(expires);
+        self.refresh_deadlines();
+    }
+
+    /// Refresh the outgoing snapshot even while a listener or an OS prompt is blocking.
+    pub fn refresh_deadlines(&mut self) {
+        let now = Instant::now();
+        self.refresh_invite_at(now);
+        self.approval_remaining_secs = self
+            .approval_expires
+            .map_or(0, |expires| seconds_left(expires, now));
+    }
+
+    fn refresh_invite_at(&mut self, now: Instant) {
+        if let Some(expires) = self.invite_expires {
+            self.invite_remaining_secs = seconds_left(expires, now);
+            if self.invite_remaining_secs == 0 {
+                self.set(Phase::Error, iris_wan::EXPIRED);
+            }
+        }
+    }
+
     pub fn verified_endpoint(&self, id: &str) -> Result<&str, String> {
         if self.phase != Phase::Streaming || id.is_empty() || self.peer_id != id {
             return Err("当前会话未核验该设备".into());
@@ -162,6 +236,9 @@ impl Status {
             && !self.check_code.is_empty()
             && !id.is_empty()
             && id == self.approval_id
+            && self
+                .approval_expires
+                .is_none_or(|until| Instant::now() < until)
             && !(self.view_only && (control || clipboard))
             && (!clipboard || self.clipboard_requested)
     }
@@ -173,12 +250,17 @@ impl Status {
         if phase != Phase::Streaming {
             self.control_granted = false;
             self.clipboard_granted = false;
+            self.clipboard_warning.clear();
         }
         if phase != Phase::Waiting {
             self.invite.clear();
+            self.invite_expires = None;
+            self.invite_remaining_secs = 0;
         }
         if phase != Phase::Approval {
             self.approval_id.clear();
+            self.approval_expires = None;
+            self.approval_remaining_secs = 0;
             self.clipboard_requested = false;
         }
         self.phase = phase;
@@ -193,6 +275,73 @@ pub struct Approval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_and_countdown_use_the_same_monotonic_deadline() {
+        use std::time::Duration;
+        let mut status = Status::default();
+        status.request(false, 123456).unwrap();
+        let id = status.approval_id.clone();
+        let now = Instant::now();
+        assert_eq!(seconds_left(now + Duration::from_millis(1250), now), 2);
+        status.approval_expires = Some(now + Duration::from_secs(100));
+        status.refresh_deadlines();
+        assert!(status.approval_remaining_secs > 0 && status.permit(&id, false, false));
+        status.approval_expires = Some(now);
+        status.refresh_deadlines();
+        assert_eq!(status.approval_remaining_secs, 0);
+        assert!(!status.permit(&id, false, false));
+        status.set(Phase::Connecting, "");
+        assert!(status.approval_expires.is_none());
+    }
+
+    #[test]
+    fn invitation_countdown_rounds_up_and_stops_at_deadline() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let expires = now + Duration::from_secs(599);
+        let mut status = Status::default();
+        status.wait_for_invite("example".into(), expires);
+        status.refresh_invite_at(now);
+        assert_eq!(status.invite_remaining_secs, 599);
+        status.refresh_invite_at(expires - Duration::from_nanos(1));
+        let snapshot = serde_json::to_value(&status).unwrap();
+        assert_eq!(snapshot["inviteRemainingSecs"], 1);
+        assert!(snapshot.get("inviteExpires").is_none());
+        status.refresh_invite_at(expires);
+        assert_eq!(status.invite_remaining_secs, 0);
+        assert!(status.invite.is_empty() && status.invite_expires.is_none());
+        assert_eq!(status.message, iris_wan::EXPIRED);
+    }
+
+    #[test]
+    fn used_invitation_cannot_expire_during_connection() {
+        let expires = Instant::now() + std::time::Duration::from_secs(1);
+        let mut status = Status::default();
+        status.wait_for_invite("example".into(), expires);
+        status.set(Phase::Connecting, "共享码已使用");
+        status.refresh_invite_at(expires);
+        assert!(status.invite.is_empty() && status.invite_expires.is_none());
+        assert_eq!(status.invite_remaining_secs, 0);
+        assert!(status.phase == Phase::Connecting);
+    }
+
+    #[test]
+    fn connection_times_cover_all_attempts_and_end_at_presentation() {
+        let mut timing = ConnectionTiming::default();
+        let start = Instant::now();
+        let t = |ms| start + std::time::Duration::from_millis(ms);
+        timing.start(start);
+        timing.start(t(100));
+        timing.presented(t(400));
+        timing.presented(t(430));
+        assert_eq!((timing.connect_ms, timing.recovery_ms), (400, 0));
+        timing.start(t(1100));
+        timing.start(t(1500));
+        timing.presented(t(1700));
+        assert_eq!((timing.connect_ms, timing.recovery_ms), (400, 600));
+    }
+
     #[test]
     fn view_only_hosts_never_accept_input_or_clipboard_permissions() {
         let mut status = Status {

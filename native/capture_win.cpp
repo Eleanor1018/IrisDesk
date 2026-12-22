@@ -7,12 +7,14 @@
 #include <wrl/client.h>
 #include <wtsapi32.h>
 #include <libyuv.h>
+#include "cursor.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <climits>
 #include <cwchar>
 #include <memory>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -56,12 +58,60 @@ HMONITOR primary_monitor() {
   return MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
 }
 
+// A software cursor is already in the surface. A hardware cursor arrives
+// separately, and DXGI reports its position and shape only when they change.
+struct Pointer {
+  DXGI_OUTDUPL_POINTER_POSITION position{};
+  DXGI_OUTDUPL_POINTER_SHAPE_INFO info{};
+  std::vector<uint8_t> bytes;
+
+  void update(IDXGIOutputDuplication *output, const DXGI_OUTDUPL_FRAME_INFO &frame) {
+    if (frame.LastMouseUpdateTime.QuadPart)
+      position = frame.PointerPosition;
+    const UINT size = frame.PointerShapeBufferSize;
+    if (!size)
+      return;
+    bytes.clear();
+    if (size > iris::cursor::Shape::max_bytes)
+      return;
+    try {
+      bytes.resize(size);
+    } catch (const std::bad_alloc &) {
+      return;
+    }
+    UINT used = 0;
+    if (FAILED(output->GetFramePointerShape(size, bytes.data(), &used, &info)) ||
+        used > size)
+      bytes.clear();
+    else
+      bytes.resize(used);
+  }
+
+  void draw(uint8_t *bgra, int width, int height, int stride) const {
+    if (!position.Visible || bytes.empty())
+      return;
+    using iris::cursor::Format;
+    Format format;
+    switch (info.Type) {
+    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR: format = Format::Color; break;
+    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR: format = Format::MaskedColor; break;
+    case DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME: format = Format::Monochrome; break;
+    default: return;
+    }
+    const iris::cursor::Shape cursor{format, info.Width, info.Height, info.Pitch,
+                                     bytes.data(), bytes.size()};
+    // DXGI supplies the top-left point, already adjusted for the hotspot.
+    cursor.draw(bgra, width, height, stride, position.Position.x, position.Position.y);
+  }
+};
+
 struct Capture {
   ComPtr<IDXGIFactory1> factory;
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
   ComPtr<IDXGIOutputDuplication> duplication;
   ComPtr<ID3D11Texture2D> staging;
+  Pointer pointer;
   HMONITOR monitor = nullptr;
   libyuv::RotationMode rotation = libyuv::kRotate0;
   std::vector<unsigned char> rotated;
@@ -133,7 +183,7 @@ struct Capture {
 
     if (!staging) {
       desc.Usage = D3D11_USAGE_STAGING;
-      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
       desc.BindFlags = desc.MiscFlags = 0;
       if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf())))
         return false;
@@ -161,9 +211,9 @@ struct Capture {
       rotated.resize(static_cast<size_t>(w) * h * 4);
 
     D3D11_MAPPED_SUBRESOURCE pixels{};
-    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &pixels)))
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ_WRITE, 0, &pixels)))
       return false;
-    auto *bgra = static_cast<const unsigned char *>(pixels.pData);
+    auto *bgra = static_cast<unsigned char *>(pixels.pData);
     bool ok = bgra && pixels.RowPitch >= desc.Width * 4 && pixels.RowPitch <= INT_MAX;
     int pitch = static_cast<int>(pixels.RowPitch);
     if (ok && rotation != libyuv::kRotate0) {
@@ -172,6 +222,10 @@ struct Capture {
       bgra = rotated.data();
       pitch = stride;
     }
+    // Composite on the upright CPU copy. CopyResource overwrites the entire
+    // staging image next frame, including the old cursor's footprint.
+    if (ok)
+      pointer.draw(bgra, width, height, pitch);
     // libyuv calls BGRA byte order ARGB on little-endian CPUs.
     ok = ok && libyuv::ARGBToNV12(bgra, pitch, nv12.data(), width,
                                    nv12.data() + area, width, width, height) == 0;
@@ -194,6 +248,7 @@ struct Capture {
         return false;
       // Include GPU readback and conversion in the frame budget.
       const auto next = Clock::now() + period;
+      pointer.update(duplication.Get(), info);
       const bool copied = copy(image.Get());
       image.Reset();
       if (FAILED(duplication->ReleaseFrame()) || !copied || !convert())

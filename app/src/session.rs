@@ -1,12 +1,14 @@
 //! One serial owner for one invitation. No input or capture capability is shared
 //! with Tauri commands. Dropping the session releases keys before joining capture.
 use crate::{
-    calls::Call,
+    calls::{Call, Hub},
     clipboard::Clipboard,
+    devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, Feedback, Frame, View},
-    protocol::{Action, Message},
-    transport::Transport,
+    protocol::{Action, EndReason, Message},
+    transport::{Transport, ViewerLogin},
+    Controller,
 };
 use crossbeam_channel::Receiver;
 use iris_input::Input;
@@ -17,6 +19,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+use tauri::Manager;
 
 const UNEXPECTED: &str = "会话消息与当前授权状态不符";
 const LOST: &str = "连接已中断，按键和权限已释放。请重新邀请";
@@ -73,8 +76,16 @@ enum Step {
 }
 
 impl Step {
+    fn expired(&self, silent: Duration, directory_lost: impl FnOnce() -> bool) -> bool {
+        silent > GRACE || (*self == Self::Active && silent >= HEARTBEAT * 3 && directory_lost())
+    }
+
     // Approval and OS permission prompts belong to one attempt only. A
     // queued approval must never be consumed by a replacement transport.
+    fn can_start_retry(&self, negotiating: bool) -> bool {
+        *self == Self::Active || (*self == Self::Connecting && negotiating)
+    }
+
     fn can_resume(&self, recovering: bool, automatic_capture: bool) -> bool {
         match self {
             Self::Active => true,
@@ -88,12 +99,16 @@ impl Step {
 #[derive(PartialEq)]
 pub enum Exit {
     Finished,
+    Remote(EndReason),
     Network,
 }
 
 struct Session<'a> {
     call: Option<&'a mut Call>,
+    portal: bool,
     network_lost: bool,
+    report_end: bool,
+    remote_end: Option<EndReason>,
     #[cfg(target_os = "macos")]
     permission: Option<Receiver<bool>>,
     input: Option<Input>,
@@ -108,6 +123,7 @@ struct Session<'a> {
     control: bool,
     remote_mac: bool,
     share_clipboard: bool,
+    clipboard_warning: &'static str,
     last_seen: Instant,
     deadline: Instant,
     refresh: Option<Refresh>,
@@ -119,21 +135,35 @@ struct Session<'a> {
 
 pub fn run(
     app: tauri::AppHandle,
-    options: Options,
+    mut options: Options,
     status: Shared,
     stop: Arc<AtomicBool>,
     commands: Receiver<Approval>,
     call: Option<&mut Call>,
+    login: Option<ViewerLogin>,
 ) -> Result<Exit, String> {
     let identity = crate::vault::local_key(options.identity)?;
     if let Some(c) = call.as_ref() {
         c.check_key(identity.as_ref())?;
     }
-    let transport = Transport::new(&options, status.clone(), &stop, identity)?;
+    let portal = Capture::portal_required();
+    let mut clipboard_warning = "";
+    if !options.host()
+        && options.clipboard
+        && (portal || call.as_ref().is_some_and(|c| !c.peer_accepts_clipboard))
+    {
+        options.clipboard = false;
+        clipboard_warning = "本次连接未开启剪贴板同步";
+    }
+    let local_id = identity.as_ref().map(|key| key.id());
+    let transport = Transport::open(&options, status.clone(), &stop, identity, login)?;
     let now = Instant::now();
     let mut session = Session {
         call,
+        portal: options.host() && portal,
         network_lost: false,
+        report_end: false,
+        remote_end: None,
         #[cfg(target_os = "macos")]
         permission: None,
         input: None,
@@ -148,6 +178,7 @@ pub fn run(
         control: false,
         remote_mac: false,
         share_clipboard: false,
+        clipboard_warning,
         last_seen: now,
         deadline: now,
         refresh: None,
@@ -155,8 +186,14 @@ pub fn run(
         dimensions: (0, 0),
         decoded: None,
     };
-    let result = session.drive(app, &stop, commands);
+    let result = session.drive(app, &stop, commands, local_id);
     session.input.take();
+    session.clipboard.take();
+    // Wayland's input queue is part of its capture. Revoke it before any
+    // network cleanup, even while the user is still in the portal picker.
+    if session.portal {
+        session.capture.take();
+    }
     // The old peer, permissions, frames, window and event queues must all
     // be destroyed before the outer call can negotiate another round.
     if result.is_err()
@@ -164,36 +201,141 @@ pub fn run(
             // macOS creates Capture only after its prompt completes.
             // A Wayland Capture can still own a pending portal picker.
             let automatic =
-                call.access != Access::Ask && session.capture.is_some() && !Capture::view_only();
-            session.step.can_resume(call.recovering(), automatic)
+                call.access != Access::Ask && session.capture.is_some() && !session.portal;
+            let negotiating = session.transport.checking_ice() || call.has_pending_dial();
+            call.retry_open()
+                && (session.step.can_start_retry(negotiating)
+                    || session.step.can_resume(call.recovering(), automatic))
         })
         && !stop.load(Ordering::Acquire)
-        && (session.network_lost || session.transport.interrupted())
+        && session.network_lost
     {
+        // Teardown can block while TURN closes. Reconnect the directory in
+        // parallel, but keep the next invitation behind full media teardown.
+        if let Some(call) = &session.call {
+            call.recheck_directory();
+        }
+        let mut status = session.status.lock().unwrap();
+        if !session.options.host() {
+            status.timing.start(Instant::now());
+        }
+        status.route.clear();
+        status.rtt = 0;
+        status.fps = 0;
+        status.set(Phase::Connecting, "正在重新连接");
+        status.reconnecting = true;
         return Ok(Exit::Network);
     }
+    session.capture.take();
+    session.view.take();
+    if let Some(reason) = session.remote_end {
+        if session.transport.ready() {
+            session.transport.goodbye();
+        }
+        return Ok(Exit::Remote(reason));
+    }
+    let reason = if stop.load(Ordering::Acquire) && session.step == Step::Approving {
+        Some(EndReason::Declined)
+    } else if result.is_err() && !stop.load(Ordering::Acquire) {
+        Some(EndReason::Failed)
+    } else {
+        None
+    };
+    if let Some(call) = session.call.as_mut() {
+        call.end_reason = reason;
+    }
     if session.transport.ready() {
-        session.transport.goodbye();
+        // Legacy and mobile viewers do not understand the typed end message.
+        session.transport.close_with(
+            session
+                .report_end
+                .then_some(reason.unwrap_or(EndReason::Stopped)),
+        );
     }
     result.map(|()| Exit::Finished)
+}
+
+// A saved control preference cannot replace this attempt's local approval
+// on Wayland. A view-only contact must never see a control-capable request.
+fn automatic_approval(access: Access, portal: bool) -> Option<Approval> {
+    let control = match access {
+        Access::View => false,
+        Access::Control if !portal => true,
+        _ => return None,
+    };
+    Some(Approval {
+        control,
+        clipboard: false,
+    })
 }
 
 impl Session<'_> {
     fn phase(&self, phase: Phase, text: &str) {
         self.status.lock().unwrap().set(phase, text)
     }
+
+    fn record_stream(
+        &self,
+        app: &tauri::AppHandle,
+        stop: &Arc<AtomicBool>,
+        local: &str,
+    ) -> Result<(), String> {
+        let Some(peer) = self
+            .transport
+            .wire
+            .verified_peer()
+            .filter(|&id| id != local)
+        else {
+            return Ok(());
+        };
+        // Serialize with forget_peer and shutdown. An invitation can reveal
+        // its peer after that peer was removed, before revoke could match it.
+        let service = app.state::<Controller>();
+        let current = service.current.lock().unwrap();
+        let Some(run) = current.as_ref() else {
+            return Ok(());
+        };
+        if !Arc::ptr_eq(&run.halt, stop)
+            || stop.load(Ordering::Acquire)
+            || run.forgotten.contains(peer)
+        {
+            return Ok(());
+        }
+        // Only the public alias may be stored. options.server is private.
+        let server = self
+            .status
+            .lock()
+            .unwrap()
+            .verified_endpoint(peer)?
+            .to_owned();
+        let hub = app.state::<Hub>();
+        if server.is_empty() || !hub.matches(local, &server) {
+            return Ok(());
+        }
+        let devices = app.state::<Devices>();
+        let allow_new = self.call.is_none() && self.options.expected_peer.is_empty();
+        if devices.record_stream(peer, &server, allow_new)? {
+            hub.refresh(&devices)?;
+        }
+        Ok(())
+    }
+
     fn drive(
         &mut self,
         app: tauri::AppHandle,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         commands: Receiver<Approval>,
+        mut local_id: Option<String>,
     ) -> Result<(), String> {
+        // Scope the system activity guard to the currently presented stream.
+        let mut sharing = None;
         let mut clipboard_at = Instant::now();
         let mut stats_at = Instant::now();
         let mut heartbeat = Instant::now();
         let mut check_at = Instant::now();
         let mut pending = Vec::new();
         let mut started = false;
+        let mut probing = false;
         let mut last_tick = SystemTime::now();
         while !stop.load(Ordering::Acquire) {
             // On macOS Instant can pause during sleep. Check elapsed wall time
@@ -207,8 +349,14 @@ impl Session<'_> {
                 }
                 self.transport.resume()?;
             }
-            pending.extend(self.transport.poll()?);
+            let messages = self.transport.poll().inspect_err(|_| {
+                self.network_lost = self.transport.interrupted();
+            })?;
+            pending.extend(messages);
             if let Some(call) = self.call.as_mut() {
+                if !self.transport.ready() {
+                    call.check_deadline(Instant::now())?;
+                }
                 call.publish(self.transport.take_private_invite(), self.transport.ready());
             }
             if pending.len() > 256 {
@@ -216,12 +364,22 @@ impl Session<'_> {
             }
             // An explicit close in the same batch wins over a network timeout
             // or a directory request, even before the first secure stats sample.
-            if pending.contains(&Message::Bye) {
+            if let Some(reason) = pending.iter().find_map(Message::end_reason) {
+                self.remote_end = Some(reason);
                 return Ok(());
             }
             // Poll before honoring a directory hint: rejection, identity,
             // TLS and close events must win even if a new Dial is queued.
-            if pending.is_empty() && self.call.as_deref_mut().is_some_and(Call::retry_requested) {
+            if pending.is_empty()
+                && self.call.as_deref_mut().is_some_and(|call| {
+                    call.retry_requested(
+                        // A peer may begin gathering before we do. Follow its
+                        // authenticated next Dial only before media is ready.
+                        self.step.can_start_retry(!self.transport.ready()),
+                        self.transport.gathering_stalled(),
+                    )
+                })
+            {
                 self.network_lost = true;
                 return Err(LOST.into());
             }
@@ -234,11 +392,15 @@ impl Session<'_> {
                     if !self.options.host() {
                         let check = rand::random_range(0..1_000_000u32);
                         self.status.lock().unwrap().show_check(check)?;
-                        self.transport.send(Message::request(
+                        let mut request = Message::request(
                             cfg!(target_os = "macos"),
                             self.options.clipboard,
                             check,
-                        ))?;
+                        );
+                        if let Message::Request { report_end, .. } = &mut request {
+                            *report_end = true;
+                        }
+                        self.transport.send(request)?;
                         self.step = Step::Requested;
                     }
                 }
@@ -253,18 +415,45 @@ impl Session<'_> {
                     }
                 }
                 // Never execute stale input after liveness expires.
-                if now.saturating_duration_since(self.last_seen) > GRACE {
+                let silent = now.saturating_duration_since(self.last_seen);
+                if self.step.expired(silent, || {
+                    self.call
+                        .as_ref()
+                        .is_some_and(|call| call.directory_lost_since(self.last_seen))
+                }) {
                     self.network_lost = true;
                     return Err(LOST.into());
+                }
+                // Revalidate a possibly stale presence socket while media still
+                // has time to recover. This check alone never restarts a call.
+                if self.step == Step::Active && silent >= HEARTBEAT * 2 && !probing {
+                    if let Some(call) = &self.call {
+                        call.recheck_directory();
+                        probing = true;
+                    }
                 }
                 for msg in pending.drain(..) {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
                     self.last_seen = now;
+                    probing = false;
+                    let before = self.capture.is_some();
                     self.receive(msg, &app)?;
+                    // An unattended Request can synchronously initialize the
+                    // capture too. Rebase only across that transition, never on
+                    // ordinary input or heartbeats (the wake guard still applies).
+                    if !before && self.capture.is_some() {
+                        last_tick = SystemTime::now();
+                    }
                 }
                 if let Ok(approval) = commands.try_recv() {
+                    if let Some(call) = &self.call {
+                        call.check_access(&app)?;
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     self.approve(approval)?;
                     // Capture initialization can take time even after OS approval.
                     last_tick = SystemTime::now();
@@ -299,6 +488,11 @@ impl Session<'_> {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
+                    // Surface the stop action before any pixels can leave this
+                    // machine, including while waiting for presentation feedback.
+                    if self.capture.is_some() && sharing.is_none() {
+                        sharing = Some(crate::native::sharing(&app, self.control));
+                    }
                     self.upload(now)?
                 } else if !self.present()? {
                     return Ok(());
@@ -310,9 +504,7 @@ impl Session<'_> {
                     heartbeat = now + HEARTBEAT;
                 }
                 if self.step == Step::Active && now >= clipboard_at {
-                    if let Some(text) = self.clipboard.as_mut().and_then(Clipboard::poll) {
-                        self.transport.send(Message::Clipboard(text))?
-                    }
+                    self.poll_clipboard()?;
                     clipboard_at = now + Duration::from_millis(450);
                 }
                 if now.duration_since(stats_at) >= HEARTBEAT {
@@ -329,6 +521,16 @@ impl Session<'_> {
                     stats_at = now;
                 }
                 self.transport.flush()?;
+                // The viewer has presented the first frame and flushed its
+                // acknowledgement, or the host has received that acknowledgement.
+                if self.step == Step::Active {
+                    if let Some(local) = local_id.take() {
+                        if self.record_stream(&app, stop, &local).is_err() {
+                            self.status.lock().unwrap().message =
+                                "串流已建立，未能更新最近设备".into();
+                        }
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(if self.view.is_some() {
                 6
@@ -342,14 +544,15 @@ impl Session<'_> {
         if !self.options.host() || self.step != Step::Approving {
             return Err(UNEXPECTED.into());
         }
-        let view_only = Capture::view_only();
-        if view_only && (approval.control || approval.clipboard) {
-            return Err("当前桌面仅允许观看".into());
+        if approval.clipboard && (self.portal || !self.share_clipboard) {
+            return Err(UNEXPECTED.into());
         }
         self.step = Step::Starting;
         self.phase(
             Phase::Connecting,
-            if view_only {
+            if self.portal && approval.control {
+                "等待系统授权选屏和键鼠控制"
+            } else if self.portal {
                 "等待系统选屏"
             } else {
                 "正在启动主屏幕采集"
@@ -367,22 +570,55 @@ impl Session<'_> {
         self.start_capture()
     }
 
+    fn poll_clipboard(&mut self) -> Result<(), String> {
+        let Some(clipboard) = &mut self.clipboard else {
+            return Ok(());
+        };
+        let warning = match clipboard.poll() {
+            Ok(None) => return Ok(()),
+            Ok(Some(message)) => {
+                self.transport.send(message)?;
+                ""
+            }
+            Err(warning) => warning,
+        };
+        // A successful outbound copy must not erase an inbound write error.
+        let mut status = self.status.lock().unwrap();
+        if !warning.is_empty() || status.clipboard_warning == self.clipboard_warning {
+            status.clipboard_warning = warning.into();
+        }
+        self.clipboard_warning = warning;
+        Ok(())
+    }
+
+    fn open_clipboard(&mut self) {
+        match Clipboard::new(self.call.is_some()) {
+            Ok(clipboard) => self.clipboard = Some(clipboard),
+            Err(_) => self.clipboard_warning = "无法访问本机剪贴板，本次连接未开启同步",
+        }
+    }
+
     fn start_capture(&mut self) -> Result<(), String> {
-        if self.control {
+        if self.control && !self.portal {
             let mut input = Input::new()?;
             input.set_remote_mac(self.remote_mac);
             self.input = Some(input);
         }
         if self.share_clipboard {
-            self.clipboard = Some(Clipboard::new()?)
+            self.open_clipboard();
+            // If the baseline could not be read, do not grant synchronization.
+            self.share_clipboard = self.clipboard.is_some();
         }
         if self.options.text() {
             self.transport.peer.text_quality(&self.transport.remote)?
         }
-        self.capture = Some(Capture::start(self.options.text())?);
+        self.capture = Some(Capture::start(
+            self.options.text(),
+            self.portal.then_some(self.control),
+        )?);
         // An asynchronous system picker shares the original invitation deadline.
         // Heartbeats, cancellations and permission checks continue in drive().
-        if !Capture::view_only() {
+        if !self.portal {
             self.deadline = Instant::now() + Duration::from_secs(20);
         }
         Ok(())
@@ -395,11 +631,13 @@ impl Session<'_> {
                 mac,
                 clipboard,
                 check,
+                report_end,
                 ..
             } if host && self.step == Step::Connecting => {
+                self.report_end = report_end;
                 self.step = Step::Approving;
                 self.remote_mac = mac;
-                self.share_clipboard = clipboard;
+                self.share_clipboard = clipboard && !self.portal;
                 let id = self
                     .transport
                     .wire
@@ -408,23 +646,21 @@ impl Session<'_> {
                     .to_owned();
                 self.status.lock().unwrap().peer_id = id.clone();
                 if let Some(call) = &self.call {
-                    if clipboard
-                        || id.is_empty()
-                        || id != self.options.expected_peer
-                        || check >= 1_000_000
-                    {
+                    if id.is_empty() || id != self.options.expected_peer || check >= 1_000_000 {
                         return Err(UNEXPECTED.into());
                     }
                     call.check_access(app)?;
-                    if call.access != Access::Ask {
-                        let control = call.access == Access::Control && !Capture::view_only();
-                        return self.approve(Approval {
-                            control,
-                            clipboard: false,
-                        });
+                    self.share_clipboard &= call.accepts_clipboard();
+                    if let Some(approval) = automatic_approval(call.access, self.portal) {
+                        return self.approve(approval);
                     }
                 }
-                self.status.lock().unwrap().request(clipboard, check)?;
+                {
+                    let mut status = self.status.lock().unwrap();
+                    status.request(self.share_clipboard, check)?;
+                    status.approval_expires = Some(self.deadline);
+                }
+                crate::native::request_attention(app);
             }
             Message::Grant {
                 control,
@@ -444,8 +680,11 @@ impl Session<'_> {
                 self.screen = screen;
                 self.decoded = report_size.then_some((0, 0));
                 self.control = control;
+                self.share_clipboard = clipboard;
                 if clipboard {
-                    self.clipboard = Some(Clipboard::new()?)
+                    self.open_clipboard();
+                } else if self.options.clipboard {
+                    self.clipboard_warning = "对方未开启本次剪贴板同步";
                 }
                 self.view = Some(View::new(app.clone(), self.options.pixel_perfect));
                 self.transport.peer.accept_frames(&self.transport.remote);
@@ -473,8 +712,18 @@ impl Session<'_> {
                 }
                 self.inject(action)?;
             }
-            Message::Clipboard(text) if self.step == Step::Active => {
-                self.clipboard.as_mut().ok_or(UNEXPECTED)?.apply(&text)?;
+            Message::Clipboard(text) if self.step == Step::Active && self.share_clipboard => {
+                // Local clipboard failures must not interrupt the media/input
+                // channel. Discard the failed write rather than overwriting a
+                // later local copy. Unsolicited messages remain invalid.
+                if let Some(clipboard) = &mut self.clipboard {
+                    let warning = if clipboard.apply(&text).is_ok() {
+                        self.clipboard_warning
+                    } else {
+                        "本次剪贴板同步失败"
+                    };
+                    self.status.lock().unwrap().clipboard_warning = warning.into();
+                }
             }
             _ => return Err(UNEXPECTED.into()),
         }
@@ -486,12 +735,15 @@ impl Session<'_> {
             call.presented();
         }
         let mut status = self.status.lock().unwrap();
+        if !self.options.host() {
+            status.timing.presented(Instant::now());
+        }
         status.reconnecting = false;
-        let view_only = status.view_only;
         status.set(
             Phase::Streaming,
             match (self.options.host(), self.control) {
-                (true, false) if view_only => "正在共享所选屏幕，仅观看",
+                (true, false) if self.portal => "正在共享所选屏幕，仅观看",
+                (true, true) if self.portal => "正在共享所选屏幕，对方可以使用键鼠",
                 (true, true) => "正在共享主屏幕，对方可以使用键鼠",
                 (true, false) => "正在共享主屏幕，对方只能观看",
                 (false, true) => "已连接，可使用键鼠控制",
@@ -500,8 +752,17 @@ impl Session<'_> {
         );
         status.control_granted = self.control;
         status.clipboard_granted = self.clipboard.is_some();
+        status.clipboard_warning = self.clipboard_warning.into();
     }
     fn inject(&mut self, action: Action) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if self.portal {
+            return self
+                .capture
+                .as_ref()
+                .ok_or(UNEXPECTED)?
+                .portal_input(action, self.remote_mac);
+        }
         let input = self.input.as_mut().ok_or(UNEXPECTED)?;
         match action {
             Action::Release => {
@@ -521,7 +782,7 @@ impl Session<'_> {
         };
         if let Some(frame) = capture.take() {
             // Wayland checks a worker-owned atomic, without a portal round trip.
-            if Capture::view_only() {
+            if self.portal {
                 capture.check()?;
             }
             let dims = (frame.width, frame.height);
@@ -553,7 +814,7 @@ impl Session<'_> {
             self.step == Step::Granted,
             self.decoded.filter(|_| self.options.text()),
         ) {
-            if Capture::view_only() {
+            if self.portal {
                 capture.check()?;
             }
             self.transport.peer.frame(&self.transport.remote, frame)?;
@@ -599,7 +860,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_active_calls_start_recovery_and_pending_approvals_never_roll_over() {
+    fn early_recovery_requires_both_media_silence_and_directory_loss() {
+        assert!(!Step::Active.expired(HEARTBEAT * 2, || true));
+        assert!(!Step::Active.expired(HEARTBEAT * 3, || false));
+        assert!(Step::Active.expired(HEARTBEAT * 3, || true));
+        assert!(!Step::Approving.expired(HEARTBEAT * 4, || true));
+        assert!(Step::Active.expired(GRACE + Duration::from_millis(1), || false));
+    }
+
+    #[test]
+    fn retry_requires_unopened_ice_or_streaming_and_never_carries_approval() {
+        assert!(Step::Connecting.can_start_retry(true));
+        assert!(!Step::Connecting.can_start_retry(false));
+        for step in [
+            Step::Requested,
+            Step::Approving,
+            Step::Starting,
+            Step::Granted,
+        ] {
+            assert!(!step.can_start_retry(true));
+            assert!(!step.can_start_retry(false));
+        }
+        assert!(Step::Active.can_start_retry(false));
         for step in [Step::Connecting, Step::Requested, Step::Granted] {
             assert!(!step.can_resume(false, false));
             assert!(step.can_resume(true, false));
@@ -611,6 +893,18 @@ mod tests {
         }
         assert!(Step::Starting.can_resume(true, true));
         assert!(!Step::Starting.can_resume(false, true));
+    }
+
+    #[test]
+    fn portal_control_always_requires_this_attempts_local_confirmation() {
+        assert!(automatic_approval(Access::Ask, true).is_none());
+        assert!(automatic_approval(Access::Control, true).is_none());
+        for portal in [true, false] {
+            let watch = automatic_approval(Access::View, portal).unwrap();
+            assert!(!watch.control && !watch.clipboard);
+        }
+        let direct = automatic_approval(Access::Control, false).unwrap();
+        assert!(direct.control && !direct.clipboard);
     }
 
     #[test]

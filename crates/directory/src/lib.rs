@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use futures_util::{SinkExt, StreamExt};
-use iris_protocol::{valid_peer_id, DeviceKey};
+use iris_protocol::{valid_peer_id, DeviceKey, EndReason};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch, Notify},
     time::{sleep, timeout, Instant},
 };
 use tokio_tungstenite::{
@@ -32,6 +32,17 @@ const LIMIT: usize = 16384;
 pub struct Snapshot {
     pub connected: bool,
     pub online: Contacts,
+    disconnected_at: Option<std::time::Instant>,
+}
+
+impl Snapshot {
+    fn disconnect(&mut self, now: std::time::Instant) {
+        if self.connected {
+            self.disconnected_at = Some(now);
+        }
+        self.connected = false;
+        self.online.clear();
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -49,12 +60,28 @@ pub struct Letter {
     pub call: String,
     pub round: u32,
     pub note: Note,
+    // Letter is strict in deployed clients. Carry optional hints outside it
+    // in the existing sealed packet, whose unknown fields they ignore.
+    #[serde(skip)]
+    pub hints: Hints,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Default)]
+pub struct Hints {
+    pub smooth: bool,
+    pub ended: Option<EndReason>,
+    // Offer capability only. The authenticated Request and Grant must still
+    // agree on clipboard access for this specific transport.
+    #[serde(default)]
+    pub supports_clipboard: bool,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Packet {
     when: u64,
     letter: Letter,
+    #[serde(default)]
+    hints: Hints,
 }
 
 fn now() -> u64 {
@@ -74,8 +101,25 @@ fn contacts(ids: Vec<String>, own: &str) -> Result<Contacts, String> {
 pub struct Sender {
     state: Arc<Mutex<Snapshot>>,
     queue: mpsc::Sender<Outgoing>,
+    probe: Arc<Notify>,
 }
 impl Sender {
+    /// A broken media path can leave the old TCP socket apparently writable.
+    /// Recheck this authenticated connection before waiting for the next Dial.
+    pub fn recheck(&self) {
+        self.probe.notify_one();
+    }
+
+    /// Only loss of an authenticated socket counts. Preserve this evidence
+    /// across a quick login, without cloning the roster on the media thread.
+    pub fn disconnected_since(&self, last_seen: std::time::Instant) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .disconnected_at
+            .is_some_and(|at| at > last_seen)
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap().clone()
     }
@@ -138,7 +182,9 @@ impl Directory {
         let (queue, mail) = mpsc::channel(32);
         let (stop, closed) = oneshot::channel();
         let state = Arc::<Mutex<Snapshot>>::default();
+        let probe = Arc::new(Notify::new());
         let mut client = Client {
+            probe: probe.clone(),
             key,
             contacts,
             mail,
@@ -165,7 +211,11 @@ impl Directory {
         Ok(Self {
             endpoint: base,
             id,
-            sender: Sender { state, queue },
+            sender: Sender {
+                state,
+                queue,
+                probe,
+            },
             roster,
             shutdown: Some(stop),
         })
@@ -197,6 +247,7 @@ enum Event {
 }
 
 struct Client {
+    probe: Arc<Notify>,
     key: DeviceKey,
     contacts: watch::Receiver<Contacts>,
     mail: mpsc::Receiver<Outgoing>,
@@ -228,10 +279,9 @@ impl Client {
     fn publish(&self, mut online: Contacts) {
         let contacts = self.contacts.borrow();
         online.retain(|p| contacts.contains(p));
-        *self.state.lock().unwrap() = Snapshot {
-            connected: true,
-            online,
-        };
+        let mut state = self.state.lock().unwrap();
+        state.connected = true;
+        state.online = online;
     }
     async fn login(&mut self, url: &str) -> Option<Socket> {
         let config = WebSocketConfig::default()
@@ -273,13 +323,19 @@ impl Client {
         let Some(bytes) = self.key.open_packet(from, &body) else {
             return;
         };
-        let Ok(Packet { when, letter }) = serde_json::from_slice(&bytes) else {
+        let Ok(Packet {
+            when,
+            mut letter,
+            hints,
+        }) = serde_json::from_slice(&bytes)
+        else {
             return;
         };
         if current.abs_diff(when) > 60 || !valid_peer_id(&letter.call) {
             return;
         }
         seen.insert(body, when + 60);
+        letter.hints = hints;
         (self.handler)(from, letter);
     }
 
@@ -293,6 +349,7 @@ impl Client {
         let ending = letter.note == Note::End;
         let packet = serde_json::to_vec(&Packet {
             when: now(),
+            hints: letter.hints,
             letter,
         })
         .ok()?;
@@ -311,8 +368,16 @@ impl Client {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut seen = Instant::now();
         let mut announce = None;
+        let mut probe_until = None;
         loop {
             tokio::select! {
+                _ = self.probe.notified(), if probe_until.is_none() => {
+                    write(&mut socket, json!({"type":"ping"})).await?;
+                    probe_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+                _ = tokio::time::sleep_until(probe_until.unwrap_or(seen)), if probe_until.is_some() => {
+                    return None;
+                }
                 _ = tick.tick() => {
                     if seen.elapsed() > Duration::from_secs(15) { return None }
                     write(&mut socket, json!({"type":"ping"})).await?;
@@ -342,7 +407,10 @@ impl Client {
                 item = self.mail.recv() => self.deliver(&mut socket, item?).await?,
                 event = read(&mut socket) => {
                     match event? {
-                        Event::Pong => seen = Instant::now(),
+                        Event::Pong => {
+                            seen = Instant::now();
+                            probe_until = None;
+                        }
                         Event::Online { online } => self.publish(online),
                         Event::Message { from, body } => self.receive(&from, body),
                         Event::Unavailable { id } => { self.state.lock().unwrap().online.remove(&id); }
@@ -353,26 +421,84 @@ impl Client {
         }
     }
     async fn drive(&mut self, url: &str) {
-        let mut delay = 1;
+        let mut failures = 0;
+        let mut fast_until = Instant::now();
         loop {
             if let Ok(Some(socket)) = timeout(Duration::from_secs(10), self.login(url)).await {
-                delay = 1;
+                failures = 0;
                 self.pump(socket).await;
             }
-            *self.state.lock().unwrap() = Snapshot::default();
+            self.state
+                .lock()
+                .unwrap()
+                .disconnect(std::time::Instant::now());
             while self.mail.try_recv().is_ok() {}
-            sleep(Duration::from_millis(
-                delay * 1000 + rand::random_range(0..400u64),
-            ))
-            .await;
-            delay = (delay * 2).min(8);
+            let backoff = retry_delay(failures, Instant::now() < fast_until);
+            tokio::select! {
+                _ = sleep(backoff) => (),
+                _ = self.probe.notified() => {
+                    fast_until = Instant::now() + Duration::from_secs(5);
+                }
+            }
+            failures = (failures + 1).min(8);
         }
     }
+}
+
+// Seven 600+ ms waits after the immediate wake-up leave room for six
+// more 8 s backoffs in the first minute. Including the original login,
+// two clients behind one NAT fit the broker's 30/minute admission window.
+fn retry_delay(failures: u32, urgent: bool) -> Duration {
+    let millis = if urgent && failures < 8 {
+        600 + rand::random_range(0..160u64)
+    } else {
+        (1000 << failures.min(3)) + rand::random_range(0..400u64)
+    };
+    Duration::from_millis(millis)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_offers_do_not_support_clipboard_requests() {
+        let mut packet = json!({
+            "when": 1,
+            "letter": {"call": "ab", "round": 0, "note": {"offer": "invite"}},
+        });
+        for hints in [None, Some(json!({"smooth": true, "ended": null}))] {
+            if let Some(old) = hints {
+                packet["hints"] = old;
+            }
+            let offer: Packet = serde_json::from_value(packet.clone()).unwrap();
+            assert!(!offer.hints.supports_clipboard);
+        }
+    }
+
+    #[test]
+    fn only_authenticated_disconnects_count_as_handover_evidence() {
+        let mut snapshot = Snapshot::default();
+        let start = std::time::Instant::now();
+        snapshot.disconnect(start);
+        assert!(snapshot.disconnected_at.is_none());
+        snapshot.connected = true;
+        snapshot.online.insert("peer".into());
+        snapshot.disconnect(start);
+        snapshot.disconnect(start + Duration::from_secs(1));
+        assert!(snapshot.online.is_empty());
+        assert_eq!(snapshot.disconnected_at, Some(start));
+    }
+
+    #[test]
+    fn accelerated_reconnect_is_a_bounded_burst() {
+        assert!(retry_delay(0, false) >= Duration::from_secs(1));
+        for failures in 1..8 {
+            let delay = retry_delay(failures, true);
+            assert!((Duration::from_millis(600)..Duration::from_millis(760)).contains(&delay));
+        }
+        assert!(retry_delay(8, true) >= Duration::from_secs(8));
+    }
+
     #[test]
     fn broker_url_must_be_a_secure_base() {
         assert!(endpoint("ws://localhost").is_err());
@@ -454,11 +580,16 @@ mod tests {
             Letter {
                 call: "ab".repeat(32),
                 round: 1,
+                hints: Hints {
+                    supports_clipboard: true,
+                    ..Hints::default()
+                },
                 note: Note::Offer("one-use".into())
             }
         ));
         let offer = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(offer.note,Note::Offer(v) if v=="one-use"));
+        assert!(offer.hints.supports_clipboard);
         drop(server);
         wait(&|| !a.sender.snapshot().connected);
         let (_restarted, _) = spawn(&bind);
@@ -468,12 +599,17 @@ mod tests {
             Letter {
                 call: "ab".repeat(32),
                 round: 0,
+                hints: Hints {
+                    ended: Some(EndReason::Declined),
+                    ..Hints::default()
+                },
                 note: Note::End,
             }
         ));
         a.watch(vec![]).unwrap();
         let last = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(matches!(last.note, Note::End));
+        assert_eq!(last.hints.ended, Some(EndReason::Declined));
         wait(&|| b.sender.snapshot().online.is_empty());
         b.watch(vec![]).unwrap();
         wait(&|| a.sender.snapshot().online.is_empty());

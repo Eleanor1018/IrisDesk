@@ -21,6 +21,14 @@ pub enum Action {
     Text(String),
 }
 
+/// Never relay OS error strings, device paths or clipboard contents.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+pub enum EndReason {
+    Declined,
+    Failed,
+    Stopped,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Message {
     Request {
@@ -28,6 +36,8 @@ pub enum Message {
         clipboard: bool,
         // A visual comparison only. The wire authenticates this entire request.
         check: u32,
+        #[serde(default)]
+        report_end: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce: Option<[u8; 32]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,18 +59,43 @@ pub enum Message {
     Clipboard(String),
     Alive,
     Bye,
+    End(EndReason),
 }
 
+const MAX_PACKET: usize = 32 * 1024;
+const MAX_JSON: usize = MAX_PACKET - 8 - 32; // sequence and authentication tag
+
 impl Message {
+    pub const CLIPBOARD_LIMIT: usize = 16 * 1024;
+
+    // Escape-heavy text can exceed the packet budget even when the UTF-8
+    // source fits. Reject it before enqueue can consume a sequence number.
+    pub fn clipboard(text: String) -> Option<Self> {
+        if text.len() > Self::CLIPBOARD_LIMIT {
+            return None;
+        }
+        let message = Self::Clipboard(text);
+        (serde_json::to_vec(&message).ok()?.len() <= MAX_JSON).then_some(message)
+    }
+
     pub fn request(mac: bool, clipboard: bool, check: u32) -> Self {
         Self::Request {
             mac,
             clipboard,
             check,
+            report_end: false,
             nonce: None,
             proof: None,
         }
     }
+    pub fn end_reason(&self) -> Option<EndReason> {
+        match self {
+            Self::Bye => Some(EndReason::Stopped),
+            Self::End(reason) => Some(*reason),
+            _ => None,
+        }
+    }
+
     pub fn grant(control: bool, clipboard: bool, screen: u64) -> Self {
         Self::Grant {
             control,
@@ -120,7 +155,7 @@ impl Wire {
         self.tx[i] += 1;
         let mut packet = self.tx[i].to_be_bytes().to_vec();
         serde_json::to_writer(&mut packet, &message).map_err(|_| INVALID)?;
-        if packet.len() > 32768 - 32 {
+        if packet.len() > 8 + MAX_JSON {
             return Err("消息过长".into());
         }
         packet.extend_from_slice(&self.mac(self.host, fast, &packet).finalize().into_bytes());
@@ -159,7 +194,7 @@ impl Wire {
         Ok(())
     }
     pub fn read(&mut self, packet: &[u8], fast: bool) -> Result<Option<Message>, String> {
-        if !(41..=32768).contains(&packet.len()) {
+        if !(41..=MAX_PACKET).contains(&packet.len()) {
             return Err(INVALID.into());
         }
         let (body, tag) = packet.split_at(packet.len() - 32);
@@ -186,6 +221,24 @@ impl Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_checks_the_encoded_packet_before_enqueue() {
+        let mut wire = Wire::new(true, [2; 32]);
+        let max = Message::CLIPBOARD_LIMIT;
+        assert!(Message::clipboard("a".repeat(max + 1)).is_none());
+        assert!(Message::clipboard("\\".repeat(max)).is_none());
+        assert!(Message::clipboard("\u{01}".repeat(max)).is_none());
+        wire.enqueue(Message::clipboard("中".repeat(max / 3)).unwrap())
+            .unwrap();
+        let envelope = serde_json::to_vec(&Message::Clipboard(String::new()))
+            .unwrap()
+            .len();
+        let exact = (MAX_JSON - envelope) / 2;
+        wire.enqueue(Message::clipboard("\\".repeat(exact)).unwrap())
+            .unwrap();
+        assert!(Message::clipboard("\\".repeat(exact + 1)).is_none());
+    }
 
     #[test]
     fn legacy_grant_does_not_opt_in_to_size_reports() {

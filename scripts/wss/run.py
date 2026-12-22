@@ -5,6 +5,8 @@ Usage:
   python3 run.py --wrong-host -- cargo test ...
   python3 run.py --untrusted -- cargo test ...
   python3 run.py --turn -- cargo test ...
+  python3 run.py --single-pair --check-release -- cargo test ...
+  python3 run.py --delay-allocate-ms 3000 -- cargo test ...
   python3 run.py --check  # certificates only, no network activity
 """
 import argparse
@@ -102,11 +104,24 @@ def terminate(proc):
 
 @contextlib.contextmanager
 def relay(args):
-    if not args.turn or args.check:
+    check_release = getattr(args, "check_release", False)
+    if not (args.turn or check_release) or args.check:
         yield {"CROSSDESK_ICE_SERVERS": "[]"}
         return
     secret = secrets.token_hex(32)
-    proc = subprocess.Popen([ROOT / "loopback-turn"], env={"COTURN_AUTH_SECRET": secret},
+    single_pair = getattr(args, "single_pair", False)
+    delay = getattr(args, "delay_allocate_ms", None)
+    udp = single_pair or not args.turn
+    env = {"COTURN_AUTH_SECRET": secret}
+    if check_release:
+        env["IRIS_CHECK_RELEASE"] = "1"
+    if delay:
+        env["IRIS_ALLOCATE_DELAY_MS"] = str(delay)
+    if udp:
+        env["IRIS_TURN_UDP"] = "1"
+    if single_pair:
+        env["IRIS_SINGLE_PAIR"] = "1"
+    proc = subprocess.Popen([ROOT / "loopback-turn"], env=env,
                             cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             text=True, start_new_session=True)
     try:
@@ -116,15 +131,41 @@ def relay(args):
         if not match or not 0 < int(match[1]) <= 65535:
             raise RuntimeError("Local TURN server failed to bind loopback")
         endpoint = f"turn:{IP}:{match[1]}?transport=tcp"
-        print(f"Isolated TURN/TCP ready at {endpoint}", flush=True)
-        yield {"CROSSDESK_ICE_SERVERS": json.dumps([{"urls": [endpoint]}]),
+        endpoints = [endpoint]
+        if udp:
+            endpoints.insert(0, f"turn:{IP}:{match[1]}?transport=udp")
+            print(f"Isolated TURN/UDP + TURN/TCP ready on {IP}", flush=True)
+        else:
+            print(f"Isolated TURN/TCP ready at {endpoint}", flush=True)
+        yield {"CROSSDESK_ICE_SERVERS": json.dumps([{"urls": endpoints}]),
                "COTURN_AUTH_SECRET": secret, "COTURN_CREDENTIAL_TTL_SECONDS": "120"}
     finally:
         terminate(proc)
         summary = proc.stdout.read().strip()
         print(summary, flush=True)
-    if not re.search(r"forwarded=[1-9][0-9]*", summary):
+    if check_release:
+        counts = re.search(r"^Before close active=(\d+) udp_active=(\d+) tcp_active=(\d+) udp_allocations=(\d+)$",
+                           summary, re.MULTILINE)
+        if not counts or proc.returncode != 0:
+            raise RuntimeError("Missing pre-close counters. Rebuild the local TURN fixture.")
+        active, udp_active, tcp_active, udp_total = map(int, counts.groups())
+        if active or udp_active or tcp_active:
+            raise RuntimeError("Unreleased TURN allocation before server shutdown")
+        if udp and not udp_total:
+            raise RuntimeError("No TURN/UDP allocation exercised")
+        if delay:
+            stats = re.search(r"^UDP allocate_delayed=(\d+) released_before_reply=(\d+)$",
+                              summary, re.MULTILINE)
+            if not stats or not 0 < int(stats[1]) <= 128:
+                raise RuntimeError("Unexpected delayed UDP Allocate response count")
+            if int(stats[2]) == 0:
+                raise RuntimeError("No lease released before the first response. Increase --delay-allocate-ms.")
+    if args.turn and not re.search(r"forwarded=[1-9][0-9]*", summary):
         raise RuntimeError("No TURN packets were forwarded")
+    if single_pair and not re.search(r"dropped=[1-9][0-9]*", summary):
+        raise RuntimeError("No connectivity checks reached the impaired path")
+    if check_release:
+        print("PASS no outstanding TURN allocations before server shutdown", flush=True)
 
 
 def run(args, ice):
@@ -161,9 +202,23 @@ def main():
     variants.add_argument("--wrong-host", action="store_true")
     variants.add_argument("--untrusted", action="store_true")
     variants.add_argument("--turn", action="store_true")
+    variants.add_argument("--single-pair", action="store_true",
+                          help="advertise UDP and TCP but allow only TCP-to-TCP relay traffic")
+    variants.add_argument("--delay-allocate-ms", type=int, metavar="MS",
+                          help="delay UDP Allocate success by 1–5000 ms in automatic mode; implies --check-release")
+    parser.add_argument("--check-release", action="store_true",
+                        help="check outstanding leases before shutting down TURN "
+                             "(alone: automatic UDP+TCP; --single-pair: forced UDP+TCP; --turn: forced TCP)")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.delay_allocate_ms is not None:
+        if not 1 <= args.delay_allocate_ms <= 5000:
+            parser.error("--delay-allocate-ms must be between 1 and 5000")
+        args.check_release = True
+    if args.check_release and (args.check or args.wrong_host or args.untrusted):
+        parser.error("--check-release requires a verified WSS session")
+    args.turn = args.turn or args.single_pair
     if args.command[:1] == ["--"]:
         args.command.pop(0)
     if not args.command and not args.check:
@@ -172,9 +227,10 @@ def main():
         parser.error("this test fixture currently requires macOS or Linux")
     ROOT.mkdir(parents=True, exist_ok=True)
     if not args.check:
-        binaries = ["loopback-server"] + (["loopback-turn"] if args.turn else [])
+        needs_turn = args.turn or args.check_release
+        binaries = ["loopback-server"] + (["loopback-turn"] if needs_turn else [])
         if not all(os.access(ROOT / binary, os.X_OK) for binary in binaries):
-            parser.error("run python3 scripts/wss/build.py" + (" --turn" if args.turn else ""))
+            parser.error("run python3 scripts/wss/build.py" + (" --turn" if needs_turn else ""))
 
     def stop(*_):
         raise KeyboardInterrupt

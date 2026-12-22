@@ -269,8 +269,8 @@ impl Peer {
         let msg = self.ctx.login.lock().unwrap().issue(id)?;
         self.signal(&msg)
     }
-    pub fn receive(&self, msg: &[u8]) -> Result<Option<String>, String> {
-        self.ctx.login.lock().unwrap().receive(msg)
+    pub fn receive(&self, msg: &[u8]) -> Result<Option<iris_wan::InviteUpdate>, String> {
+        self.ctx.login.lock().unwrap().receive_update(msg)
     }
     pub fn join(&self, target: &str) -> Result<(), String> {
         check(unsafe { iris_join(self.raw(), c(target)?.as_ptr()) })

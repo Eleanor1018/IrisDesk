@@ -1,15 +1,20 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 // X11 root capture. XCB exposes GetImage protocol errors to this session
 // without installing process-wide Xlib handlers or exiting on disconnect.
-// Link libxcb, libsystemd (sd-bus), libyuv and pthread.
+// Link libxcb, libsystemd (sd-bus), libyuv, libdl and pthread.
+// XFixes needs the XCB headers at build time. The library is optional.
 #include "capture.h"
 #include "capture_linux.hpp"
+#include "cursor.hpp"
+#include "portal_input_linux.hpp"
 
+#include <dlfcn.h>
 #include <libyuv.h>
 #include <poll.h>
 #include <systemd/sd-bus.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
+#include <xcb/xfixes.h>
 
 #include <atomic>
 #include <cerrno>
@@ -108,6 +113,11 @@ bool compatible(const xcb_setup_t *setup, const xcb_screen_t *screen) {
 
 class X11 final : public Capture {
   Session session_;
+  struct CloseModule {
+    void operator()(void *handle) const { dlclose(handle); }
+  };
+  std::unique_ptr<void, CloseModule> xfixes_;
+  decltype(&xcb_xfixes_get_cursor_image) cursor_ = nullptr;
   std::unique_ptr<xcb_connection_t, decltype(&xcb_disconnect)> connection_{
       nullptr, xcb_disconnect};
   xcb_screen_t root_{};
@@ -143,12 +153,47 @@ class X11 final : public Capture {
     return {nullptr, std::free};
   }
 
+  void enable_cursor() {
+    // Optional at runtime, both on the client and on the X server. Sending an
+    // XCB extension request before checking support can close the connection.
+    xfixes_.reset(dlopen("libxcb-xfixes.so.0", RTLD_NOW | RTLD_LOCAL));
+    if (!xfixes_)
+      return;
+    auto *id = static_cast<xcb_extension_t *>(dlsym(xfixes_.get(), "xcb_xfixes_id"));
+    auto query = reinterpret_cast<decltype(&xcb_xfixes_query_version)>(
+        dlsym(xfixes_.get(), "xcb_xfixes_query_version"));
+    if (!id || !query)
+      return;
+    auto *c = connection_.get();
+    const auto deadline = Clock::now() + 750ms;
+    // Poll for a later reply so get_extension_data only reads cached data.
+    xcb_prefetch_extension_data(c, id);
+    auto sync = xcb_get_geometry(c, root_.root);
+    if (xcb_flush(c) <= 0 || !receive<xcb_get_geometry_reply_t>(sync.sequence, deadline))
+      return;
+    const auto *ext = xcb_get_extension_data(c, id);
+    if (!ext || !ext->present)
+      return;
+    auto version = query(c, 1, 0);
+    if (xcb_flush(c) <= 0)
+      return;
+    auto reply = receive<xcb_xfixes_query_version_reply_t>(version.sequence, deadline);
+    if (reply && reply->major_version >= 1)
+      cursor_ = reinterpret_cast<decltype(cursor_)>(
+          dlsym(xfixes_.get(), "xcb_xfixes_get_cursor_image"));
+  }
+
   bool read_frame() {
     if (!session_.unlocked() || stopping_)
       return false;
     auto *c = connection_.get();
     auto image = xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, root_.root, 0, 0,
                                width_, height_, UINT32_MAX);
+    // Ask in the same batch as the desktop image. XFixes reports a global
+    // cursor, so on multi-root servers also verify it belongs to this root.
+    const auto pointer = cursor_ ? cursor_(c).sequence : 0;
+    const auto screen = pointer && xcb_get_setup(c)->roots_len > 1
+        ? xcb_query_pointer(c, root_.root).sequence : 0;
     auto geometry = xcb_get_geometry(c, root_.root);
     if (xcb_flush(c) <= 0)
       return false;
@@ -162,15 +207,34 @@ class X11 final : public Capture {
     if (!size || size->width != root_.width_in_pixels ||
         size->height != root_.height_in_pixels || size->depth != root_.root_depth)
       return false;
+    auto *bgra = xcb_get_image_data(pixels.get());
+    if (pointer) {
+      auto shape = receive<xcb_xfixes_get_cursor_image_reply_t>(pointer, deadline);
+      if (screen) {
+        auto location = receive<xcb_query_pointer_reply_t>(screen, deadline);
+        if (!location || !location->same_screen)
+          shape.reset();
+      }
+      // XFixes v1 GetCursorImage appends a premultiplied ARGB array.
+      // https://www.x.org/releases/current/doc/fixesproto/fixesproto.txt
+      if (shape && shape->length == uint32_t(shape->width) * shape->height) {
+        const auto *data = reinterpret_cast<const uint8_t *>(shape.get() + 1);
+        const cursor::Shape sprite{cursor::Format::Premultiplied, shape->width, shape->height,
+                                   shape->width * 4u, data, size_t(shape->length) * 4};
+        sprite.draw(bgra, width_, height_, width_ * 4,
+                    shape->x - shape->xhot, shape->y - shape->yhot);
+      }
+    }
     auto *y = nv12_.data();
     auto *uv = y + width_ * height_;
-    return libyuv::ARGBToNV12(xcb_get_image_data(pixels.get()), width_ * 4,
+    return libyuv::ARGBToNV12(bgra, width_ * 4,
                               y, width_, uv, width_, width_, height_) == 0 &&
            !xcb_connection_has_error(c) && session_.unlocked();
   }
 
   void run(int fps, Callback frame, void *user) noexcept {
     try {
+      enable_cursor();
       const auto period = std::chrono::nanoseconds(1000000000 / fps);
       while (!stopping_) {
         const auto next = Clock::now() + period;
@@ -242,12 +306,32 @@ extern "C" int iris_capture_view_only(void) {
          (kind && std::string_view(kind) != "x11") || !std::getenv("DISPLAY");
 }
 
+extern "C" void *iris_capture_start_wayland(int fps, Callback frame, void *user,
+                                            int control) {
+  try {
+    if (!frame || fps < 1 || fps > 144 || (control != 0 && control != 1) ||
+        !iris_capture_view_only())
+      return nullptr;
+    return start_wayland(fps, frame, user, control != 0).release();
+  } catch (...) {
+    return nullptr;
+  }
+}
+
+extern "C" int iris_capture_input(void *handle, int kind, int a, int b, int c, int d) {
+  try {
+    return handle && static_cast<Capture *>(handle)->input({kind, a, b, c, d}) ? 0 : -1;
+  } catch (...) {
+    return -1;
+  }
+}
+
 extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
   try {
     if (!frame || fps < 1 || fps > 144)
       return nullptr;
     if (iris_capture_view_only())
-      return start_wayland(fps, frame, user).release();
+      return iris_capture_start_wayland(fps, frame, user, 0);
     auto capture = std::make_unique<X11>();
     if (!capture->start(fps, frame, user))
       return nullptr;

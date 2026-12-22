@@ -162,6 +162,53 @@ fn issue_and_consume_a_single_use_invitation() {
 }
 
 #[test]
+fn propagate_server_ttl_and_only_the_current_consumption_notice() {
+    use std::time::{Duration, Instant};
+    let mut host = new_host();
+    let before = Instant::now();
+    let mut response = reply(&mut host);
+    let sent = Instant::now();
+    response["expires_in"] = json!(75);
+    let Some(InviteUpdate::Issued { invite, expires }) = host
+        .receive_update(response.to_string().as_bytes())
+        .unwrap()
+    else {
+        panic!("missing invitation");
+    };
+    let ttl = Duration::from_secs(75);
+    assert!((before + ttl..=sent + ttl).contains(&expires));
+    assert_eq!(host.invitation(ID).unwrap(), invite);
+
+    let mut used = json!({"type":"device_invite","action":"used","user_id":ID,"invite_id":"old"});
+    assert!(host
+        .receive_update(used.to_string().as_bytes())
+        .unwrap()
+        .is_none());
+    assert_eq!(host.invitation(ID).unwrap(), invite);
+    used["invite_id"] = json!("generation");
+    let wire = used.to_string();
+    assert!(matches!(
+        host.receive_update(wire.as_bytes()),
+        Ok(Some(InviteUpdate::Used))
+    ));
+    assert!(host.receive_update(wire.as_bytes()).unwrap().is_none());
+    assert!(host.invitation(ID).is_err());
+}
+
+#[test]
+fn delayed_issue_reply_cannot_extend_a_spent_lifetime() {
+    use std::time::{Duration, Instant};
+    let mut response = reply(&mut new_host());
+    response["expires_in"] = json!(1);
+    let mut invites = invite::Invites::Requested {
+        id: response["request_id"].as_str().unwrap().into(),
+        sent: Instant::now() - Duration::from_secs(2),
+    };
+    assert!(matches!(invites.receive(ID, &response), Err(e) if e == EXPIRED));
+    assert!(invites.current().is_err());
+}
+
+#[test]
 fn rejects_reusable_or_expired_server_responses() {
     let mut host = new_host();
     for (key, invalid) in [

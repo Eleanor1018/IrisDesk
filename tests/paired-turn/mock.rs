@@ -3,7 +3,7 @@ use crate::{calls::Hub, protocol::Action, Controller, Devices, Status};
 use std::{
     any::Any,
     sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
 };
@@ -23,8 +23,12 @@ struct Context {
 
 impl AppHandle {
     pub fn new() -> Self {
+        Self::open(std::path::Path::new(":memory:"))
+    }
+
+    pub fn open(path: &std::path::Path) -> Self {
         Self(Arc::new(Context {
-            devices: Devices::open(std::path::Path::new(":memory:")).unwrap(),
+            devices: Devices::open(path).unwrap(),
             directory: Hub::default(),
             service: Controller::default(),
             seed: rand::random(),
@@ -67,23 +71,44 @@ pub mod vault {
 }
 
 pub mod clipboard {
-    pub struct Clipboard;
+    use super::*;
+    use iris_protocol::Message;
+    pub static BUSY: AtomicBool = AtomicBool::new(false);
+    pub static PAIRED: AtomicBool = AtomicBool::new(false);
+    pub static WRITES: AtomicUsize = AtomicUsize::new(0);
+    pub struct Clipboard(Option<String>);
     impl Clipboard {
-        pub fn new() -> Result<Self, String> {
-            panic!("clipboard not authorized")
+        pub fn new(paired: bool) -> Result<Self, String> {
+            if paired {
+                assert!(PAIRED.load(SeqCst), "paired clipboard not authorized");
+                Ok(Self(Some("文".repeat(Message::CLIPBOARD_LIMIT / 3) + "!")))
+            } else {
+                assert!(BUSY.load(SeqCst), "manual clipboard not authorized");
+                Ok(Self(Some("fixture clipboard".into())))
+            }
         }
-        pub fn apply(&mut self, _: &str) -> Result<(), String> {
-            unreachable!()
+        pub fn apply(&mut self, text: &str) -> Result<(), String> {
+            if BUSY.load(SeqCst) {
+                assert_eq!(text, "fixture clipboard");
+                return Err("clipboard busy".into());
+            }
+            assert!(PAIRED.load(SeqCst));
+            assert_eq!(text.len(), Message::CLIPBOARD_LIMIT);
+            WRITES.fetch_add(1, SeqCst);
+            Ok(())
         }
-        pub fn poll(&mut self) -> Option<String> {
-            unreachable!()
+        pub fn poll(&mut self) -> Result<Option<Message>, &'static str> {
+            Ok(self.0.take().and_then(Message::clipboard))
         }
     }
 }
 
 pub static CAPTURES: AtomicUsize = AtomicUsize::new(0);
+pub static SLOW_START: AtomicBool = AtomicBool::new(false);
 pub static STARTS: AtomicUsize = AtomicUsize::new(0);
 pub static PRESENTED: AtomicUsize = AtomicUsize::new(0);
+pub static HOLD_PRESENTATION: AtomicBool = AtomicBool::new(false);
+pub static HELD_FRAMES: AtomicUsize = AtomicUsize::new(0);
 pub static INPUTS: AtomicUsize = AtomicUsize::new(0);
 pub static RECEIVED: Mutex<Vec<Action>> = Mutex::new(Vec::new());
 
@@ -135,6 +160,19 @@ impl Input {
 }
 
 pub mod native {
+    pub fn request_attention(_: &super::AppHandle) {}
+    pub static SHARING: AtomicBool = AtomicBool::new(false);
+    pub struct Sharing;
+    pub fn sharing(_: &super::AppHandle, _: bool) -> Sharing {
+        assert_eq!(CAPTURES.load(SeqCst), 1);
+        assert!(!SHARING.swap(true, SeqCst));
+        Sharing
+    }
+    impl Drop for Sharing {
+        fn drop(&mut self) {
+            assert!(SHARING.swap(false, SeqCst));
+        }
+    }
     use super::*;
     use crossbeam_channel::{bounded, Receiver, Sender};
     pub use iris_link::native::Frame;
@@ -145,12 +183,20 @@ pub mod native {
         pub fn request_permission() -> Result<Option<Receiver<bool>>, String> {
             Ok(None)
         }
-        pub fn view_only() -> bool {
+        pub fn portal_required() -> bool {
             false
         }
-        pub fn start(_: bool) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        pub fn portal_input(&self, _: Action, _: bool) -> Result<(), String> {
+            panic!("paired fixture must not dispatch desktop input")
+        }
+        pub fn start(_: bool, portal_control: Option<bool>) -> Result<Self, String> {
+            assert!(portal_control.is_none());
             assert_eq!(CAPTURES.fetch_add(1, SeqCst), 0);
             STARTS.fetch_add(1, SeqCst);
+            if SLOW_START.swap(false, SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(2150));
+            }
             Ok(Self(Instant::now(), Cell::new(None)))
         }
         pub fn check(&self) -> Result<(), String> {
@@ -203,6 +249,10 @@ pub mod native {
         }
         pub fn tick(&self, frame: Option<Frame>) -> Result<(), String> {
             let Some(frame) = frame else { return Ok(()) };
+            if HOLD_PRESENTATION.load(SeqCst) {
+                HELD_FRAMES.fetch_add(1, SeqCst);
+                return Ok(());
+            }
             if !self.shown.replace(true) {
                 let luma = &frame.bytes[..(frame.width * frame.height) as usize];
                 assert!(luma.iter().any(|&y| y < 90) && luma.iter().any(|&y| y > 180));

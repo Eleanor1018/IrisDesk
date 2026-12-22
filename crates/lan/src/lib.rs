@@ -57,6 +57,10 @@ impl Listener {
         self.invitation.encode()
     }
 
+    pub fn expires_at(&self) -> Instant {
+        self.expires
+    }
+
     /// Wait for one authenticated viewer. Scans and failed authentication
     /// attempts cannot consume the invitation or extend its deadline.
     pub fn accept(self, stop: &AtomicBool) -> Result<Link, String> {
@@ -65,7 +69,7 @@ impl Listener {
                 return Err(CANCELLED.into());
             }
             if Instant::now() >= self.expires {
-                return Err("邀请已过期，请重新发起共享".into());
+                return Err("共享码已过期，请重新生成".into());
             }
             match self.socket.accept() {
                 Ok((stream, SocketAddr::V4(addr))) if permitted(*addr.ip()) => {

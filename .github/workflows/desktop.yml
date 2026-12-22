@@ -13,6 +13,7 @@ on:
       - native/**
       - web/**
       - scripts/**
+      - tests/portal/**
       - package*.json
 permissions:
   contents: read
@@ -57,12 +58,23 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxkbcommon-dev libxdo-dev libxcb1-dev libsystemd-dev libpipewire-0.3-dev libspa-0.2-dev libyuv-dev libdbus-1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential ninja-build nasm libxrandr-dev libxss-dev libxcursor-dev libxi-dev libxfixes-dev libxtst-dev libegl1-mesa-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxkbcommon-dev libxdo-dev libxcb1-dev libxcb-xfixes0-dev libsystemd-dev libpipewire-0.3-dev libspa-0.2-dev libyuv-dev libdbus-1-dev librsvg2-dev libssl-dev libayatana-appindicator3-dev build-essential ninja-build nasm libxrandr-dev libxss-dev libxcursor-dev libxi-dev libxfixes-dev libxtst-dev libegl1-mesa-dev
       - name: Check PipeWire frame layouts with sanitizers
         if: runner.os == 'Linux'
         run: |
           c++ -std=c++17 -fsanitize=address,undefined -fno-omit-frame-pointer $(pkg-config --cflags libspa-0.2) native/test_linux_pixels.cc -lyuv -o "$RUNNER_TEMP/test-pixels"
           "$RUNNER_TEMP/test-pixels"
+          c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined native/test_cursor.cc -o "$RUNNER_TEMP/test-cursor"
+          "$RUNNER_TEMP/test-cursor"
+      - name: Check Wayland consent and input on a private D-Bus
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y dbus-daemon python3-dbus python3-gi gir1.2-glib-2.0
+          c++ -std=c++17 -Wall -Wextra -Werror native/test_portal_input.cc -o "$RUNNER_TEMP/test-portal-input"
+          "$RUNNER_TEMP/test-portal-input"
+          c++ -std=c++17 -Inative $(pkg-config --cflags libpipewire-0.3) native/*linux.cpp \
+            tests/portal/client.cc -lpipewire-0.3 -lxcb -lyuv -lsystemd -ldl -pthread -o "$RUNNER_TEMP/iris-portal"
+          /usr/bin/python3 tests/portal/verify.py "$RUNNER_TEMP/iris-portal"
       - run: python -m pip install setuptools wheel meson
       - run: npm ci
       - run: npm ci --prefix web
@@ -74,6 +86,8 @@ jobs:
         run: |
           nm -D --defined-only --format=just-symbols native/out/libiris_native.so > "$RUNNER_TEMP/iris-exports"
           grep -Fx iris_create "$RUNNER_TEMP/iris-exports"
+          grep -Fx iris_capture_start_wayland "$RUNNER_TEMP/iris-exports"
+          grep -Fx iris_capture_input "$RUNNER_TEMP/iris-exports"
           if grep -v '^iris_' "$RUNNER_TEMP/iris-exports"; then exit 1; fi
       - name: Check TURN startup resolution and keyframe budgets
         if: runner.os == 'Linux'

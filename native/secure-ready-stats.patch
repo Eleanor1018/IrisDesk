@@ -1,0 +1,32 @@
+diff --git a/src/transport/ice_transport.cpp b/src/transport/ice_transport.cpp
+--- a/src/transport/ice_transport.cpp
++++ b/src/transport/ice_transport.cpp
+@@ -432,5 +432,2 @@
+                  sizeof(net_traffic_stats));
+-          minirtc_net_traffic_stats.srtp_active =
+-              ice_transport_controller_ &&
+-              ice_transport_controller_->IsSrtpActive();
+           minirtc_net_traffic_stats.rtt_ms = rtt_ms.value_or(-1);
+@@ -693,5 +690,2 @@
+   auto net_traffic_stats = MiniRtcEmptyNetTrafficStats();
+-  net_traffic_stats.srtp_active = ice_transport_controller_ &&
+-                                ice_transport_controller_->IsSrtpActive();
+-
+   ReportNetworkStats(net_traffic_stats);
+@@ -700,3 +694,8 @@
+ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
+-  if (!on_receive_net_status_report_) return;
++  // IrisDesk requires SRTP. Sample it after the ready gate so an earlier
++  // statistics tick cannot publish a stale unencrypted state after startup.
++  if (!on_receive_net_status_report_ || is_closed_ || !secure_ready_reported_)
++    return;
++  stats.srtp_active = ice_transport_controller_ &&
++                      ice_transport_controller_->IsSrtpActive();
+   MiniRtcTraversalMode mode;
+@@ -734,2 +733,6 @@
+     on_ice_status_change_("secure_ready", remote_user_id_);
++    // Publish the selected route after Connected without waiting for the
++    // next traffic counters. The application verifies both route and SRTP.
++    auto stats = MiniRtcEmptyNetTrafficStats();
++    ReportNetworkStats(stats);
+   }

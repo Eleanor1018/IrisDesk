@@ -1,19 +1,27 @@
 //! Public endpoint shortcuts and verified device keys are separate records.
 //! An entry grants no authority and cannot establish a session by itself.
 
-use crate::model::{Access, Device, SavedPeer};
+use crate::model::{Access, Device, Quality, SavedPeer};
 use iris_protocol::valid_peer_id;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
 };
 
 const DB_ERROR: &str = "无法访问本地地址簿";
-const BAD_NAME: &str = "请输入 1 到 40 个字符的备注，不能包含凭据或邀请码";
-const BAD_URL: &str = "地址簿只能保存不含凭据或邀请码的 WSS 地址";
+const BAD_NAME: &str = "请输入 1 到 40 个字符的备注，不能包含凭据或共享码";
+const BAD_URL: &str = "地址簿只能保存不含凭据或共享码的 WSS 地址";
 
 pub struct Devices(Mutex<Connection>);
+
+/// Autostart is owned by the OS, never inferred from a saved preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DesktopPrefs {
+    pub background: bool,
+    pub notifications: bool,
+    pub keep_awake: bool,
+}
 
 impl Devices {
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -27,6 +35,17 @@ impl Devices {
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS directory(
                  slot INTEGER PRIMARY KEY CHECK(slot=1), server TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_preferences (
+                 slot INTEGER PRIMARY KEY CHECK(slot=1),
+                 background INTEGER NOT NULL CHECK(background IN (0,1)),
+                 notifications INTEGER NOT NULL CHECK(notifications IN (0,1)),
+                 keep_awake INTEGER NOT NULL CHECK(keep_awake IN (0,1))
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS host_media (
+                 slot INTEGER PRIMARY KEY CHECK(slot=1),
+                 quality TEXT NOT NULL CHECK(quality IN ('text','smooth')),
+                 hardware INTEGER NOT NULL CHECK(hardware IN (0,1))
              ) STRICT;
              CREATE TABLE IF NOT EXISTS direct_access(
                  peer TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
@@ -44,6 +63,11 @@ impl Devices {
                  id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 64),
                  name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(name) BETWEEN 1 AND 40),
                  endpoint TEXT NOT NULL CHECK (length(endpoint) <= 250)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS peer_activity (
+                 sequence INTEGER PRIMARY KEY,
+                 peer TEXT NOT NULL UNIQUE REFERENCES peers(id) ON DELETE CASCADE,
+                 connected INTEGER NOT NULL
              ) STRICT;",
         )
         .map_err(|_| DB_ERROR)?;
@@ -52,6 +76,72 @@ impl Devices {
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
         self.0.lock().map_err(|_| DB_ERROR.to_owned())
+    }
+
+    pub fn desktop_prefs(&self) -> Result<DesktopPrefs, String> {
+        self.connection()?
+            .query_row(
+                "SELECT background,notifications,keep_awake FROM desktop_preferences WHERE slot=1",
+                [],
+                |row| {
+                    Ok(DesktopPrefs {
+                        background: row.get(0)?,
+                        notifications: row.get(1)?,
+                        keep_awake: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map(Option::unwrap_or_default)
+            .map_err(|_| DB_ERROR.into())
+    }
+
+    pub fn set_desktop_prefs(&self, prefs: DesktopPrefs) -> Result<(), String> {
+        self.connection()?
+            .execute(
+                "INSERT OR REPLACE INTO desktop_preferences VALUES (1,?1,?2,?3)",
+                params![prefs.background, prefs.notifications, prefs.keep_awake],
+            )
+            .map(|_| ())
+            .map_err(|_| DB_ERROR.into())
+    }
+
+    // The directory can receive calls before the webview finishes loading.
+    pub fn host_media(&self) -> Result<(Quality, bool), String> {
+        let row: Option<(String, bool)> = self
+            .connection()?
+            .query_row(
+                "SELECT quality, hardware FROM host_media WHERE slot=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| DB_ERROR)?;
+        let Some((quality, hardware)) = row else {
+            return Ok((Quality::Text, true));
+        };
+        let quality = match quality.as_str() {
+            "text" => Quality::Text,
+            "smooth" => Quality::Smooth,
+            _ => return Err(DB_ERROR.into()),
+        };
+        Ok((quality, hardware))
+    }
+
+    pub fn set_host_media(&self, quality: Quality, hardware: bool) -> Result<(), String> {
+        let quality = match quality {
+            Quality::Text => "text",
+            Quality::Smooth => "smooth",
+        };
+        self.connection()?
+            .execute(
+                "INSERT INTO host_media(slot, quality, hardware) VALUES(1, ?1, ?2)
+                 ON CONFLICT(slot) DO UPDATE SET quality=excluded.quality, hardware=excluded.hardware
+                 WHERE quality<>excluded.quality OR hardware<>excluded.hardware",
+                (quality, hardware),
+            )
+            .map_err(|_| DB_ERROR)?;
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<Device>, String> {
@@ -85,7 +175,9 @@ impl Devices {
         let mut statement = db
             .prepare(
                 "SELECT id, name, endpoint, permission FROM peers
-                      LEFT JOIN direct_access ON peer=id ORDER BY name COLLATE NOCASE",
+                      LEFT JOIN direct_access ON direct_access.peer=id
+                      LEFT JOIN peer_activity ON peer_activity.peer=id
+                      ORDER BY connected DESC, sequence DESC, name COLLATE NOCASE",
             )
             .map_err(|_| DB_ERROR)?;
         let rows = statement
@@ -114,6 +206,17 @@ impl Devices {
             }
         }
         Ok(peers)
+    }
+
+    /// An empty saved value is an explicit opt-out, distinct from first run.
+    pub fn directory_configured(&self) -> Result<bool, String> {
+        self.connection()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM directory WHERE slot=1)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| DB_ERROR.into())
     }
 
     pub fn directory(&self) -> Result<String, String> {
@@ -145,6 +248,31 @@ impl Devices {
             tx.execute("DELETE FROM direct_access",[]).map_err(|_|DB_ERROR)?;
         }
         tx.commit().map_err(|_| DB_ERROR.into())
+    }
+
+    /// Profile aliases belong to this user, not to the peer's identity. Move
+    /// only references to this profile. Never transfer unattended access.
+    pub fn rebind_profile(&self, old: &str, new: &str) -> Result<bool, String> {
+        if old.is_empty() || old == new {
+            return Ok(false);
+        }
+        let mut connection = self.connection()?;
+        let tx = connection.transaction().map_err(|_| DB_ERROR)?;
+        let bound = tx
+            .execute(
+                "UPDATE directory SET server=?2 WHERE slot=1 AND server=?1",
+                [old, new],
+            )
+            .map_err(|_| DB_ERROR)?
+            != 0;
+        if bound {
+            tx.execute("DELETE FROM direct_access", [])
+                .map_err(|_| DB_ERROR)?;
+        }
+        tx.execute("UPDATE peers SET endpoint=?2 WHERE endpoint=?1", [old, new])
+            .map_err(|_| DB_ERROR)?;
+        tx.commit().map_err(|_| DB_ERROR)?;
+        Ok(bound)
     }
 
     // Claim before launching, even on Busy. Store only a digest for the
@@ -243,6 +371,60 @@ impl Devices {
         Ok(())
     }
 
+    /// Record one confirmed stream. Only a new contact changes the directory
+    /// subscription. Never replace a peer row: doing so would cascade its grants.
+    pub fn record_stream(&self, id: &str, server: &str, allow_new: bool) -> Result<bool, String> {
+        if !valid_peer_id(id) || server.is_empty() {
+            return Ok(false);
+        }
+        let mut db = self.connection()?;
+        let tx = db.transaction().map_err(|_| DB_ERROR)?;
+        let (matching, known): (bool, bool) = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM directory WHERE slot=1 AND server=?1),
+                        EXISTS(SELECT 1 FROM peers WHERE id=?2)",
+                [server, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|_| DB_ERROR)?;
+        if !matching || (!known && !allow_new) {
+            return Ok(false);
+        }
+        if !known {
+            let address = public_address(server)?;
+            let count: usize = tx
+                .query_row("SELECT count(*) FROM peers", [], |row| row.get(0))
+                .map_err(|_| DB_ERROR)?;
+            // Keep the directory's 128-contact watch list usable. Every name
+            // is derived locally, including ties with user-chosen nicknames.
+            if count >= 128 {
+                return Err("设备列表已满".into());
+            }
+            let base = format!("设备 {}", &id[..8]);
+            for n in 0..=count {
+                let name = if n == 0 {
+                    base.clone()
+                } else {
+                    format!("{base} ({})", n + 1)
+                };
+                if tx.execute(
+                    "INSERT INTO peers(id,name,endpoint) VALUES(?1,?2,?3) ON CONFLICT(name) DO NOTHING",
+                    params![id, name, address],
+                ).map_err(|_| DB_ERROR)? == 1 {
+                    break;
+                }
+            }
+        }
+        // Replacing only the child row also orders two sessions in one second.
+        tx.execute(
+            "INSERT OR REPLACE INTO peer_activity(peer,connected) VALUES(?1,unixepoch())",
+            [id],
+        )
+        .map_err(|_| DB_ERROR)?;
+        tx.commit().map_err(|_| DB_ERROR)?;
+        Ok(!known)
+    }
+
     pub fn rename_peer(&self, id: &str, name: &str) -> Result<(), String> {
         let name = alias(name)?;
         let count = self
@@ -336,6 +518,85 @@ mod tests {
 
     fn memory() -> Devices {
         Devices::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn desktop_options_are_opt_in_and_preserved_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.sqlite");
+        let db = Devices::open(&path).unwrap();
+        assert_eq!(db.desktop_prefs().unwrap(), DesktopPrefs::default());
+        let prefs = DesktopPrefs {
+            background: true,
+            notifications: false,
+            keep_awake: true,
+        };
+        db.set_desktop_prefs(prefs).unwrap();
+        drop(db);
+        let db = Devices::open(&path).unwrap();
+        assert_eq!(db.desktop_prefs().unwrap(), prefs);
+        db.set_desktop_prefs(DesktopPrefs::default()).unwrap();
+        assert_eq!(db.desktop_prefs().unwrap(), DesktopPrefs::default());
+    }
+
+    #[test]
+    fn initial_directory_import_respects_explicit_disable() {
+        let db = memory();
+        assert!(!db.directory_configured().unwrap());
+        db.set_directory("").unwrap();
+        assert!(db.directory_configured().unwrap());
+        assert!(db.directory().unwrap().is_empty());
+    }
+
+    #[test]
+    fn streams_only_add_verified_contacts_for_the_configured_service() {
+        let db = memory();
+        let id = "a".repeat(64);
+        let server = "wss://one.test:443";
+        assert!(!db.record_stream(&id, server, true).unwrap());
+        db.set_directory(server).unwrap();
+        assert!(!db.record_stream(&id, "", true).unwrap());
+        assert!(!db.record_stream(&id, "wss://two.test:443", true).unwrap());
+        assert!(!db.record_stream("wan1-not-an-id", server, true).unwrap());
+        assert!(!db.record_stream(&id, server, false).unwrap());
+        assert!(db.peers().unwrap().is_empty());
+        assert!(db.record_stream(&id, server, true).unwrap());
+        let saved = db.peers().unwrap().pop().unwrap();
+        assert_eq!(saved.id, id);
+        assert_eq!(saved.access, Access::Ask);
+        assert_eq!(saved.endpoint, server);
+        db.forget_peer(&id).unwrap();
+        assert!(!db.record_stream(&id, server, false).unwrap());
+        assert!(db.peers().unwrap().is_empty());
+        let count: usize = db
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM peer_activity", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn recent_order_preserves_existing_names_routes_and_permissions() {
+        let db = memory();
+        let server = "wss://one.test:443";
+        db.set_directory(server).unwrap();
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        db.pin(&a, "设备 bbbbbbbb", "").unwrap();
+        db.set_access(&a, Access::Control).unwrap();
+        assert!(db.record_stream(&b, server, true).unwrap());
+        assert_eq!(db.ids().unwrap(), [b.clone(), a.clone()]);
+        assert!(!db.record_stream(&a, server, false).unwrap());
+        let peers = db.peers().unwrap();
+        assert_eq!(peers[0].id, a);
+        assert_eq!(peers[0].name, "设备 bbbbbbbb");
+        assert_eq!(peers[0].access, Access::Control);
+        assert!(peers[0].endpoint.is_empty());
+        assert_eq!(peers[1].access, Access::Ask);
+        db.rename_peer(&b, "书房").unwrap();
+        assert!(!db.record_stream(&b, server, true).unwrap());
+        assert_eq!(db.ids().unwrap(), [b, a]);
+        assert_eq!(db.peers().unwrap()[0].name, "书房");
     }
 
     #[test]

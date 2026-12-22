@@ -26,9 +26,15 @@ import {
   formatBackendError,
   formatShortPeerId,
   isValidPeerId,
+  sanitizePrivateAlias,
 } from '../api/backend';
 import type { Phase, Status } from '../api/backend';
-import { copyText, formatServerHost } from '../lib/storage';
+import {
+  copyText,
+  formatServerHost,
+  isPrivateServiceAlias,
+  maskServerUrl,
+} from '../lib/storage';
 
 const PHASE_LABELS: Record<Phase, string> = {
   idle: '就绪',
@@ -59,7 +65,7 @@ export function SessionPanel({
     invite: '',
     shown: false,
   });
-  const [copied, setCopied] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState('');
   const [diagToggle, setDiagToggle] = useState<boolean | null>(null);
   const [pinOpen, setPinOpen] = useState(false);
   const [pinName, setPinName] = useState('');
@@ -71,6 +77,10 @@ export function SessionPanel({
 
   const invite = status.invite.trim();
   const sessionServer = status.server.trim();
+  const sessionServerTitle =
+    sessionServer && !isPrivateServiceAlias(sessionServer)
+      ? maskServerUrl(sessionServer)
+      : undefined;
   const checkCode = status.checkCode.trim();
   const peerId = isValidPeerId(status.peerId) ? status.peerId : '';
   const matchedPeer = findSavedPeerById(status.peers, peerId);
@@ -81,30 +91,77 @@ export function SessionPanel({
   const canPin = isStreaming && peerId.length > 0;
   const effectiveControlGranted = isViewOnlyHost ? false : status.controlGranted;
   const effectiveClipboardGranted = isViewOnlyHost ? false : status.clipboardGranted;
-  const rawMessage = status.message.trim();
-  const safeStatusMessage =
-    invite.length >= 4 && rawMessage.includes(invite)
-      ? rawMessage.split(invite).join('***')
-      : rawMessage;
-  const showViewOnlyNote =
-    isViewOnlyHost &&
+  const sanitizeSessionText = (value: string): string => {
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    const masked =
+      invite.length >= 4 && trimmed.includes(invite)
+        ? trimmed.split(invite).join('***')
+        : trimmed;
+    return sanitizePrivateAlias(masked);
+  };
+  const safeStatusMessage = sanitizeSessionText(status.message);
+  const safeClipboardWarning = sanitizeSessionText(status.clipboardWarning);
+  const sessionTitle = isReconnecting ? '正在重连' : PHASE_LABELS[status.phase];
+  const hasMeaningfulStatusMessage =
     safeStatusMessage.length > 0 &&
-    (status.phase === 'connecting' ||
-      (status.phase === 'starting' && safeStatusMessage !== PHASE_LABELS[status.phase]));
+    safeStatusMessage !== PHASE_LABELS[status.phase] &&
+    safeStatusMessage !== sessionTitle;
+  const showStatusNote =
+    hasMeaningfulStatusMessage &&
+    (status.phase === 'connecting' || (isViewOnlyHost && status.phase === 'starting'));
+  const showClipboardWarning = isStreaming && safeClipboardWarning.length > 0;
   const hasPeerInfo = status.peer.trim().length > 0 || peerId.length > 0;
+  const showInvitePanel =
+    invite.length > 0 &&
+    status.role === 'host' &&
+    status.phase === 'waiting' &&
+    !hasPeerInfo &&
+    !isReconnecting &&
+    !checkCode;
+  const copied = showInvitePanel && copiedInvite === invite;
   const showViewerCheckCode =
     checkCode.length > 0 &&
     status.role === 'viewer' &&
     !isStreaming &&
     status.phase !== 'idle' &&
     status.phase !== 'error';
+  const isLiveStreaming = isStreaming && !isReconnecting;
+  const routeInfo = formatRouteInfo(status.route);
+  const hardwareLabel = status.hardware.trim();
+  const rttText = formatRttMs(status.rtt);
+  const fpsText =
+    Number.isFinite(status.fps) && status.fps > 0 ? `${Math.round(status.fps)} fps` : '';
+  const resolutionText =
+    Number.isFinite(status.width) &&
+    Number.isFinite(status.height) &&
+    status.width > 0 &&
+    status.height > 0
+      ? `${Math.round(status.width)} × ${Math.round(status.height)}`
+      : '';
+  const connectTiming = formatTimingMs(status.connectMs);
+  const recoveryTiming = formatTimingMs(status.recoveryMs);
+  const timingCount = (connectTiming ? 1 : 0) + (recoveryTiming ? 1 : 0);
+  const hardwareSpanClass =
+    timingCount === 0
+      ? 'diag-span'
+      : timingCount === 1
+        ? 'diag-span-3'
+        : 'diag-span-2';
   const hasDiagnostics =
-    Boolean(status.route.trim()) ||
-    Boolean(status.hardware.trim()) ||
-    status.rtt > 0 ||
-    status.fps > 0 ||
-    (status.width > 0 && status.height > 0);
-  const showDiag = diagToggle ?? isStreaming;
+    Boolean(routeInfo.label) ||
+    Boolean(hardwareLabel) ||
+    Boolean(rttText) ||
+    Boolean(fpsText) ||
+    Boolean(resolutionText) ||
+    Boolean(connectTiming) ||
+    Boolean(recoveryTiming);
+  const showDiagBlock = !isReconnecting && (isStreaming || hasDiagnostics);
+  const showDiag = diagToggle ?? isLiveStreaming;
+  const collapsedSummary =
+    !showDiag && isLiveStreaming
+      ? [routeInfo.label, rttText].filter(Boolean).join(' · ')
+      : '';
 
   useEffect(() => {
     mountedRef.current = true;
@@ -113,6 +170,14 @@ export function SessionPanel({
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopiedInvite('');
+  }, [invite, showInvitePanel]);
 
   useEffect(() => {
     setPinOpen(false);
@@ -128,16 +193,21 @@ export function SessionPanel({
   }, [pinOpen]);
 
   async function handleCopy() {
-    if (!invite) return;
-    const ok = await copyText(invite);
+    if (!showInvitePanel || !invite) return;
+    const targetInvite = invite;
+    const ok = await copyText(targetInvite);
+    if (!mountedRef.current) return;
     if (!ok) {
-      setRevealState({ invite, shown: true });
+      setRevealState({ invite: targetInvite, shown: true });
       onCopyError('无法复制到剪贴板，请手动复制。');
       return;
     }
-    setCopied(true);
+    setCopiedInvite(targetInvite);
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+    copyTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopiedInvite('');
+      copyTimerRef.current = null;
+    }, 1800);
   }
 
   function openPinForm() {
@@ -200,7 +270,7 @@ export function SessionPanel({
                 {status.role === 'host' ? <Radio size={13} /> : <Monitor size={13} />}
                 <span>{status.role === 'host' ? '共享本机' : '远程连接'}</span>
               </span>
-              <span className="meta-pill" title={sessionServer || undefined}>
+              <span className="meta-pill" title={sessionServerTitle}>
                 {sessionServer ? <Globe size={13} /> : <Wifi size={13} />}
                 <span>{formatServerHost(sessionServer)}</span>
               </span>
@@ -237,10 +307,17 @@ export function SessionPanel({
         </button>
       </div>
 
-      {showViewOnlyNote ? (
+      {showStatusNote ? (
         <div className="session-note" role="status">
           <Monitor size={15} />
           <span>{safeStatusMessage}</span>
+        </div>
+      ) : null}
+
+      {showClipboardWarning ? (
+        <div className="session-note" role="status">
+          <Clipboard size={15} />
+          <span>{safeClipboardWarning}</span>
         </div>
       ) : null}
 
@@ -350,10 +427,10 @@ export function SessionPanel({
         </div>
       ) : null}
 
-      {invite ? (
+      {showInvitePanel ? (
         <div className="invite-panel">
           <div className="invite-panel-top">
-            <span className="field-caption">邀请码</span>
+            <span className="field-caption">共享码</span>
             <div className="invite-actions">
               <button
                 type="button"
@@ -379,7 +456,7 @@ export function SessionPanel({
         </div>
       ) : null}
 
-      {isStreaming || hasDiagnostics ? (
+      {showDiagBlock ? (
         <div className="diag-block">
           <button
             type="button"
@@ -391,33 +468,58 @@ export function SessionPanel({
               <Activity size={15} />
               <span>连接详情</span>
             </span>
-            {showDiag ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            <span className="diag-trigger-right">
+              {collapsedSummary ? (
+                <span className="diag-trigger-summary">{collapsedSummary}</span>
+              ) : null}
+              {showDiag ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            </span>
           </button>
           {showDiag ? (
             <dl className="diag-grid">
               <div className="diag-cell">
                 <dt>链路</dt>
-                <dd>{status.route.trim() || '—'}</dd>
+                <dd className={routeInfo.label ? 'diag-route-value' : 'is-empty'}>
+                  {routeInfo.kind === 'p2p' || routeInfo.kind === 'turn' ? (
+                    <span
+                      className={`diag-route-dot is-${routeInfo.kind}`}
+                      aria-hidden="true"
+                    />
+                  ) : null}
+                  <span>{routeInfo.label || '—'}</span>
+                </dd>
               </div>
               <div className="diag-cell">
                 <dt>延迟</dt>
-                <dd>{status.rtt > 0 ? `${Math.round(status.rtt)} ms` : '—'}</dd>
+                <dd className={rttText ? undefined : 'is-empty'}>{rttText || '—'}</dd>
               </div>
               <div className="diag-cell">
                 <dt>帧率</dt>
-                <dd>{status.fps > 0 ? `${Math.round(status.fps)} fps` : '—'}</dd>
+                <dd className={fpsText ? undefined : 'is-empty'}>{fpsText || '—'}</dd>
               </div>
               <div className="diag-cell">
                 <dt>分辨率</dt>
-                <dd>
-                  {status.width > 0 && status.height > 0
-                    ? `${status.width} × ${status.height}`
-                    : '—'}
+                <dd className={resolutionText ? 'diag-nowrap' : 'is-empty'}>
+                  {resolutionText || '—'}
                 </dd>
               </div>
-              <div className="diag-cell diag-span">
+              {connectTiming ? (
+                <div className="diag-cell diag-cell-meta">
+                  <dt>连接耗时</dt>
+                  <dd>{connectTiming}</dd>
+                </div>
+              ) : null}
+              {recoveryTiming ? (
+                <div className="diag-cell diag-cell-meta">
+                  <dt>恢复耗时</dt>
+                  <dd>{recoveryTiming}</dd>
+                </div>
+              ) : null}
+              <div className={`diag-cell diag-cell-meta ${hardwareSpanClass}`}>
                 <dt>硬件</dt>
-                <dd>{status.hardware.trim() || '—'}</dd>
+                <dd className={hardwareLabel ? 'diag-muted' : 'is-empty'}>
+                  {hardwareLabel || '—'}
+                </dd>
               </div>
             </dl>
           ) : null}
@@ -425,4 +527,67 @@ export function SessionPanel({
       ) : null}
     </section>
   );
+}
+
+type RouteKind = 'p2p' | 'turn' | 'other' | 'none';
+
+function formatRouteInfo(route: string): { label: string; kind: RouteKind } {
+  const trimmed = route.trim();
+  if (!trimmed) return { label: '', kind: 'none' };
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'p2p' ||
+    lower === 'direct' ||
+    lower === 'p2p direct' ||
+    lower === 'direct (p2p)' ||
+    lower === 'p2p 直连'
+  ) {
+    return { label: 'P2P 直连', kind: 'p2p' };
+  }
+  if (
+    lower === 'turn' ||
+    lower === 'relay' ||
+    lower === 'turn relay' ||
+    lower === 'relay (turn)' ||
+    lower === 'turn 中继'
+  ) {
+    return { label: 'TURN 中继', kind: 'turn' };
+  }
+  if (/\bp2p\b/i.test(trimmed)) {
+    return {
+      label: trimmed.includes('直连') ? trimmed : trimmed.replace(/\bp2p\b/i, 'P2P 直连'),
+      kind: 'p2p',
+    };
+  }
+  if (/\bturn\b/i.test(trimmed)) {
+    return {
+      label: trimmed.includes('中继') ? trimmed : trimmed.replace(/\bturn\b/i, 'TURN 中继'),
+      kind: 'turn',
+    };
+  }
+  return { label: trimmed, kind: 'other' };
+}
+
+function formatRttMs(rtt: number): string {
+  if (!Number.isFinite(rtt) || rtt <= 0) return '';
+  if (rtt < 1) return '<1 ms';
+  return `${Math.round(rtt)} ms`;
+}
+
+function formatTimingMs(ms: number): string {
+  if (!Number.isFinite(ms)) return '';
+  const rounded = Math.round(ms);
+  if (rounded <= 0 || rounded > 86_400_000) return '';
+  if (rounded < 1000) return `${rounded} ms`;
+  const tenths = Math.round(rounded / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)} s`;
+  const totalSeconds = Math.round(rounded / 1000);
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (totalMinutes < 60) {
+    return seconds > 0 ? `${totalMinutes} 分 ${seconds} 秒` : `${totalMinutes} 分`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
 }
