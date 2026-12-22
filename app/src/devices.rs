@@ -1,9 +1,9 @@
 //! Public endpoint shortcuts and verified device keys are separate records.
 //! An entry grants no authority and cannot establish a session by itself.
 
-use crate::model::{Access, Device, SavedPeer};
+use crate::model::{Access, Device, Quality, SavedPeer};
 use iris_protocol::valid_peer_id;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     path::Path,
     sync::{Mutex, MutexGuard},
@@ -27,6 +27,11 @@ impl Devices {
              PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS directory(
                  slot INTEGER PRIMARY KEY CHECK(slot=1), server TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS host_media (
+                 slot INTEGER PRIMARY KEY CHECK(slot=1),
+                 quality TEXT NOT NULL CHECK(quality IN ('text','smooth')),
+                 hardware INTEGER NOT NULL CHECK(hardware IN (0,1))
              ) STRICT;
              CREATE TABLE IF NOT EXISTS direct_access(
                  peer TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
@@ -57,6 +62,44 @@ impl Devices {
 
     fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
         self.0.lock().map_err(|_| DB_ERROR.to_owned())
+    }
+
+    // The directory can receive calls before the webview finishes loading.
+    pub fn host_media(&self) -> Result<(Quality, bool), String> {
+        let row: Option<(String, bool)> = self
+            .connection()?
+            .query_row(
+                "SELECT quality, hardware FROM host_media WHERE slot=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| DB_ERROR)?;
+        let Some((quality, hardware)) = row else {
+            return Ok((Quality::Text, true));
+        };
+        let quality = match quality.as_str() {
+            "text" => Quality::Text,
+            "smooth" => Quality::Smooth,
+            _ => return Err(DB_ERROR.into()),
+        };
+        Ok((quality, hardware))
+    }
+
+    pub fn set_host_media(&self, quality: Quality, hardware: bool) -> Result<(), String> {
+        let quality = match quality {
+            Quality::Text => "text",
+            Quality::Smooth => "smooth",
+        };
+        self.connection()?
+            .execute(
+                "INSERT INTO host_media(slot, quality, hardware) VALUES(1, ?1, ?2)
+                 ON CONFLICT(slot) DO UPDATE SET quality=excluded.quality, hardware=excluded.hardware
+                 WHERE quality<>excluded.quality OR hardware<>excluded.hardware",
+                (quality, hardware),
+            )
+            .map_err(|_| DB_ERROR)?;
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<Device>, String> {

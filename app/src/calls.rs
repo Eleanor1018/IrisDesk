@@ -14,7 +14,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
 
 #[derive(Default)]
 pub struct Hub(Mutex<Option<Registration>>);
@@ -155,6 +155,15 @@ pub fn set_access(app: AppHandle, peer_id: String, access: Access) -> Result<(),
 }
 
 #[tauri::command]
+pub fn set_host_media(
+    quality: Quality,
+    hardware: bool,
+    devices: State<Devices>,
+) -> Result<(), String> {
+    devices.set_host_media(quality, hardware)
+}
+
+#[tauri::command]
 pub fn dial_peer(
     app: AppHandle,
     peer_id: String,
@@ -192,6 +201,22 @@ pub struct Route {
     generation: Arc<()>,
 }
 
+fn host_options(db: &Devices, peer: &str, server: &str) -> Result<Options, String> {
+    let (quality, hardware) = db.host_media()?;
+    Ok(Options {
+        role: Role::Host,
+        identity: true,
+        expected_peer: peer.into(),
+        server: server.into(),
+        invite: String::new(),
+        quality,
+        hardware,
+        relay: false,
+        pixel_perfect: false,
+        clipboard: false,
+    })
+}
+
 fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
     let service = app.state::<Controller>();
     {
@@ -226,9 +251,10 @@ fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
     }
     let sender = route.sender.clone();
     let id = letter.call;
+    let db = app.state::<Devices>();
     if letter.round != 0
         || letter.note != Note::Dial
-        || !matches!(app.state::<Devices>().claim_call(peer, &id), Ok(true))
+        || !matches!(db.claim_call(peer, &id), Ok(true))
     {
         sender.send(
             peer,
@@ -240,19 +266,9 @@ fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
         );
         return;
     }
-    let options = Options {
-        role: Role::Host,
-        identity: true,
-        expected_peer: peer.into(),
-        server: route.server.clone(),
-        invite: String::new(),
-        quality: Quality::Text,
-        hardware: true,
-        relay: false,
-        pixel_perfect: false,
-        clipboard: false,
-    };
-    if crate::launch(app.clone(), options, Some((route, id.clone()))).is_err() {
+    let result = host_options(&db, peer, &route.server)
+        .and_then(|options| crate::launch(app.clone(), options, Some((route, id.clone()))));
+    if result.is_err() {
         sender.send(
             peer,
             Letter {
@@ -597,6 +613,34 @@ impl Drop for Call {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_host_uses_local_media_preferences_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.sqlite3");
+        let peer = "a".repeat(64);
+        let server = "wss://one.test:443";
+        let options = |db: &Devices| host_options(db, &peer, server).unwrap();
+        {
+            let db = Devices::open(&path).unwrap();
+            let defaults = options(&db);
+            assert!(defaults.text() && defaults.hardware);
+            db.set_host_media(Quality::Smooth, false).unwrap();
+        }
+        let db = Devices::open(&path).unwrap();
+        let saved = options(&db);
+        assert!(!saved.text() && !saved.hardware);
+        assert!(saved.host() && saved.identity && !saved.clipboard);
+        assert_eq!(saved.expected_peer, peer);
+        assert_eq!(saved.server, server);
+
+        db.set_host_media(Quality::Text, false).unwrap();
+        let software = options(&db);
+        assert!(software.text() && !software.hardware);
+        db.set_host_media(Quality::Smooth, true).unwrap();
+        let accelerated = options(&db);
+        assert!(!accelerated.text() && accelerated.hardware);
+    }
 
     #[test]
     fn initial_ice_retry_shares_the_dial_window_and_cannot_repeat() {

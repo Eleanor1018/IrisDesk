@@ -380,6 +380,7 @@ fn main() {
             pin_peer,
             rename_peer,
             forget_peer,
+            calls::set_host_media,
             calls::set_access,
             calls::dial_peer,
             calls::set_directory
