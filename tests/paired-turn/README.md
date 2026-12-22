@@ -31,6 +31,35 @@ python3 tests/paired-turn/verify.py --fail-once viewer
 python3 tests/paired-turn/verify.py --fail-once host-after-offer
 ```
 
+首次建连也有三个独立用例。`initial-host` 和 `initial-viewer` 在指定端开始 ICE 后模拟一次中断。`allocation` 在 TCP 层拒绝首轮所有 TURN 连接，直到客户端自行发起下一轮。该用例强制双方使用中继，不向 Rust 注入报错。三项都要求第一次出画前只启动一次采集，之后切断中继还要能再次恢复。
+
+```sh
+python3 tests/paired-turn/verify.py --fail-once initial-host --slow-turn
+python3 tests/paired-turn/verify.py --fail-once initial-viewer --slow-turn
+python3 tests/paired-turn/verify.py --fail-once allocation
+```
+
+## 自动化换网
+
+两种模式都先确认有实际的 TURN、WSS 信令和在线目录连接，再将三类连接一起切断，模拟 4 秒无网络。`drop` 立即关闭旧套接字。`stall` 让旧连接继续接受写入但不再转发任何字节，模拟旧路由失效后 TCP 未及时报告断开的情况。恢复后只允许新连接通过。
+
+```sh
+python3 tests/paired-turn/verify.py --handover drop
+python3 tests/paired-turn/verify.py --handover stall
+```
+
+可选的 `--replacement-source` 参数让测试代理在新连接上绑定另一个已存在的本机 IPv4 地址。测试会核对三类连接的实际源地址，目标始终为本机回环地址。不会切换网卡、加入 Wi-Fi 或修改路由。macOS 示例使用当前 Wi-Fi 接口的地址，若接口名称不同请相应替换。
+
+```sh
+python3 tests/paired-turn/verify.py --handover stall --replacement-source "$(ipconfig getifaddr en0)"
+```
+
+从触发中断到重新确认首帧的总时长包含断网、检测、释放旧资源、目录上线和重新协商。此测试覆盖服务端观察到的源地址变化，真实无线接入、DHCP、运营商 NAT 和跨设备时延仍需单独验收。
+
+附加 `--slow-turn` 可以让测试副本中的两端都强制中继，并给每条中继下行增加 290 毫秒的固定延迟。这样一次往返至少需要 580 毫秒，可在高延迟下验证首次出画和换网后的重新协商。该选项可单独使用，也可和以上两种中断模式组合。
+
+用 `--handover drop --stop-offline host` 或 `--handover drop --stop-offline viewer` 检查离线期间主动结束的情况。两端的旧输入和采集都退出且双方目录都离线后，指定的一端停止。重新上线后双方都必须退出原呼叫，总共只能有一次采集和一次首帧确认。
+
 验收使用 Cargo 离线构建，默认将源码副本、编译产物和证书放在临时目录。反复运行可用 `--target-dir ./target` 保留编译缓存。首次准备完成后，运行无需云服务、真实设备、辅助功能、真实键鼠输入、屏幕录制或系统信任库变更。
 
 ## 验收标准

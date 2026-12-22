@@ -122,7 +122,6 @@ fn launch(
         phase: Phase::Starting,
         role: Some(options.role),
         server: options.server.clone(),
-        view_only: options.host() && native::Capture::view_only(),
         message: "正在准备连接".into(),
         ..Default::default()
     };

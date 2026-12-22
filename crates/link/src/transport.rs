@@ -60,6 +60,27 @@ impl Prelude {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ice {
+    Waiting,
+    Starting,
+    Gathering(Instant),
+    Checking,
+}
+
+impl Ice {
+    // MiniRTC can emit Connecting twice, once when setting up the peer
+    // and again when libnice starts checking the gathered candidates.
+    fn progress(self, gathering: bool, now: Instant) -> Self {
+        match (self, gathering) {
+            (Self::Waiting, false) => Self::Starting,
+            (Self::Waiting | Self::Starting, true) => Self::Gathering(now),
+            (Self::Gathering(_), false) => Self::Checking,
+            _ => self,
+        }
+    }
+}
+
 pub struct Transport {
     pub peer: Peer,
     pub remote: String,
@@ -71,7 +92,7 @@ pub struct Transport {
     login_id: Option<String>,
     require_relay: bool,
     prelude: Prelude,
-    ice_started: bool,
+    ice: Ice,
     connected: bool,
     secure: bool,
     interrupted: bool,
@@ -140,7 +161,7 @@ impl Transport {
             login_id: None,
             require_relay: o.relay,
             prelude: Prelude::default(),
-            ice_started: false,
+            ice: Ice::Waiting,
             connected: false,
             secure: false,
             interrupted: false,
@@ -153,6 +174,18 @@ impl Transport {
     /// a deliberate close, or a protocol error. The call owns the retry policy.
     pub fn interrupted(&self) -> bool {
         self.interrupted
+    }
+
+    /// The WSS peer has started ICE but has never opened a media channel.
+    pub fn checking_ice(&self) -> bool {
+        self.login_id.is_some() && !matches!(self.ice, Ice::Waiting) && !self.connected
+    }
+
+    /// Some TURN/TCP sockets disappear without an ICE failure callback.
+    /// Once the candidate checklist starts, leave its timers alone.
+    pub fn gathering_stalled(&self) -> bool {
+        self.checking_ice()
+            && matches!(self.ice, Ice::Gathering(t) if t.elapsed() >= Duration::from_secs(12))
     }
 
     pub fn take_private_invite(&mut self) -> Option<String> {
@@ -284,7 +317,9 @@ impl Transport {
                     self.prelude
                         .drain(&self.remote, &mut self.wire, &mut inbox)?;
                 }
-                Event::Connection(0 | 2, _) => self.ice_started = true,
+                Event::Connection(code @ (0 | 2), _) => {
+                    self.ice = self.ice.progress(code == 2, Instant::now());
+                }
                 Event::Connection(code, ref id) => {
                     let expected = if self.connected {
                         Some(self.remote.as_str())
@@ -295,7 +330,12 @@ impl Transport {
                             .map(|(id, _)| id)
                     };
                     self.interrupted = self.login_id.is_some()
-                        && interrupted(code, id, expected, self.connected || self.ice_started)
+                        && interrupted(
+                            code,
+                            id,
+                            expected,
+                            self.connected || !matches!(self.ice, Ice::Waiting),
+                        )
                         && !inbox.contains(&Message::Bye);
                     return Err(match code {
                         6..=8 => "邀请无效或设备离线，请重新邀请",
@@ -631,7 +671,17 @@ mod tests {
 
 #[cfg(test)]
 mod recovery_tests {
-    use super::interrupted;
+    use super::{interrupted, Duration, Ice, Instant};
+
+    #[test]
+    fn repeated_gathering_neither_resets_the_timer_nor_reopens_the_checklist() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(12);
+        let ice = Ice::Waiting.progress(false, now).progress(true, now);
+        assert_eq!(ice.progress(true, later), Ice::Gathering(now));
+        let checking = ice.progress(false, now);
+        assert_eq!(checking.progress(true, later), Ice::Checking);
+    }
 
     #[test]
     fn only_a_matching_stale_join_target_can_retry_before_ice() {

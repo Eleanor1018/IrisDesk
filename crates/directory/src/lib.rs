@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch, Notify},
     time::{sleep, timeout, Instant},
 };
 use tokio_tungstenite::{
@@ -74,8 +74,15 @@ fn contacts(ids: Vec<String>, own: &str) -> Result<Contacts, String> {
 pub struct Sender {
     state: Arc<Mutex<Snapshot>>,
     queue: mpsc::Sender<Outgoing>,
+    probe: Arc<Notify>,
 }
 impl Sender {
+    /// A broken media path can leave the old TCP socket apparently writable.
+    /// Recheck this authenticated connection before waiting for the next Dial.
+    pub fn recheck(&self) {
+        self.probe.notify_one();
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap().clone()
     }
@@ -138,7 +145,9 @@ impl Directory {
         let (queue, mail) = mpsc::channel(32);
         let (stop, closed) = oneshot::channel();
         let state = Arc::<Mutex<Snapshot>>::default();
+        let probe = Arc::new(Notify::new());
         let mut client = Client {
+            probe: probe.clone(),
             key,
             contacts,
             mail,
@@ -165,7 +174,11 @@ impl Directory {
         Ok(Self {
             endpoint: base,
             id,
-            sender: Sender { state, queue },
+            sender: Sender {
+                state,
+                queue,
+                probe,
+            },
             roster,
             shutdown: Some(stop),
         })
@@ -197,6 +210,7 @@ enum Event {
 }
 
 struct Client {
+    probe: Arc<Notify>,
     key: DeviceKey,
     contacts: watch::Receiver<Contacts>,
     mail: mpsc::Receiver<Outgoing>,
@@ -311,8 +325,16 @@ impl Client {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut seen = Instant::now();
         let mut announce = None;
+        let mut probe_until = None;
         loop {
             tokio::select! {
+                _ = self.probe.notified(), if probe_until.is_none() => {
+                    write(&mut socket, json!({"type":"ping"})).await?;
+                    probe_until = Some(Instant::now() + Duration::from_secs(2));
+                }
+                _ = tokio::time::sleep_until(probe_until.unwrap_or(seen)), if probe_until.is_some() => {
+                    return None;
+                }
                 _ = tick.tick() => {
                     if seen.elapsed() > Duration::from_secs(15) { return None }
                     write(&mut socket, json!({"type":"ping"})).await?;
@@ -342,7 +364,10 @@ impl Client {
                 item = self.mail.recv() => self.deliver(&mut socket, item?).await?,
                 event = read(&mut socket) => {
                     match event? {
-                        Event::Pong => seen = Instant::now(),
+                        Event::Pong => {
+                            seen = Instant::now();
+                            probe_until = None;
+                        }
                         Event::Online { online } => self.publish(online),
                         Event::Message { from, body } => self.receive(&from, body),
                         Event::Unavailable { id } => { self.state.lock().unwrap().online.remove(&id); }
@@ -354,6 +379,7 @@ impl Client {
     }
     async fn drive(&mut self, url: &str) {
         let mut delay = 1;
+        let mut fast_until = Instant::now();
         loop {
             if let Ok(Some(socket)) = timeout(Duration::from_secs(10), self.login(url)).await {
                 delay = 1;
@@ -361,10 +387,16 @@ impl Client {
             }
             *self.state.lock().unwrap() = Snapshot::default();
             while self.mail.try_recv().is_ok() {}
-            sleep(Duration::from_millis(
-                delay * 1000 + rand::random_range(0..400u64),
-            ))
-            .await;
+            let fast = Instant::now() < fast_until;
+            let backoff = Duration::from_millis(
+                (if fast { 1000 } else { delay * 1000 }) + rand::random_range(0..400u64),
+            );
+            tokio::select! {
+                _ = sleep(backoff) => (),
+                _ = self.probe.notified() => {
+                    fast_until = Instant::now() + Duration::from_secs(10);
+                }
+            }
             delay = (delay * 2).min(8);
         }
     }

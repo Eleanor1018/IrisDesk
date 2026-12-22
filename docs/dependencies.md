@@ -3,6 +3,7 @@
 | 组件 | 采用的能力 | IrisDesk 的集成边界 |
 | --- | --- | --- |
 | [MiniRTC 6bda65e](https://github.com/kunkundi/minirtc/tree/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6) | H.264、ICE、DTLS-SRTP、KCP、拥塞控制 | [版本固定和补丁](../scripts/native.py)，强制所有流加密及 WSS 主机名验证 |
+| [libnice 0.1.24](https://gitlab.freedesktop.org/libnice/libnice/-/tree/0.1.24) | ICE 连接检查 | [高延迟双端中继补丁](../native/relay-nomination.patch)仅针对强制中继的单组件普通提名，仍要求合法提名和双方同意 |
 | [CrossDesk Server v1.1.54](https://github.com/kunkundi/crossdesk-server/tree/v1.1.54) | WSS、设备签名验证、临时邀请和 ICE 配置 | 外部自托管服务，服务器书签只保存端点和别名 |
 | [Coturn](https://github.com/coturn/coturn) 与 [Pion TURN](https://github.com/pion/turn) | 标准 TURN | 正式部署参考 Coturn，本地测试用隔离的 Pion TURN |
 | [SDL 3.4.20](https://github.com/libsdl-org/SDL/tree/release-3.4.20) | NV12 纹理、Metal 和 Direct3D 11、窗口输入 | 直播画面走独立原生窗口，Mac 单独衔接 AppKit 的事件处理 |
@@ -13,6 +14,7 @@
 | [coturn](https://github.com/coturn/coturn) 和 [Caddy](https://github.com/caddyserver/caddy) | 带临时凭据的中继与 WSS 反代 | 部署在自托管服务器，见[版本固定与限制](../deploy/README.md) |
 | [Tauri 2](https://v2.tauri.app/)、[React](https://react.dev/)、[Lucide](https://lucide.dev/) | 轻量管理界面 | 本地命令、偏好与低频状态 |
 | [XDG ScreenCast](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) 和 [PipeWire](https://docs.pipewire.org/) | Wayland 选屏及采集 | 只使用门户返回的受限连接和单一显示器 |
+| [XDG RemoteDesktop](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) | Wayland 控制 | 与选屏共用同一会话，仅申请本次键鼠授权，使用 Notify 系列方法 |
 | [keyring](https://docs.rs/keyring/3.6.3/keyring/) 与 [ed25519-dalek](https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/) | 可选设备身份及签名验证 | macOS Keychain、Windows 凭据管理器、Linux Secret Service。私钥不进入 WebView |
 | [rusqlite](https://github.com/rusqlite/rusqlite)、[arboard](https://github.com/1Password/arboard) | SQLite 和剪贴板 | 不持久化邀请码、键鼠记录或剪贴板内容 |
 

@@ -32,13 +32,17 @@ python3 scripts/wss/run.py --untrusted -- cargo test -p iris-link wss_wrong_host
 # 强制 TURN，启动器自动设置 IRIS_FORCE_TURN=1
 python3 scripts/wss/run.py --turn -- cargo test -p iris-link wss_roundtrip -- --ignored --nocapture
 
+# 两端同时分配 UDP 与 TCP 中继，只有 TCP 对 TCP 的路径能通
+python3 scripts/wss/run.py --single-pair -- cargo test -p iris-link wss_roundtrip -- --ignored --nocapture
+
 # 额外验证密集的 1080p 桌面可以降分辨率发出首帧
 python3 scripts/wss/run.py --turn -- cargo test -p iris-link dense_desktop_roundtrip -- --ignored --nocapture
 ```
 
 ## 中继隔离
 
-- WSS 和 TURN/TCP 测试服务只监听 `127.0.0.1` 的动态端口。CrossDesk 按正式授权流程签发有效期 120 秒的凭据，客户端通过信令取得。每次运行都更换随机共享密钥。
+- WSS 和 TURN 测试服务只监听 `127.0.0.1` 的动态端口。CrossDesk 按正式授权流程签发有效期 120 秒的凭据，客户端通过信令取得。每次运行都更换随机共享密钥。
 - [Pion TURN v5.1.4](https://github.com/pion/turn/tree/v5.1.4) 处理 TURN 协议和临时凭据认证。自定义分配器只允许本次运行中不同用户的两个活跃中继端口之间交换 UDP 包，拒绝其他本机服务、外部地址和 TCP 对端拨号。构建时会运行隔离规则单元测试。
 - 退出时 `allocations` 表示分配次数，`forwarded` 表示成功转发的包数，`blocked` 表示被拒的发送次数。其中指向本轮已关闭端口的包另计为 `late`，仍然拒绝转发。零转发会使强制中继测试失败。
+- `--single-pair` 也会打开回环 TURN/UDP 监听。它允许两种传输分配中继端口，在转发时静默丢弃任一端使用 TURN/UDP 的包。测试要求实际发生过丢包（`dropped` 大于零），并通过 TURN/TCP 完成画面回执。
 - 本机结果只覆盖协议与应用集成。公网 NAT 穿透、实际 Coturn 部署、丢包和跨设备延迟需要在独立网络环境下验证。

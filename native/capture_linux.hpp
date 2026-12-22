@@ -10,10 +10,12 @@
 
 namespace iris::linux_capture {
 using Callback = void (*)(void *, const unsigned char *, int, int);
+struct PortalEvent;
 
 struct Capture {
   virtual ~Capture() = default;
   virtual int status() const = 0;
+  virtual bool input(const PortalEvent &) { return false; }
 };
 
 // Each backend pins the logind session before capture. A desktop switch must
@@ -29,5 +31,5 @@ public:
   bool unlocked() const;
 };
 
-std::unique_ptr<Capture> start_wayland(int fps, Callback frame, void *user);
+std::unique_ptr<Capture> start_wayland(int fps, Callback frame, void *user, bool control);
 } // namespace iris::linux_capture

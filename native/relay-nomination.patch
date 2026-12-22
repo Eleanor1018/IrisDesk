@@ -1,0 +1,113 @@
+diff --git a/thirdparty/libnice/xmake.lua b/thirdparty/libnice/xmake.lua
+index e8d5a88..5e6a583 100644
+--- a/thirdparty/libnice/xmake.lua
++++ b/thirdparty/libnice/xmake.lua
+@@ -68,6 +68,10 @@ package("libnice")
+     if is_plat("windows") then
+         add_configs("windows_tun_filter_revision", {description = "Filter Windows ICE candidates by adapter name, driver and address", default = "1", type = "string", readonly = true})
+     end
++    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "iris_relay_nomination.patch"),
++        "1ad9fba209343a6d13aaead2a4b91287939ff7674327116cf6b00adbb2d1f9db")
++    add_configs("iris_relay_nomination", {description = "Nominate a validated forced TURN pair",
++        default = "1ad9fba20934", type = "string", readonly = true})
+     add_configs("relay_ready_revision", {description = "Nominated relay readiness and blocker diagnostics", default = "2", type = "string", readonly = true})
+     add_configs("direct_peer_ipv6", {description = "Pinned IPv6 peer and link-local scope", default = true, type = "boolean", readonly = true})
+     add_configs("direct_peer", {description = "Pinned LAN peer address boundary", default = true, type = "boolean", readonly = true})
+diff --git a/thirdparty/libnice/patches/iris_relay_nomination.patch b/thirdparty/libnice/patches/iris_relay_nomination.patch
+new file mode 100644
+index 0000000..6b3bc66
+--- /dev/null
++++ b/thirdparty/libnice/patches/iris_relay_nomination.patch
+@@ -0,0 +1,92 @@
++--- a/agent/conncheck.c
+++++ b/agent/conncheck.c
++@@ -1397,4 +1397,16 @@
++     }
++   }
++   return keep_timer_going;
+++}
+++
+++static gboolean
+++priv_forced_relay_pair (NiceAgent *agent, NiceStream *stream,
+++    const NiceCandidate *local, const NiceCandidate *remote)
+++{
+++  return agent->force_relay && !agent->reliable && stream->n_components == 1 &&
+++      agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
+++      local && remote && local->type == NICE_CANDIDATE_TYPE_RELAYED &&
+++      remote->type == NICE_CANDIDATE_TYPE_RELAYED &&
+++      local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+++      remote->transport == NICE_CANDIDATE_TRANSPORT_UDP;
++ }
++@@ -1666,6 +1678,11 @@
++             stopping_criterion = TRUE;
++             nice_debug ("Agent %p : stopping criterion: "
++                 "valid host-host pair", agent);
+++          } else if (first_nomination && priv_forced_relay_pair (agent, stream,
+++                  this_component_pair->local, this_component_pair->remote)) {
+++            /* A second relay path may never validate. Nominate the best
+++             * valid pair via the regular USE-CANDIDATE exchange. */
+++            stopping_criterion = TRUE;
++           } else if (first_nomination && agent->relay_upgrade_timeout &&
++               !agent->force_relay && !agent->reliable &&
++               stream->n_components == 1 &&
++@@ -2975,7 +2992,11 @@
++     gboolean usable = selected_nominated && !agent->reliable &&
++         component->have_local_consent &&
++         component->selected_pair.remote_consent.have;
++-    gboolean relay_ready = usable && priv_relay_upgrade_active (agent, component);
+++    /* A nominated pair with bidirectional consent can carry DTLS while
+++     * alternate relay checks continue under their normal timers. */
+++    gboolean relay_ready = usable && (priv_relay_upgrade_active (agent, component) ||
+++        (local && remote && priv_forced_relay_pair (agent, stream,
+++            &local->c, &remote->c)));
++     /* A freshly validated, nominated direct UDP pair has the same
++      * readiness guarantees on the first connection as on a reconnect.
++      * Keep pending checks and their normal pacing independent of READY. */
++@@ -3829,6 +3850,24 @@
++     return -1;
++   }
++-
+++
+++  /* A crossed triggered check supersedes older requests. On a slow
+++   * relay path the previous response can arrive after the first RTO.
+++   * Keep at most four older transaction IDs for matching only. Do not
+++   * change the active check's RTO or allow an older one to retransmit. */
+++  if (priv_forced_relay_pair (agent, stream, pair->local, pair->remote)) {
+++    GSList *item = pair->stun_transactions->next;
+++    guint retained = 0;
+++    while (item) {
+++      StunTransaction *old = item->data;
+++      item = item->next;
+++      if (++retained > 4) {
+++        priv_remove_stun_transaction (pair, old, component);
+++      } else {
+++        old->timer.max_retransmissions = 0;
+++        old->next_tick = old->sent_at + 2 * G_USEC_PER_SEC;
+++      }
+++    }
+++  }
++   if (cand_use)
++     priv_report_upgrade_pair (agent, component, pair, UPGRADE_NOMINATION_SENT);
++   if (agent->compatibility == NICE_COMPATIBILITY_OC2007R2)
++@@ -4503,5 +4542,8 @@
++         if (res == STUN_USAGE_ICE_RETURN_NO_MAPPED_ADDRESS) {
++           nice_debug ("Agent %p : Mapped address not found", agent);
+++          /* Match the normal mapped response path for this pair. */
+++          if (priv_forced_relay_pair (agent, stream, p->local, p->remote))
+++            priv_free_all_stun_transactions (p, component);
++           SET_PAIR_STATE (agent, p, NICE_CHECK_SUCCEEDED);
++           p->valid = TRUE;
++           nice_component_add_valid_candidate (agent, component, p->remote);
++@@ -4634,7 +4676,10 @@
++             STUN_MESSAGE_RETURN_SUCCESS);
++-
+++
++         priv_check_for_role_conflict (agent, controlled_mode);
++-	priv_remove_stun_transaction (p, stun, component);
+++        if (priv_forced_relay_pair (agent, stream, p->local, p->remote))
+++          priv_free_all_stun_transactions (p, component);
+++        else
+++          priv_remove_stun_transaction (p, stun, component);
++         priv_add_pair_to_triggered_check_queue (agent, p);
++       } else {
++ 	/* case: STUN error, the check STUN context was freed */

@@ -23,7 +23,7 @@ func (c *recordConn) Close() error { return nil }
 func TestIsolatedRelay(t *testing.T) {
 	p := &pool{active: make(map[int]*relay)}
 	makeRelay := func(port int, user string) *relay {
-		r := &relay{&recordConn{}, p, user, port}
+		r := &relay{PacketConn: &recordConn{}, pool: p, user: user, port: port}
 		p.active[port] = r
 		return r
 	}
@@ -68,5 +68,28 @@ func TestNoOutboundTCP(t *testing.T) {
 	}
 	if _, err := p.AllocateConn(turn.AllocateConnConfig{}); !errors.Is(err, denied) {
 		t.Fatal("unexpected TCP dial")
+	}
+}
+
+func TestSinglePair(t *testing.T) {
+	p := &pool{active: make(map[int]*relay)}
+	var all []*relay
+	for i, user := range []string{"A", "B", "A", "B"} {
+		r := &relay{PacketConn: &recordConn{}, pool: p, user: user, port: 40000 + i, impaired: i >= 2}
+		p.active[r.port] = r
+		all = append(all, r)
+	}
+	for _, a := range all {
+		for _, b := range all {
+			if a.user == b.user {
+				continue
+			}
+			if n, err := a.WriteTo([]byte{1}, &net.UDPAddr{IP: loopback, Port: b.port}); err != nil || n != 1 {
+				t.Fatal("unexpected visible write failure")
+			}
+		}
+	}
+	if p.dropped.Load() != 6 || p.forwarded.Load() != 2 || p.blocked.Load() != 0 {
+		t.Fatal("only the intact pair should exchange datagrams in both directions")
 	}
 }

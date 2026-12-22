@@ -75,6 +75,10 @@ enum Step {
 impl Step {
     // Approval and OS permission prompts belong to one attempt only. A
     // queued approval must never be consumed by a replacement transport.
+    fn can_start_retry(&self, negotiating: bool) -> bool {
+        *self == Self::Active || (*self == Self::Connecting && negotiating)
+    }
+
     fn can_resume(&self, recovering: bool, automatic_capture: bool) -> bool {
         match self {
             Self::Active => true,
@@ -93,6 +97,7 @@ pub enum Exit {
 
 struct Session<'a> {
     call: Option<&'a mut Call>,
+    portal: bool,
     network_lost: bool,
     #[cfg(target_os = "macos")]
     permission: Option<Receiver<bool>>,
@@ -133,6 +138,7 @@ pub fn run(
     let now = Instant::now();
     let mut session = Session {
         call,
+        portal: options.host() && Capture::portal_required(),
         network_lost: false,
         #[cfg(target_os = "macos")]
         permission: None,
@@ -157,6 +163,11 @@ pub fn run(
     };
     let result = session.drive(app, &stop, commands);
     session.input.take();
+    // Wayland's input queue is part of its capture. Revoke it before any
+    // network cleanup, even while the user is still in the portal picker.
+    if session.portal {
+        session.capture.take();
+    }
     // The old peer, permissions, frames, window and event queues must all
     // be destroyed before the outer call can negotiate another round.
     if result.is_err()
@@ -164,11 +175,14 @@ pub fn run(
             // macOS creates Capture only after its prompt completes.
             // A Wayland Capture can still own a pending portal picker.
             let automatic =
-                call.access != Access::Ask && session.capture.is_some() && !Capture::view_only();
-            session.step.can_resume(call.recovering(), automatic)
+                call.access != Access::Ask && session.capture.is_some() && !session.portal;
+            let negotiating = session.transport.checking_ice() || call.has_pending_dial();
+            call.retry_open()
+                && (session.step.can_start_retry(negotiating)
+                    || session.step.can_resume(call.recovering(), automatic))
         })
         && !stop.load(Ordering::Acquire)
-        && (session.network_lost || session.transport.interrupted())
+        && session.network_lost
     {
         return Ok(Exit::Network);
     }
@@ -176,6 +190,20 @@ pub fn run(
         session.transport.goodbye();
     }
     result.map(|()| Exit::Finished)
+}
+
+// A saved control preference cannot replace this attempt's local approval
+// on Wayland. A view-only contact must never see a control-capable request.
+fn automatic_approval(access: Access, portal: bool) -> Option<Approval> {
+    let control = match access {
+        Access::View => false,
+        Access::Control if !portal => true,
+        _ => return None,
+    };
+    Some(Approval {
+        control,
+        clipboard: false,
+    })
 }
 
 impl Session<'_> {
@@ -194,6 +222,7 @@ impl Session<'_> {
         let mut check_at = Instant::now();
         let mut pending = Vec::new();
         let mut started = false;
+        let mut probing = false;
         let mut last_tick = SystemTime::now();
         while !stop.load(Ordering::Acquire) {
             // On macOS Instant can pause during sleep. Check elapsed wall time
@@ -207,8 +236,14 @@ impl Session<'_> {
                 }
                 self.transport.resume()?;
             }
-            pending.extend(self.transport.poll()?);
+            let messages = self.transport.poll().inspect_err(|_| {
+                self.network_lost = self.transport.interrupted();
+            })?;
+            pending.extend(messages);
             if let Some(call) = self.call.as_mut() {
+                if !self.transport.ready() {
+                    call.check_deadline(Instant::now())?;
+                }
                 call.publish(self.transport.take_private_invite(), self.transport.ready());
             }
             if pending.len() > 256 {
@@ -221,7 +256,16 @@ impl Session<'_> {
             }
             // Poll before honoring a directory hint: rejection, identity,
             // TLS and close events must win even if a new Dial is queued.
-            if pending.is_empty() && self.call.as_deref_mut().is_some_and(Call::retry_requested) {
+            if pending.is_empty()
+                && self.call.as_deref_mut().is_some_and(|call| {
+                    call.retry_requested(
+                        // A peer may begin gathering before we do. Follow its
+                        // authenticated next Dial only before media is ready.
+                        self.step.can_start_retry(!self.transport.ready()),
+                        self.transport.gathering_stalled(),
+                    )
+                })
+            {
                 self.network_lost = true;
                 return Err(LOST.into());
             }
@@ -253,18 +297,34 @@ impl Session<'_> {
                     }
                 }
                 // Never execute stale input after liveness expires.
-                if now.saturating_duration_since(self.last_seen) > GRACE {
+                let silent = now.saturating_duration_since(self.last_seen);
+                if silent > GRACE {
                     self.network_lost = true;
                     return Err(LOST.into());
+                }
+                // Revalidate a possibly stale presence socket while media still
+                // has time to recover. This check alone never restarts a call.
+                if self.step == Step::Active && silent >= HEARTBEAT * 3 && !probing {
+                    if let Some(call) = &self.call {
+                        call.recheck_directory();
+                        probing = true;
+                    }
                 }
                 for msg in pending.drain(..) {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
                     self.last_seen = now;
+                    probing = false;
                     self.receive(msg, &app)?;
                 }
                 if let Ok(approval) = commands.try_recv() {
+                    if let Some(call) = &self.call {
+                        call.check_access(&app)?;
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
                     self.approve(approval)?;
                     // Capture initialization can take time even after OS approval.
                     last_tick = SystemTime::now();
@@ -342,14 +402,15 @@ impl Session<'_> {
         if !self.options.host() || self.step != Step::Approving {
             return Err(UNEXPECTED.into());
         }
-        let view_only = Capture::view_only();
-        if view_only && (approval.control || approval.clipboard) {
-            return Err("当前桌面仅允许观看".into());
+        if approval.clipboard && (self.portal || !self.share_clipboard) {
+            return Err(UNEXPECTED.into());
         }
         self.step = Step::Starting;
         self.phase(
             Phase::Connecting,
-            if view_only {
+            if self.portal && approval.control {
+                "等待系统授权选屏和键鼠控制"
+            } else if self.portal {
                 "等待系统选屏"
             } else {
                 "正在启动主屏幕采集"
@@ -368,7 +429,7 @@ impl Session<'_> {
     }
 
     fn start_capture(&mut self) -> Result<(), String> {
-        if self.control {
+        if self.control && !self.portal {
             let mut input = Input::new()?;
             input.set_remote_mac(self.remote_mac);
             self.input = Some(input);
@@ -379,10 +440,13 @@ impl Session<'_> {
         if self.options.text() {
             self.transport.peer.text_quality(&self.transport.remote)?
         }
-        self.capture = Some(Capture::start(self.options.text())?);
+        self.capture = Some(Capture::start(
+            self.options.text(),
+            self.portal.then_some(self.control),
+        )?);
         // An asynchronous system picker shares the original invitation deadline.
         // Heartbeats, cancellations and permission checks continue in drive().
-        if !Capture::view_only() {
+        if !self.portal {
             self.deadline = Instant::now() + Duration::from_secs(20);
         }
         Ok(())
@@ -399,7 +463,7 @@ impl Session<'_> {
             } if host && self.step == Step::Connecting => {
                 self.step = Step::Approving;
                 self.remote_mac = mac;
-                self.share_clipboard = clipboard;
+                self.share_clipboard = clipboard && !self.portal;
                 let id = self
                     .transport
                     .wire
@@ -416,15 +480,14 @@ impl Session<'_> {
                         return Err(UNEXPECTED.into());
                     }
                     call.check_access(app)?;
-                    if call.access != Access::Ask {
-                        let control = call.access == Access::Control && !Capture::view_only();
-                        return self.approve(Approval {
-                            control,
-                            clipboard: false,
-                        });
+                    if let Some(approval) = automatic_approval(call.access, self.portal) {
+                        return self.approve(approval);
                     }
                 }
-                self.status.lock().unwrap().request(clipboard, check)?;
+                self.status
+                    .lock()
+                    .unwrap()
+                    .request(self.share_clipboard, check)?;
             }
             Message::Grant {
                 control,
@@ -487,11 +550,11 @@ impl Session<'_> {
         }
         let mut status = self.status.lock().unwrap();
         status.reconnecting = false;
-        let view_only = status.view_only;
         status.set(
             Phase::Streaming,
             match (self.options.host(), self.control) {
-                (true, false) if view_only => "正在共享所选屏幕，仅观看",
+                (true, false) if self.portal => "正在共享所选屏幕，仅观看",
+                (true, true) if self.portal => "正在共享所选屏幕，对方可以使用键鼠",
                 (true, true) => "正在共享主屏幕，对方可以使用键鼠",
                 (true, false) => "正在共享主屏幕，对方只能观看",
                 (false, true) => "已连接，可使用键鼠控制",
@@ -502,6 +565,14 @@ impl Session<'_> {
         status.clipboard_granted = self.clipboard.is_some();
     }
     fn inject(&mut self, action: Action) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if self.portal {
+            return self
+                .capture
+                .as_ref()
+                .ok_or(UNEXPECTED)?
+                .portal_input(action, self.remote_mac);
+        }
         let input = self.input.as_mut().ok_or(UNEXPECTED)?;
         match action {
             Action::Release => {
@@ -521,7 +592,7 @@ impl Session<'_> {
         };
         if let Some(frame) = capture.take() {
             // Wayland checks a worker-owned atomic, without a portal round trip.
-            if Capture::view_only() {
+            if self.portal {
                 capture.check()?;
             }
             let dims = (frame.width, frame.height);
@@ -553,7 +624,7 @@ impl Session<'_> {
             self.step == Step::Granted,
             self.decoded.filter(|_| self.options.text()),
         ) {
-            if Capture::view_only() {
+            if self.portal {
                 capture.check()?;
             }
             self.transport.peer.frame(&self.transport.remote, frame)?;
@@ -599,7 +670,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_active_calls_start_recovery_and_pending_approvals_never_roll_over() {
+    fn retry_requires_unopened_ice_or_streaming_and_never_carries_approval() {
+        assert!(Step::Connecting.can_start_retry(true));
+        assert!(!Step::Connecting.can_start_retry(false));
+        for step in [
+            Step::Requested,
+            Step::Approving,
+            Step::Starting,
+            Step::Granted,
+        ] {
+            assert!(!step.can_start_retry(true));
+            assert!(!step.can_start_retry(false));
+        }
+        assert!(Step::Active.can_start_retry(false));
         for step in [Step::Connecting, Step::Requested, Step::Granted] {
             assert!(!step.can_resume(false, false));
             assert!(step.can_resume(true, false));
@@ -611,6 +694,18 @@ mod tests {
         }
         assert!(Step::Starting.can_resume(true, true));
         assert!(!Step::Starting.can_resume(false, true));
+    }
+
+    #[test]
+    fn portal_control_always_requires_this_attempts_local_confirmation() {
+        assert!(automatic_approval(Access::Ask, true).is_none());
+        assert!(automatic_approval(Access::Control, true).is_none());
+        for portal in [true, false] {
+            let watch = automatic_approval(Access::View, portal).unwrap();
+            assert!(!watch.control && !watch.clipboard);
+        }
+        let direct = automatic_approval(Access::Control, false).unwrap();
+        assert!(direct.control && !direct.clipboard);
     }
 
     #[test]

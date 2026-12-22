@@ -32,7 +32,7 @@ fn root_size() -> Result<(i32, i32)> {
         || std::env::var_os("WAYLAND_SOCKET").is_some()
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
     {
-        return Err("远程操作目前仅支持 X11 桌面".into());
+        return Err("Wayland 输入需要本次系统授权".into());
     }
     // Match the captured X11 root. The first available RandR mode may not
     // be active, and need not span all connected displays.
