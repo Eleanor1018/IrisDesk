@@ -76,6 +76,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
         empty(h, v);
         h.phase == Phase::Waiting && h.invite.starts_with("WAN1-")
     });
+    assert!(host.snapshot().invite_remaining_secs > 0);
     let invite = host.snapshot().invite;
     start(manual(Role::Viewer, String::new(), invite), viewer.clone())?;
     wait_state("manual approval required", &host, &viewer, |h, v| {
@@ -197,6 +198,47 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
     });
     end(&host, &viewer);
     mock::clipboard::BUSY.store(false, SeqCst);
+    for paired in [false, true] {
+        if paired {
+            calls::dial_peer(
+                viewer.clone(),
+                hid.clone(),
+                Quality::Smooth,
+                true,
+                true,
+                false,
+            )?;
+        } else {
+            start(
+                manual(Role::Host, alias.clone(), String::new()),
+                host.clone(),
+            )?;
+            wait_state("manual refusal invitation", &host, &viewer, |h, _| {
+                !h.invite.is_empty()
+            });
+            start(
+                manual(Role::Viewer, String::new(), host.snapshot().invite),
+                viewer.clone(),
+            )?;
+        }
+        wait_state("pending approval before refusal", &host, &viewer, |h, _| {
+            h.phase == Phase::Approval
+        });
+        let before = STARTS.load(SeqCst);
+        host.state::<Controller>().shutdown(false);
+        wait(
+            "refusal surfaced without capture",
+            &host,
+            &viewer,
+            |_, v| host.finished() && viewer.finished() && v.phase == Phase::Idle,
+        );
+        assert_eq!(viewer.snapshot().message, "对方拒绝了连接请求");
+        assert_eq!(STARTS.load(SeqCst), before);
+        dismiss_result("a different result".into(), viewer.state());
+        assert!(!viewer.snapshot().message.is_empty());
+        dismiss_result(viewer.snapshot().message, viewer.state());
+        assert!(viewer.snapshot().message.is_empty());
+    }
     assert_eq!(*RECEIVED.lock().unwrap(), probe());
     for (device, name) in [(&host, "host"), (&viewer, "viewer")] {
         device.state::<calls::Hub>().clear();

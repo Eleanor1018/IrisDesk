@@ -146,6 +146,7 @@ impl Input {
 }
 
 pub mod native {
+    pub fn request_attention(_: &super::AppHandle) {}
     use super::*;
     use crossbeam_channel::{bounded, Receiver, Sender};
     pub use iris_link::native::Frame;

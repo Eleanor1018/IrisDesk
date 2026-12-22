@@ -21,6 +21,14 @@ pub enum Action {
     Text(String),
 }
 
+/// Never relay OS error strings, device paths or clipboard contents.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
+pub enum EndReason {
+    Declined,
+    Failed,
+    Stopped,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Message {
     Request {
@@ -28,6 +36,8 @@ pub enum Message {
         clipboard: bool,
         // A visual comparison only. The wire authenticates this entire request.
         check: u32,
+        #[serde(default)]
+        report_end: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce: Option<[u8; 32]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +59,7 @@ pub enum Message {
     Clipboard(String),
     Alive,
     Bye,
+    End(EndReason),
 }
 
 impl Message {
@@ -57,10 +68,19 @@ impl Message {
             mac,
             clipboard,
             check,
+            report_end: false,
             nonce: None,
             proof: None,
         }
     }
+    pub fn end_reason(&self) -> Option<EndReason> {
+        match self {
+            Self::Bye => Some(EndReason::Stopped),
+            Self::End(reason) => Some(*reason),
+            _ => None,
+        }
+    }
+
     pub fn grant(control: bool, clipboard: bool, screen: u64) -> Self {
         Self::Grant {
             control,

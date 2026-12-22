@@ -6,7 +6,7 @@ use crate::{
     devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, Feedback, Frame, View},
-    protocol::{Action, Message},
+    protocol::{Action, EndReason, Message},
     transport::{Transport, ViewerLogin},
     Controller,
 };
@@ -99,6 +99,7 @@ impl Step {
 #[derive(PartialEq)]
 pub enum Exit {
     Finished,
+    Remote(EndReason),
     Network,
 }
 
@@ -106,6 +107,8 @@ struct Session<'a> {
     call: Option<&'a mut Call>,
     portal: bool,
     network_lost: bool,
+    report_end: bool,
+    remote_end: Option<EndReason>,
     #[cfg(target_os = "macos")]
     permission: Option<Receiver<bool>>,
     input: Option<Input>,
@@ -150,6 +153,8 @@ pub fn run(
         call,
         portal: options.host() && Capture::portal_required(),
         network_lost: false,
+        report_end: false,
+        remote_end: None,
         #[cfg(target_os = "macos")]
         permission: None,
         input: None,
@@ -212,8 +217,31 @@ pub fn run(
         status.reconnecting = true;
         return Ok(Exit::Network);
     }
+    session.capture.take();
+    session.view.take();
+    if let Some(reason) = session.remote_end {
+        if session.transport.ready() {
+            session.transport.goodbye();
+        }
+        return Ok(Exit::Remote(reason));
+    }
+    let reason = if stop.load(Ordering::Acquire) && session.step == Step::Approving {
+        Some(EndReason::Declined)
+    } else if result.is_err() && !stop.load(Ordering::Acquire) {
+        Some(EndReason::Failed)
+    } else {
+        None
+    };
+    if let Some(call) = session.call.as_mut() {
+        call.end_reason = reason;
+    }
     if session.transport.ready() {
-        session.transport.goodbye();
+        // Legacy and mobile viewers do not understand the typed end message.
+        session.transport.close_with(
+            session
+                .report_end
+                .then_some(reason.unwrap_or(EndReason::Stopped)),
+        );
     }
     result.map(|()| Exit::Finished)
 }
@@ -325,7 +353,8 @@ impl Session<'_> {
             }
             // An explicit close in the same batch wins over a network timeout
             // or a directory request, even before the first secure stats sample.
-            if pending.contains(&Message::Bye) {
+            if let Some(reason) = pending.iter().find_map(Message::end_reason) {
+                self.remote_end = Some(reason);
                 return Ok(());
             }
             // Poll before honoring a directory hint: rejection, identity,
@@ -352,11 +381,15 @@ impl Session<'_> {
                     if !self.options.host() {
                         let check = rand::random_range(0..1_000_000u32);
                         self.status.lock().unwrap().show_check(check)?;
-                        self.transport.send(Message::request(
+                        let mut request = Message::request(
                             cfg!(target_os = "macos"),
                             self.options.clipboard,
                             check,
-                        ))?;
+                        );
+                        if let Message::Request { report_end, .. } = &mut request {
+                            *report_end = true;
+                        }
+                        self.transport.send(request)?;
                         self.step = Step::Requested;
                     }
                 }
@@ -563,8 +596,10 @@ impl Session<'_> {
                 mac,
                 clipboard,
                 check,
+                report_end,
                 ..
             } if host && self.step == Step::Connecting => {
+                self.report_end = report_end;
                 self.step = Step::Approving;
                 self.remote_mac = mac;
                 self.share_clipboard = clipboard && !self.portal;
@@ -592,6 +627,7 @@ impl Session<'_> {
                     .lock()
                     .unwrap()
                     .request(self.share_clipboard, check)?;
+                crate::native::request_attention(app);
             }
             Message::Grant {
                 control,
@@ -649,7 +685,7 @@ impl Session<'_> {
                     let warning = if clipboard.apply(&text).is_ok() {
                         ""
                     } else {
-                        "本次剪贴板同步失败，请重新复制"
+                        "本次剪贴板同步失败"
                     };
                     self.status.lock().unwrap().clipboard_warning = warning.into();
                 }

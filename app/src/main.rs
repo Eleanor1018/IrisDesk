@@ -29,6 +29,7 @@ struct Running {
     expected_peer: String,
     forgotten: std::collections::HashSet<String>,
     halt: Arc<AtomicBool>,
+    remote_end: Arc<Mutex<Option<protocol::EndReason>>>,
     approvals: Sender<Approval>,
     task: JoinHandle<()>,
     inbox: Option<calls::Inbox>,
@@ -178,6 +179,8 @@ fn launch(
     let (approvals, rx) = bounded(1);
     let halt = Arc::new(AtomicBool::new(false));
     let stop = halt.clone();
+    let remote_end = Arc::new(Mutex::new(None));
+    let end = remote_end.clone();
     let mut initial = Status {
         phase: Phase::Starting,
         role: Some(options.role),
@@ -218,6 +221,10 @@ fn launch(
                             paired.as_mut(),
                             login,
                         )?;
+                        if let session::Exit::Remote(reason) = exit {
+                            *end.lock().unwrap() = Some(reason);
+                            return Ok(());
+                        }
                         if exit == session::Exit::Finished || stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
@@ -227,12 +234,20 @@ fn launch(
                     }
                 }))
                 .unwrap_or_else(|_| Err("会话异常终止，请重新连接".into()));
+            use protocol::EndReason;
+            let reason = *end.lock().unwrap();
             let mut s = status.lock().unwrap();
             *s = Status::default();
-            if !stop.load(Ordering::Acquire) {
-                if let Err(message) = result {
-                    s.set(Phase::Error, &message)
+            match reason {
+                Some(EndReason::Declined) => s.set(Phase::Idle, "对方拒绝了连接请求"),
+                Some(EndReason::Stopped) => s.set(Phase::Idle, "对方已结束会话"),
+                Some(EndReason::Failed) => s.set(Phase::Error, "对方的会话发生错误，连接已结束"),
+                None if !stop.load(Ordering::Acquire) => {
+                    if let Err(message) = result {
+                        s.set(Phase::Error, &message)
+                    }
                 }
+                None => {}
             }
         })
         .map_err(|_| {
@@ -244,6 +259,7 @@ fn launch(
         forgotten: Default::default(),
         inbox,
         halt,
+        remote_end,
         approvals,
         task,
     });
@@ -268,6 +284,15 @@ fn approve(
     s.set(Phase::Connecting, "正在应用本次授权");
     Ok(())
 }
+#[tauri::command]
+fn dismiss_result(message: String, service: State<Controller>) {
+    // Dismissing a stale banner must never cancel a new incoming call.
+    let mut status = service.status.lock().unwrap();
+    if matches!(status.phase, Phase::Idle | Phase::Error) && status.message == message {
+        *status = Status::default();
+    }
+}
+
 #[tauri::command]
 fn stop(service: State<Controller>) {
     service.shutdown(false)
@@ -331,12 +356,13 @@ fn restore_directory(handle: tauri::AppHandle) {
         let _settings = service.configuration.lock().unwrap();
         let db = handle.state::<Devices>();
         let restore = || -> Result<(), String> {
-            let mut server = db.directory()?;
-            if server.is_empty() && !db.directory_configured()? {
-                server = service.profile.lock().unwrap().name().to_owned();
-            }
-            if !server.is_empty() && !service.exiting.load(Ordering::Acquire) {
-                handle.state::<calls::Hub>().install(&handle, &server)?;
+            let server = service.profile.lock().unwrap().directory_for_startup(&db)?;
+            let hub = handle.state::<calls::Hub>();
+            if !server.is_empty()
+                && !service.exiting.load(Ordering::Acquire)
+                && !hub.registered(&server)
+            {
+                hub.install(&handle, &server)?;
             }
             Ok(())
         };
@@ -383,6 +409,7 @@ fn main() {
             start,
             set_service,
             approve,
+            dismiss_result,
             stop,
             remember,
             forget,

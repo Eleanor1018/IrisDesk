@@ -8,7 +8,8 @@ use crate::{
     Controller,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
-use iris_directory::{Directory, Letter, Note};
+use iris_directory::{Directory, Hints, Letter, Note};
+use iris_protocol::EndReason;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -26,6 +27,14 @@ struct Registration {
 }
 
 impl Hub {
+    pub fn registered(&self, server: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|reg| reg.server == server)
+    }
+
     pub fn matches(&self, local: &str, server: &str) -> bool {
         self.0
             .lock()
@@ -228,7 +237,10 @@ fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
                     && inbox.id == letter.call
                 {
                     if letter.note == Note::End {
-                        r.halt.store(true, Ordering::Release);
+                        let mut remote = r.remote_end.lock().unwrap();
+                        if !r.halt.swap(true, Ordering::AcqRel) {
+                            *remote = Some(letter.hints.ended.unwrap_or(EndReason::Stopped));
+                        }
                     } else {
                         let _ = inbox.tx.try_send(letter);
                     }
@@ -259,6 +271,7 @@ fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
         sender.send(
             peer,
             Letter {
+                hints: Hints::default(),
                 call: id,
                 round: 0,
                 note: Note::End,
@@ -266,12 +279,19 @@ fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
         );
         return;
     }
-    let result = host_options(&db, peer, &route.server)
-        .and_then(|options| crate::launch(app.clone(), options, Some((route, id.clone()))));
+    let result = host_options(&db, peer, &route.server).and_then(|mut options| {
+        // A smooth preference at either end caps the session. Hardware
+        // selection remains strictly local, even when the viewer asks.
+        if letter.hints.smooth {
+            options.quality = Quality::Smooth;
+        }
+        crate::launch(app.clone(), options, Some((route, id.clone())))
+    });
     if result.is_err() {
         sender.send(
             peer,
             Letter {
+                hints: Hints::default(),
                 call: id,
                 round: 0,
                 note: Note::Busy,
@@ -295,6 +315,7 @@ impl Inbox {
         self.sender.send(
             &self.peer,
             Letter {
+                hints: Hints::default(),
                 call: self.id.clone(),
                 round: 0,
                 note: Note::End,
@@ -370,6 +391,7 @@ impl Recovery {
 }
 
 pub struct Call {
+    pub end_reason: Option<EndReason>,
     route: Route,
     id: String,
     recovery: Recovery,
@@ -393,6 +415,7 @@ impl Call {
         (
             inbox,
             Self {
+                end_reason: None,
                 route,
                 id,
                 recovery: Recovery::dialing(Instant::now()),
@@ -406,11 +429,16 @@ impl Call {
     }
 
     fn send(&self, note: Note) -> bool {
+        self.send_with(note, Hints::default())
+    }
+
+    fn send_with(&self, note: Note, hints: Hints) -> bool {
         self.route.sender.send(
             &self.route.peer,
             Letter {
                 call: self.id.clone(),
                 round: self.recovery.round,
+                hints,
                 note,
             },
         )
@@ -494,7 +522,13 @@ impl Call {
                 // While offline nothing is queued. Notice mutual presence
                 // without spending a full redial interval.
                 dial = Instant::now()
-                    + if self.send(Note::Dial) {
+                    + if self.send_with(
+                        Note::Dial,
+                        Hints {
+                            smooth: !options.text(),
+                            ended: None,
+                        },
+                    ) {
                         // Keep the login on this session thread. Only a matching
                         // authenticated Offer below may transfer it to media.
                         if !options.host() && !dialed {
@@ -606,7 +640,13 @@ impl Call {
 }
 impl Drop for Call {
     fn drop(&mut self) {
-        self.send(Note::End);
+        self.send_with(
+            Note::End,
+            Hints {
+                ended: self.end_reason,
+                ..Hints::default()
+            },
+        );
     }
 }
 
@@ -679,6 +719,7 @@ mod tests {
     fn only_the_immediately_following_dial_can_advance_a_pending_recovery() {
         let mut recovery = Recovery::default();
         let mut msg = Letter {
+            hints: Hints::default(),
             call: "same".into(),
             round: 1,
             note: Note::Dial,

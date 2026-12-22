@@ -120,6 +120,20 @@ impl Profile {
         }
     }
 
+    /// Reconcile an interrupted update (or a replaced profile file) before
+    /// going online. Never reactivate an explicit opt-out or move an independent URL.
+    pub fn directory_for_startup(&self, db: &crate::Devices) -> Result<String, String> {
+        let saved = db.directory()?;
+        if saved.is_empty() && !db.directory_configured()? {
+            return Ok(self.alias.clone());
+        }
+        if !self.alias.is_empty() && Self::reserved(&saved) && saved != self.alias {
+            db.rebind_profile(&saved, &self.alias)?;
+            return Ok(self.alias.clone());
+        }
+        Ok(saved)
+    }
+
     pub fn name(&self) -> &str {
         &self.alias
     }
@@ -227,6 +241,29 @@ mod tests {
         assert!(db.directory_configured().unwrap());
         assert!(db.directory().unwrap().is_empty());
         assert!(db.peers().unwrap()[1].endpoint.is_empty());
+    }
+
+    #[test]
+    fn startup_finishes_an_interrupted_profile_switch_without_restoring_grants() {
+        use crate::model::Access;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("devices.sqlite")).unwrap();
+        let mut profile = Profile::open(dir.path());
+        profile.save("wss://example.org/one").unwrap();
+        let id = "a".repeat(64);
+        db.pin(&id, "office", profile.name()).unwrap();
+        db.set_directory(profile.name()).unwrap();
+        db.set_access(&id, Access::Control).unwrap();
+        profile.save("wss://example.org/two").unwrap();
+        let reopened = Profile::open(dir.path());
+        assert_eq!(
+            reopened.directory_for_startup(&db).unwrap(),
+            reopened.name()
+        );
+        assert_eq!(db.access(&id).unwrap(), Access::Ask);
+        assert_eq!(db.peers().unwrap()[0].endpoint, reopened.name());
+        db.set_directory("").unwrap();
+        assert!(reopened.directory_for_startup(&db).unwrap().is_empty());
     }
 
     #[test]

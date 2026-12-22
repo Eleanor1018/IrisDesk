@@ -327,10 +327,44 @@ impl Transport {
         self.wire.enqueue(m)
     }
     pub fn goodbye(&mut self) {
+        self.close_with(None);
+    }
+
+    pub fn close_with(&mut self, reason: Option<iris_protocol::EndReason>) {
         // Never drain stale inputs after the local user has revoked access.
         self.wire.cancel();
-        if self.send(Message::Bye).is_ok() {
-            let _ = self.flush();
+        if self
+            .send(reason.map_or(Message::Bye, Message::End))
+            .is_err()
+            || self.flush().is_err()
+            || reason.is_none()
+        {
+            return;
+        }
+        // A typed close is negotiated only with newer desktop viewers.
+        // Give their Bye a bounded trip back before destroying the signaling
+        // socket. No queued input or clipboard action is ever dispatched here.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(15));
+            match self.peer.events.recv_timeout(timeout) {
+                Ok(Event::Data {
+                    remote,
+                    fast: false,
+                    bytes,
+                }) if remote == self.remote => match self.wire.read(&bytes, false) {
+                    Ok(Some(Message::Bye)) | Err(_) => break,
+                    _ => {}
+                },
+                Ok(Event::Failed | Event::Connection(3.., _)) => break,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+            if self.flush().is_err() {
+                break;
+            }
         }
     }
     pub fn flush(&mut self) -> Result<(), String> {
@@ -406,12 +440,6 @@ impl Transport {
                 return Err(reason.into());
             }
         }
-        if let Some(link) = &mut self.link {
-            for _ in 0..32 {
-                let Some(msg) = link.poll()? else { break };
-                self.peer.signal(&msg)?;
-            }
-        }
         let mut inbox = Vec::new();
         for _ in 0..128 {
             let Ok(event) = self.peer.events.try_recv() else {
@@ -464,14 +492,16 @@ impl Transport {
                             .and_then(|t| t.split_once('@'))
                             .map(|(id, _)| id)
                     };
+                    if inbox.iter().any(|msg| msg.end_reason().is_some()) {
+                        return Ok(inbox);
+                    }
                     self.interrupted = self.login_id.is_some()
                         && interrupted(
                             code,
                             id,
                             expected,
                             self.connected || !matches!(self.ice, Ice::Waiting),
-                        )
-                        && !inbox.contains(&Message::Bye);
+                        );
                     return Err(match code {
                         6..=8 => "邀请无效或设备离线，请重新邀请",
                         9 => "TURN 不可用，请检查自托管中继配置",
@@ -518,10 +548,24 @@ impl Transport {
                     bytes,
                 } if self.connected && remote == self.remote => {
                     if let Some(msg) = self.wire.read(&bytes, fast)? {
-                        inbox.push(msg)
+                        let ended = msg.end_reason().is_some();
+                        inbox.push(msg);
+                        if ended {
+                            // A teardown callback in this batch must not turn a
+                            // verified shutdown into a spurious reconnect.
+                            return Ok(inbox);
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+        // Process authenticated end messages already queued by MiniRTC
+        // before interpreting a simultaneous LAN signaling EOF as failure.
+        if let Some(link) = &mut self.link {
+            for _ in 0..32 {
+                let Some(msg) = link.poll()? else { break };
+                self.peer.signal(&msg)?;
             }
         }
         Ok(inbox)
