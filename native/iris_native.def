@@ -10,3 +10,10 @@ EXPORTS
     iris_minimums
     iris_frame
     iris_send
+    iris_audio_init
+    iris_audio_sender
+    iris_audio_poll
+    iris_audio_stop
+    iris_audio_player
+    iris_audio_push
+    iris_audio_close
