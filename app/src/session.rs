@@ -7,6 +7,7 @@ use crate::{
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, Feedback, Frame, View},
     protocol::{Action, EndReason, Message},
+    tools::{Bus, Command, Tools},
     transport::{Transport, ViewerLogin},
     Controller,
 };
@@ -108,6 +109,12 @@ struct Session<'a> {
     portal: bool,
     network_lost: bool,
     report_end: bool,
+    bus: Bus,
+    tools_enabled: bool,
+    tools: Option<Tools>,
+    switching: Option<(Capture, u8, Instant)>,
+    first_frame: Option<Frame>,
+    awaiting_screen: Option<Instant>,
     remote_end: Option<EndReason>,
     #[cfg(target_os = "macos")]
     permission: Option<Receiver<bool>>,
@@ -142,6 +149,9 @@ pub fn run(
     call: Option<&mut Call>,
     login: Option<ViewerLogin>,
 ) -> Result<Exit, String> {
+    if app.state::<Controller>().tools.paused() {
+        return Err("请先关闭上次会话的系统对话框".into());
+    }
     let identity = crate::vault::local_key(options.identity)?;
     if let Some(c) = call.as_ref() {
         c.check_key(identity.as_ref())?;
@@ -163,6 +173,12 @@ pub fn run(
         portal: options.host() && portal,
         network_lost: false,
         report_end: false,
+        bus: app.state::<Controller>().tools.clone(),
+        tools_enabled: false,
+        tools: None,
+        switching: None,
+        first_frame: None,
+        awaiting_screen: None,
         remote_end: None,
         #[cfg(target_os = "macos")]
         permission: None,
@@ -188,6 +204,8 @@ pub fn run(
     };
     let result = session.drive(app, &stop, commands, local_id);
     session.input.take();
+    session.tools.take();
+    session.switching.take();
     session.clipboard.take();
     // Wayland's input queue is part of its capture. Revoke it before any
     // network cleanup, even while the user is still in the portal picker.
@@ -397,7 +415,13 @@ impl Session<'_> {
                             self.options.clipboard,
                             check,
                         );
-                        if let Message::Request { report_end, .. } = &mut request {
+                        if let Message::Request {
+                            report_end,
+                            desktop_tools,
+                            ..
+                        } = &mut request
+                        {
+                            *desktop_tools = true;
                             *report_end = true;
                         }
                         self.transport.send(request)?;
@@ -479,6 +503,12 @@ impl Session<'_> {
                         _ => return Err("请先允许屏幕录制".into()),
                     }
                 }
+                if self.step == Step::Active
+                    && self.tools.is_some()
+                    && self.tick_tools(now, stop)?
+                {
+                    last_tick = SystemTime::now();
+                }
                 if self.options.host() {
                     if self.step == Step::Starting && self.capture.is_some() {
                         if let Some(call) = &self.call {
@@ -493,7 +523,7 @@ impl Session<'_> {
                     if self.capture.is_some() && sharing.is_none() {
                         sharing = Some(crate::native::sharing(&app, self.control));
                     }
-                    self.upload(now)?
+                    self.upload(now, stop)?
                 } else if !self.present()? {
                     return Ok(());
                 }
@@ -519,6 +549,9 @@ impl Session<'_> {
                     };
                     self.frames = 0;
                     stats_at = now;
+                }
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
                 }
                 self.transport.flush()?;
                 // The viewer has presented the first frame and flushed its
@@ -616,6 +649,9 @@ impl Session<'_> {
             self.options.text(),
             self.portal.then_some(self.control),
         )?);
+        if let (Some(capture), Some(input)) = (&self.capture, &mut self.input) {
+            capture.configure_input(input)?;
+        }
         // An asynchronous system picker shares the original invitation deadline.
         // Heartbeats, cancellations and permission checks continue in drive().
         if !self.portal {
@@ -632,9 +668,11 @@ impl Session<'_> {
                 clipboard,
                 check,
                 report_end,
+                desktop_tools,
                 ..
             } if host && self.step == Step::Connecting => {
                 self.report_end = report_end;
+                self.tools_enabled = desktop_tools;
                 self.step = Step::Approving;
                 self.remote_mac = mac;
                 self.share_clipboard = clipboard && !self.portal;
@@ -667,6 +705,7 @@ impl Session<'_> {
                 clipboard,
                 screen,
                 report_size,
+                desktop_tools,
                 ..
             } if !host && self.step == Step::Requested => {
                 if clipboard && !self.options.clipboard {
@@ -678,6 +717,7 @@ impl Session<'_> {
                 }
                 self.status.lock().unwrap().peer_id = peer.to_owned();
                 self.screen = screen;
+                self.tools_enabled = desktop_tools;
                 self.decoded = report_size.then_some((0, 0));
                 self.control = control;
                 self.share_clipboard = clipboard;
@@ -697,6 +737,11 @@ impl Session<'_> {
             {
                 self.activate();
             }
+            Message::Presented(screen)
+                if host && self.awaiting_screen.is_some() && screen == self.screen =>
+            {
+                self.awaiting_screen = None;
+            }
             Message::Decoded(screen, w, h)
                 if host
                     && self.step == Step::Active
@@ -705,12 +750,35 @@ impl Session<'_> {
             {
                 self.decoded = Some((w, h));
             }
-            Message::Input(screen, action) if host && self.control && screen == self.screen => {
+            // The old reliable queue and the lossy input lane may overlap a
+            // monitor change. They must never affect the new monitor.
+            Message::Decoded(..) if host && self.step == Step::Active && self.tools_enabled => {}
+            Message::Input(screen, action) if host && self.control => {
                 // Cursor packets can overtake the reliable first-presentation ACK.
-                if self.step != Step::Active {
+                if self.step != Step::Active
+                    || screen != self.screen
+                    || self.awaiting_screen.is_some()
+                    || self.bus.paused()
+                {
                     return Ok(());
                 }
                 self.inject(action)?;
+            }
+            msg @ (Message::File(_)
+            | Message::Layout { .. }
+            | Message::Switch(..)
+            | Message::Sound(_)
+            | Message::Audio(..))
+                if self.step == Step::Active =>
+            {
+                let tools = self.tools.as_mut().ok_or(UNEXPECTED)?;
+                if let Some(screen) = tools.receive(msg, self.screen)? {
+                    self.screen = screen;
+                    self.awaiting_screen = Some(Instant::now());
+                    self.decoded = Some((0, 0));
+                    self.transport.peer.take();
+                    self.view.as_ref().ok_or(UNEXPECTED)?.rearm();
+                }
             }
             Message::Clipboard(text) if self.step == Step::Active && self.share_clipboard => {
                 // Local clipboard failures must not interrupt the media/input
@@ -731,6 +799,9 @@ impl Session<'_> {
     }
     fn activate(&mut self) {
         self.step = Step::Active;
+        if self.tools_enabled {
+            self.tools = Some(Tools::open(self.bus.clone(), self.capture.as_ref()));
+        }
         if let Some(call) = self.call.as_mut() {
             call.presented();
         }
@@ -776,11 +847,92 @@ impl Session<'_> {
             Action::Text(text) => input.text(&text),
         }
     }
-    fn upload(&mut self, now: Instant) -> Result<(), String> {
+    fn pause_input(&mut self) -> Result<(), String> {
+        if !self.control || !self.options.host() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if self.portal {
+            return self
+                .capture
+                .as_ref()
+                .ok_or(UNEXPECTED)?
+                .pause_portal_input();
+        }
+        self.input.as_mut().ok_or(UNEXPECTED)?.pause()
+    }
+    fn tick_tools(&mut self, now: Instant, stop: &AtomicBool) -> Result<bool, String> {
+        let mut started_capture = false;
+        if self
+            .awaiting_screen
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(20))
+        {
+            return Err("切换屏幕后未收到画面确认".into());
+        }
+        let mut tools = self.tools.take().ok_or(UNEXPECTED)?;
+        while let Ok(cmd) = tools.messages().try_recv() {
+            if let Command::Pause(ack) = cmd {
+                let _ = ack.try_send(self.pause_input());
+                continue;
+            }
+            if matches!(cmd, Command::AllowSwitch(false)) {
+                self.switching = None;
+            }
+            match tools.command(cmd, self.screen) {
+                Ok(Some(msg)) => self.transport.send(msg)?,
+                Ok(None) => {}
+                Err(e) => tools.warn(e),
+            }
+        }
+        if self.awaiting_screen.is_none() && self.switching.is_none() && !self.bus.paused() {
+            if let Some((index, id)) = tools.take_switch() {
+                if self.capture.as_ref().is_some_and(|c| c.display_id() != id) {
+                    started_capture = true;
+                    match Capture::start_on(self.options.text(), None, id) {
+                        Ok(c) => self.switching = Some((c, index, Instant::now())),
+                        Err(e) => tools.warn(e),
+                    }
+                }
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(started_capture);
+        }
+        // Keep sending the previous approved display until a viable replacement
+        // has a frame. A failed picker must never fall back to another screen.
+        if let Some((next, index, since)) = self.switching.take() {
+            if since.elapsed() > Duration::from_secs(8) || next.check().is_err() {
+                tools.warn("无法采集所选屏幕，仍在共享原屏幕".into());
+            } else if let Some(frame) = next.take() {
+                if let Some(input) = &mut self.input {
+                    next.configure_input(input)?;
+                }
+                self.transport.peer.reset_video(&self.transport.remote)?;
+                self.refresh = None;
+                self.decoded = None;
+                self.screen = rand::random();
+                self.awaiting_screen = Some(now);
+                self.dimensions = (frame.width, frame.height);
+                self.capture = Some(next);
+                // Drop of the previous capture may block. Send the first
+                // image only in upload(), after drive rechecks revocation.
+                started_capture = true;
+                self.first_frame = Some(frame);
+                self.transport.send(tools.switched(index, self.screen))?;
+                self.status.lock().unwrap().message = format!("正在共享屏幕 {}", index + 1);
+            } else {
+                self.switching = Some((next, index, since));
+            }
+        }
+        tools.tick(&mut self.transport, now)?;
+        self.tools = Some(tools);
+        Ok(started_capture)
+    }
+    fn upload(&mut self, now: Instant, stop: &AtomicBool) -> Result<(), String> {
         let Some(capture) = &self.capture else {
             return Ok(());
         };
-        if let Some(frame) = capture.take() {
+        if let Some(frame) = self.first_frame.take().or_else(|| capture.take()) {
             // Wayland checks a worker-owned atomic, without a portal round trip.
             if self.portal {
                 capture.check()?;
@@ -789,17 +941,20 @@ impl Session<'_> {
             if self.step == Step::Starting {
                 self.dimensions = dims;
                 self.screen = rand::random();
-                self.transport.send(Message::grant(
-                    self.control,
-                    self.share_clipboard,
-                    self.screen,
-                ))?;
+                let mut grant = Message::grant(self.control, self.share_clipboard, self.screen);
+                if let Message::Grant { desktop_tools, .. } = &mut grant {
+                    *desktop_tools = self.tools_enabled;
+                }
+                self.transport.send(grant)?;
                 self.phase(Phase::Connecting, "正在共享屏幕，等待对方显示首帧");
                 self.step = Step::Granted;
                 self.deadline = now + Duration::from_secs(20);
             }
             if self.dimensions != dims {
                 return Err("屏幕尺寸变化，已停止共享".into());
+            }
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
             }
             self.transport.peer.frame(&self.transport.remote, &frame)?;
             self.refresh = Some(Refresh {
@@ -811,11 +966,14 @@ impl Session<'_> {
         } else if let Some(frame) = Refresh::next(
             &mut self.refresh,
             now,
-            self.step == Step::Granted,
+            self.step == Step::Granted || self.awaiting_screen.is_some(),
             self.decoded.filter(|_| self.options.text()),
         ) {
             if self.portal {
                 capture.check()?;
+            }
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
             }
             self.transport.peer.frame(&self.transport.remote, frame)?;
         }
@@ -838,15 +996,24 @@ impl Session<'_> {
                 Feedback::Error => return Err("无法显示远程画面".into()),
                 Feedback::Presented => {
                     self.transport.send(Message::Presented(self.screen))?;
-                    self.activate();
+                    if self.awaiting_screen.take().is_none() {
+                        self.activate();
+                    }
                 }
-                Feedback::Input(a) if self.control && self.step == Step::Active => {
+                Feedback::Input(a)
+                    if self.control
+                        && self.step == Step::Active
+                        && self.awaiting_screen.is_none() =>
+                {
                     self.transport.send(Message::Input(self.screen, a))?
                 }
                 _ => {}
             }
         }
-        if self.step == Step::Active && self.decoded.is_some_and(|last| last != self.dimensions) {
+        if self.step == Step::Active
+            && self.awaiting_screen.is_none()
+            && self.decoded.is_some_and(|last| last != self.dimensions)
+        {
             let (w, h) = self.dimensions;
             self.transport.send(Message::Decoded(self.screen, w, h))?;
             self.decoded = Some(self.dimensions);

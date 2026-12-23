@@ -3,6 +3,7 @@
 mod awake;
 mod desktop;
 mod instance;
+mod tool_commands;
 mod tray;
 mod wake_command;
 
@@ -16,6 +17,8 @@ mod origin;
 mod service;
 use iris_protocol as protocol;
 mod session;
+mod tools;
+mod transfer;
 mod vault;
 
 use crossbeam_channel::{bounded, Sender};
@@ -55,6 +58,7 @@ struct Controller {
     profile: Mutex<service::Profile>,
     exiting: AtomicBool,
     wake: wake::Pending,
+    tools: tools::Bus,
     status: Shared,
 }
 impl Controller {
@@ -158,6 +162,9 @@ fn launch(
 ) -> Result<(), String> {
     let service = app.state::<Controller>();
     let mut guard = service.current.lock().unwrap();
+    if service.tools.paused() {
+        return Err("请先关闭上次会话的系统对话框".into());
+    }
     if service.exiting.load(Ordering::Acquire) {
         return Err("应用正在退出".into());
     }
@@ -401,6 +408,7 @@ fn main() {
                     .arg("--login")
                     .build(),
             )
+            .plugin(tauri_plugin_dialog::init())
             .plugin(tauri_plugin_notification::init());
     }
     builder
@@ -416,6 +424,7 @@ fn main() {
                 app.manage(Devices::open(std::path::Path::new(":memory:"))?);
                 return Ok(());
             }
+            native::audio::prepare_playback();
             let dir = app.path().app_data_dir()?;
             let Some(lock) = instance::acquire(&dir)? else {
                 app.handle().exit(0);
@@ -440,6 +449,8 @@ fn main() {
             pin_peer,
             rename_peer,
             forget_peer,
+            tool_commands::session_tools,
+            tool_commands::session_action,
             wake::load_wake,
             wake::save_wake,
             wake_command::wake_peer,

@@ -1,4 +1,5 @@
 //! All native callbacks copy borrowed data before returning. No pointers cross IPC.
+pub mod audio;
 mod capture;
 mod view;
 pub use capture::Capture;
