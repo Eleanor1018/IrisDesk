@@ -6,6 +6,9 @@
 | [libnice 0.1.24](https://gitlab.freedesktop.org/libnice/libnice/-/tree/0.1.24) | ICE 连接检查 | [高延迟双端中继补丁](../native/relay-nomination.patch)仅针对强制中继的单组件普通提名，仍要求合法提名和双方同意。[关闭时清理未确认的 UDP 分配](../native/pending-turn.patch)只针对已发鉴权请求的候选 |
 | [CrossDesk Server v1.1.54](https://github.com/kunkundi/crossdesk-server/tree/v1.1.54) | WSS、设备签名验证、临时邀请和 ICE 配置 | 外部自托管服务，服务器书签只保存端点和别名 |
 | [Coturn](https://github.com/coturn/coturn) 与 [Pion TURN](https://github.com/pion/turn) | 标准 TURN | 正式部署参考 Coturn，本地测试用隔离的 Pion TURN |
+| [Tauri Dialog](https://docs.rs/tauri-plugin-dialog/latest/tauri_plugin_dialog/struct.FileDialogBuilder.html) 和 [tempfile](https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html) | 文件选择、临时写入和无覆盖保存 | 借鉴 [LocalSend 的传输流程](https://github.com/localsend/protocol)，通过现有认证会话发起请求与逐文件确认，不新增 HTTP 端口 |
+| [Opus](https://opus-codec.org/docs/) 和 SDL3 | 单声道 48 kHz 编解码、播放 | [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/capturesaudio)、[WASAPI 回环](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording)、[PulseAudio](https://freedesktop.org/software/pulseaudio/doxygen/stream_8h.html) 输出监听 |
+| [wake-on-lan](https://docs.rs/wake-on-lan/latest/wake_on_lan/struct.MagicPacket.html) | 构造和发送标准唤醒包 | 只从本机或获授权的同网段电脑向本地网络广播 |
 | [SDL 3.4.20](https://github.com/libsdl-org/SDL/tree/release-3.4.20) | NV12 纹理、Metal 和 Direct3D 11、窗口输入 | 直播画面走独立原生窗口，Mac 单独衔接 AppKit 的事件处理 |
 | [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) 和 [DXGI Desktop Duplication](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/DXGIDesktopDuplication) | 桌面采集 | 统一输出偶数尺寸、紧密排列的 NV12，使用 BT.601 视频范围 |
 | [Enigo](https://github.com/enigo-rs/enigo) 与 [keycode](https://crates.io/crates/keycode) | 系统输入与键码 | Windows 和 Linux 以 Enigo 注入，macOS 直接使用 Core Graphics |
