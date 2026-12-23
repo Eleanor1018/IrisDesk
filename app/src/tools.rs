@@ -176,6 +176,8 @@ impl Tools {
     }
 
     fn layout(&self, screen: u64) -> Message {
+        // A revoked grant publishes an empty list. Never disclose monitor
+        // metadata while switching is off, even for a host-initiated switch.
         let (displays, selected) = if self.state.allow_switch {
             (self.state.displays.clone(), self.state.selected)
         } else {
@@ -359,6 +361,62 @@ impl Tools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoking_switch_access_clears_viewer_layout_and_pending_switches() {
+        let mut host = Tools::open(Bus::default(), None);
+        host.state.host = true;
+        host.ids = vec![100, 200];
+        host.state.displays = vec![
+            Monitor {
+                width: 1920,
+                height: 1080,
+                primary: true,
+            },
+            Monitor {
+                width: 1200,
+                height: 1920,
+                primary: false,
+            },
+        ];
+        let mut viewer = Tools::open(Bus::default(), None);
+        let toggle = |host: &mut Tools, flag| {
+            host.command(Command::AllowSwitch(flag), 77)
+                .unwrap()
+                .unwrap()
+        };
+        assert!(viewer.command(Command::Display(1), 77).is_err());
+        viewer.receive(toggle(&mut host, true), 77).unwrap();
+        assert_eq!(viewer.state.displays.len(), 2);
+        host.receive(Message::Switch(76, 1), 77).unwrap();
+        assert!(host.take_switch().is_none());
+        let request = viewer.command(Command::Display(1), 77).unwrap().unwrap();
+        host.receive(request, 77).unwrap();
+        assert_eq!(host.switch, Some(1));
+        viewer.receive(toggle(&mut host, false), 77).unwrap();
+        assert!(viewer.state.displays.is_empty());
+        assert!(!viewer.state.allow_switch);
+        assert!(viewer.command(Command::Display(1), 77).is_err());
+        host.receive(Message::Switch(77, 1), 77).unwrap();
+        assert!(host.take_switch().is_none());
+    }
+
+    #[test]
+    fn prompt_failure_does_not_leave_input_frozen() {
+        let bus = Bus::default();
+        let tools = Tools::open(bus.clone(), None);
+        let ep = bus.endpoint(&tools.state.token).unwrap();
+        let rx = tools.messages().clone();
+        let reply = std::thread::spawn(move || {
+            let Command::Pause(ack) = rx.recv().unwrap() else {
+                panic!("expected pause")
+            };
+            ack.send(Err("release failed".into())).unwrap();
+        });
+        assert_eq!(bus.pause(&ep).err().as_deref(), Some("release failed"));
+        reply.join().unwrap();
+        assert!(!bus.paused());
+    }
 
     #[test]
     fn old_dialog_and_late_audio_do_not_survive_a_new_transport() {

@@ -831,6 +831,7 @@ impl Session<'_> {
             },
         );
         status.control_granted = self.control;
+        status.tools_available = self.tools_enabled;
         status.clipboard_granted = self.clipboard.is_some();
         status.clipboard_warning = self.clipboard_warning.into();
     }
@@ -910,6 +911,7 @@ impl Session<'_> {
             }
         }
         if stop.load(Ordering::Acquire) {
+            self.tools = Some(tools);
             return Ok(started_capture);
         }
         // Keep sending the previous approved display until a viable replacement
