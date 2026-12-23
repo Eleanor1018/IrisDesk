@@ -203,6 +203,7 @@ pub mod native {
             }
         }
     }
+    pub fn show_tools(_: &super::AppHandle, _: bool) {}
     pub fn request_attention(_: &super::AppHandle) {}
     pub static SHARING: AtomicBool = AtomicBool::new(false);
     pub struct Sharing;
@@ -311,6 +312,7 @@ pub mod native {
 
     pub enum Feedback {
         Presented,
+        Tools,
         Close,
         Error,
         Input(Action),

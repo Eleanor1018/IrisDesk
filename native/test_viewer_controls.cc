@@ -16,6 +16,7 @@ int main() {
     assert(shortcut(SDL_SCANCODE_I, chord) == Item::Ime);
     assert(shortcut(SDL_SCANCODE_F, chord) == Item::Fullscreen);
     assert(shortcut(SDL_SCANCODE_P, chord) == Item::Scale);
+    assert(shortcut(SDL_SCANCODE_T, chord) == Item::Tools);
     assert(shortcut(SDL_SCANCODE_D, chord) == Item::Disconnect);
     assert(shortcut(SDL_SCANCODE_D, SDL_KMOD_CTRL | SDL_KMOD_ALT) == Item::None);
     assert(shortcut(SDL_SCANCODE_D, chord | SDL_KMOD_GUI) == Item::None);
@@ -32,7 +33,7 @@ int main() {
                 found.insert(layout.hit(x, y, true));
             }
         }
-        for (auto item : {Item::Ime, Item::Fullscreen, Item::Scale, Item::Disconnect}) {
+        for (auto item : {Item::Ime, Item::Fullscreen, Item::Scale, Item::Tools, Item::Disconnect}) {
             assert(found.count(item));
         }
         assert(bar.hit(layout, handle) == Item::Handle);

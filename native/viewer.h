@@ -37,7 +37,8 @@ enum IrisEventKind {
     IRIS_EVENT_BUTTON      = 4, /* a,b normalized; c=1 L / 2 R / 3 M; d=1 down / 0 up. */
     IRIS_EVENT_SCROLL      = 5, /* a,b logical scroll delta (positive right / down). */
     IRIS_EVENT_KEY         = 6, /* a=SDL3 USB HID scancode; b=1 down / 0 up. */
-    IRIS_EVENT_TEXT        = 7  /* text=null-terminated UTF-8 commit payload. */
+    IRIS_EVENT_TEXT        = 7, /* text=null-terminated UTF-8 commit payload. */
+    IRIS_EVENT_TOOLS       = 8  /* Local session controls. Never forward. */
 };
 
 /* Mouse button codes for IRIS_EVENT_BUTTON (IrisEvent::c). */

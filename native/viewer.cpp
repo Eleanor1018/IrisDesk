@@ -605,6 +605,12 @@ void activate_control(IrisViewer& v, Item item, Uint64 now) {
             v.pixelPerfect = !v.pixelPerfect;
             update_window_title(v);
             break;
+        case Item::Tools: {
+            IrisEvent event{};
+            event.kind = IRIS_EVENT_TOOLS;
+            enqueue_event(v, event);
+            break;
+        }
         case Item::Disconnect:
             if (bar.confirmDisconnect(now)) emit_close_once(v);
             break;

@@ -47,6 +47,7 @@ extern "C" {
 
 pub enum Feedback {
     Presented,
+    Tools,
     Close,
     Error,
     Input(Action),
@@ -101,6 +102,10 @@ impl Window {
                 break;
             }
             if !self.ready && e.kind != 1 {
+                continue;
+            }
+            if e.kind == 8 {
+                tx.try_send(Feedback::Tools).ok()?;
                 continue;
             }
             let input = match e.kind {

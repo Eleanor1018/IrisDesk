@@ -176,6 +176,21 @@ pub fn show(app: &AppHandle, focus: bool) {
     }
 }
 
+pub fn show_tools(app: &AppHandle, focus: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        {
+            let service = handle.state::<Controller>();
+            let mut status = service.status.lock().unwrap();
+            if status.phase != Phase::Streaming {
+                return;
+            }
+            status.tools_focus = status.tools_focus.wrapping_add(1);
+        }
+        show(&handle, focus);
+    });
+}
+
 pub fn request_attention(app: &AppHandle) {
     let handle = app.clone();
     let request = app

@@ -505,7 +505,7 @@ impl Session<'_> {
                 }
                 if self.step == Step::Active
                     && self.tools.is_some()
-                    && self.tick_tools(now, stop)?
+                    && self.tick_tools(now, stop, &app)?
                 {
                     last_tick = SystemTime::now();
                 }
@@ -523,8 +523,17 @@ impl Session<'_> {
                     if self.capture.is_some() && sharing.is_none() {
                         sharing = Some(crate::native::sharing(&app, self.control));
                     }
-                    self.upload(now, stop)?
-                } else if !self.present()? {
+                    if self.bus.paused() {
+                        // Do not transmit a host's file picker or reuse its
+                        // pending still image once the modal closes.
+                        if let Some(capture) = &self.capture {
+                            capture.take();
+                        }
+                        self.refresh = None;
+                    } else {
+                        self.upload(now, stop)?
+                    }
+                } else if !self.present(&app)? {
                     return Ok(());
                 }
                 // The host waits for the authenticated request. Sending Alive
@@ -533,7 +542,7 @@ impl Session<'_> {
                     self.transport.send(Message::Alive)?;
                     heartbeat = now + HEARTBEAT;
                 }
-                if self.step == Step::Active && now >= clipboard_at {
+                if self.step == Step::Active && !self.bus.paused() && now >= clipboard_at {
                     self.poll_clipboard()?;
                     clipboard_at = now + Duration::from_millis(450);
                 }
@@ -861,7 +870,12 @@ impl Session<'_> {
         }
         self.input.as_mut().ok_or(UNEXPECTED)?.pause()
     }
-    fn tick_tools(&mut self, now: Instant, stop: &AtomicBool) -> Result<bool, String> {
+    fn tick_tools(
+        &mut self,
+        now: Instant,
+        stop: &AtomicBool,
+        app: &tauri::AppHandle,
+    ) -> Result<bool, String> {
         let mut started_capture = false;
         if self
             .awaiting_screen
@@ -924,7 +938,9 @@ impl Session<'_> {
                 self.switching = Some((next, index, since));
             }
         }
-        tools.tick(&mut self.transport, now)?;
+        if tools.tick(&mut self.transport, now)? {
+            crate::native::show_tools(app, false);
+        }
         self.tools = Some(tools);
         Ok(started_capture)
     }
@@ -979,7 +995,7 @@ impl Session<'_> {
         }
         Ok(())
     }
-    fn present(&mut self) -> Result<bool, String> {
+    fn present(&mut self, app: &tauri::AppHandle) -> Result<bool, String> {
         let Some(view) = &self.view else {
             return Ok(true);
         };
@@ -993,6 +1009,7 @@ impl Session<'_> {
         for e in events.try_iter() {
             match e {
                 Feedback::Close => return Ok(false),
+                Feedback::Tools => crate::native::show_tools(app, true),
                 Feedback::Error => return Err("无法显示远程画面".into()),
                 Feedback::Presented => {
                     self.transport.send(Message::Presented(self.screen))?;

@@ -408,6 +408,10 @@ export function App() {
   const activePublicServer = explicitServer.trim() || status.defaultServer.trim();
   const directoryEnabled = hasStatus && Boolean(status.directory);
   const effectiveIdentity = prefs.identity || directoryEnabled;
+  useEffect(() => {
+    if (status.toolsFocus > 0 && status.phase === 'streaming') setTab('connect');
+  }, [status.toolsFocus, status.phase]);
+
   const isSessionActive = status.phase !== 'idle' && status.phase !== 'error';
   const hasBoundPeer =
     status.peer.trim().length > 0 ||

@@ -4,7 +4,7 @@
 #include <cmath>
 
 namespace iris_toolbar {
-enum class Item { None, Handle, Surface, Ime, Fullscreen, Scale, Disconnect };
+enum class Item { None, Handle, Surface, Ime, Fullscreen, Scale, Tools, Disconnect };
 
 namespace detail {
 constexpr float kPi = 3.14159265358979323846f;
@@ -138,18 +138,18 @@ inline void capsuleLine(SDL_Renderer* r, float x0, float y0, float x1, float y1,
 
 struct Layout {
     float u = 0.0f, px = 0.0f, py = 0.0f, pw = 0.0f, ph = 0.0f, hx = 0.0f, hy = 0.0f, hw = 0.0f, hh = 0.0f,
-          bx[4]{};
+          bx[5]{};
     Layout() = default;
     Layout(int width, int height, float scale) {
         if (width <= 0 || height <= 0) return;
         if (!(scale > 0.0f) || !std::isfinite(scale)) scale = 1.0f;
-        u = std::min(scale, std::min(float(width) / 199.0f, float(height) / 76.0f));
-        pw = 183.0f * u;
+        u = std::min(scale, std::min(float(width) / 241.0f, float(height) / 76.0f));
+        pw = 225.0f * u;
         ph = 48.0f * u;
         px = (float(width) - pw) * 0.5f;
         py = 12.0f * u;
-        const float off[4] = {24.0f, 66.0f, 108.0f, 159.0f};
-        for (int i = 0; i < 4; ++i) bx[i] = px + off[i] * u;
+        const float off[5] = {24.0f, 66.0f, 108.0f, 150.0f, 201.0f};
+        for (int i = 0; i < 5; ++i) bx[i] = px + off[i] * u;
         hw = 58.0f * u;
         hh = 14.0f * u;
         hx = (float(width) - hw) * 0.5f;
@@ -165,8 +165,8 @@ struct Layout {
         const float r = ph * 0.5f, qx = std::clamp(x, px + r, px + pw - r), qy = py + r;
         if ((x - qx) * (x - qx) + (y - qy) * (y - qy) > r * r) return Item::None;
         const float hr2 = (20.5f * u) * (20.5f * u);
-        constexpr Item items[4] = {Item::Ime, Item::Fullscreen, Item::Scale, Item::Disconnect};
-        for (int i = 0; i < 4; ++i)
+        constexpr Item items[5] = {Item::Ime, Item::Fullscreen, Item::Scale, Item::Tools, Item::Disconnect};
+        for (int i = 0; i < 5; ++i)
             if ((x - bx[i]) * (x - bx[i]) + (y - qy) * (y - qy) <= hr2) return items[i];
         return Item::Surface;
     }
@@ -197,14 +197,14 @@ struct Layout {
             fillRRect(r, px, py, pw, ph, pr, {0.07f, 0.08f, 0.11f, 0.84f});
             strokeRRect(r, px + 0.5f, py + 0.5f, pw - 1.0f, ph - 1.0f, std::max(0.0f, pr - 0.5f), 1.0f,
                         {1.0f, 1.0f, 1.0f, 0.16f});
-            fillRRect(r, px + 133.5f * u - dw * 0.5f, cy - dh * 0.5f, dw, dh, dw * 0.5f,
+            fillRRect(r, px + 175.5f * u - dw * 0.5f, cy - dh * 0.5f, dw, dh, dw * 0.5f,
                       {1.0f, 1.0f, 1.0f, 0.15f});
             const SDL_FColor ink{0.92f, 0.94f, 0.98f, 0.96f}, hi{1.0f, 1.0f, 1.0f, 1.0f},
                 acc{0.52f, 0.80f, 1.0f, 1.0f};
-            const bool act[3] = {ime, fullscreen, pixel};
-            constexpr Item its[3] = {Item::Ime, Item::Fullscreen, Item::Scale};
-            SDL_FColor ic[3];
-            for (int i = 0; i < 3; ++i) {
+            const bool act[4] = {ime, fullscreen, pixel, false};
+            constexpr Item its[4] = {Item::Ime, Item::Fullscreen, Item::Scale, Item::Tools};
+            SDL_FColor ic[4];
+            for (int i = 0; i < 4; ++i) {
                 const bool hov = hover == its[i];
                 if (act[i] || hov)
                     fillCircle(r, bx[i], cy, br,
@@ -231,19 +231,23 @@ struct Layout {
                 else
                     strokeRRect(r, tx + 0.8f * u, ty + 0.8f * u, 4.8f * u, 4.8f * u, 0.8f * u, 1.6f * u, ic[2]);
             }
+            for (int c = 0; c < 4; ++c) {
+                const float tx = bx[3] + ((c & 1) ? 1.5f : -7.1f) * u, ty = cy + ((c & 2) ? 1.5f : -7.1f) * u;
+                fillRRect(r, tx, ty, 5.6f * u, 5.6f * u, 1.65f * u, ic[3]);
+            }
             const bool dhov = hover == Item::Disconnect;
             if (confirm) {
-                fillCircle(r, bx[3], cy, br,
+                fillCircle(r, bx[4], cy, br,
                            dhov ? SDL_FColor{0.94f, 0.25f, 0.29f, 1.0f}
                                 : SDL_FColor{0.85f, 0.19f, 0.23f, 0.96f});
-                capsuleLine(r, bx[3] - 5.6f * u, cy + 0.3f * u, bx[3] - 1.5f * u, cy + 4.5f * u, 2.1f * u, hi);
-                capsuleLine(r, bx[3] - 1.5f * u, cy + 4.5f * u, bx[3] + 6.0f * u, cy - 4.3f * u, 2.1f * u, hi);
+                capsuleLine(r, bx[4] - 5.6f * u, cy + 0.3f * u, bx[4] - 1.5f * u, cy + 4.5f * u, 2.1f * u, hi);
+                capsuleLine(r, bx[4] - 1.5f * u, cy + 4.5f * u, bx[4] + 6.0f * u, cy - 4.3f * u, 2.1f * u, hi);
             } else {
-                fillCircle(r, bx[3], cy, br, {0.98f, 0.34f, 0.36f, dhov ? 0.25f : 0.11f});
+                fillCircle(r, bx[4], cy, br, {0.98f, 0.34f, 0.36f, dhov ? 0.25f : 0.11f});
                 const SDL_FColor red =
                     dhov ? SDL_FColor{1.0f, 0.55f, 0.57f, 1.0f} : SDL_FColor{0.98f, 0.42f, 0.45f, 1.0f};
-                strokeArc(r, bx[3], cy + 0.5f * u, 6.7f * u, -kPi * 0.5f + 0.64f, kPi * 1.5f - 0.64f, sw, red);
-                capsuleLine(r, bx[3], cy - 7.6f * u, bx[3], cy - 0.9f * u, sw, red);
+                strokeArc(r, bx[4], cy + 0.5f * u, 6.7f * u, -kPi * 0.5f + 0.64f, kPi * 1.5f - 0.64f, sw, red);
+                capsuleLine(r, bx[4], cy - 7.6f * u, bx[4], cy - 0.9f * u, sw, red);
             }
         }
         SDL_SetRenderDrawColorFloat(r, cr, cg, cb, ca);

@@ -118,6 +118,7 @@ pub struct Tools {
     ids: Vec<u64>,
     switch: Option<u8>,
     publish_at: Instant,
+    notify_after: Instant,
 }
 
 impl Drop for Tools {
@@ -170,6 +171,7 @@ impl Tools {
             ids,
             switch: None,
             publish_at: Instant::now(),
+            notify_after: Instant::now(),
         }
     }
 
@@ -302,7 +304,8 @@ impl Tools {
         self.player.as_mut().unwrap().push(&packet)
     }
 
-    pub fn tick(&mut self, transport: &mut Transport, now: Instant) -> Result<(), String> {
+    pub fn tick(&mut self, transport: &mut Transport, now: Instant) -> Result<bool, String> {
+        let mut notify = false;
         if let (Some(sender), Some(id)) = (&mut self.sender, self.audio_id) {
             match sender.poll() {
                 Ok(Some(packet)) if !transport.wire.congested() => {
@@ -324,7 +327,19 @@ impl Tools {
             }
         }
         if now >= self.publish_at {
+            let previous = self.state.file.as_ref().map(|file| file.id);
             self.state.file = self.files.snapshot();
+            // A peer can offer a file, but cannot repeatedly steal focus.
+            if now >= self.notify_after
+                && self
+                    .state
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.incoming && f.phase == "offered" && Some(f.id) != previous)
+            {
+                notify = true;
+                self.notify_after = now + Duration::from_secs(30);
+            }
             if let Some(ep) = self
                 .bus
                 .current
@@ -337,7 +352,7 @@ impl Tools {
             }
             self.publish_at = now + Duration::from_millis(75);
         }
-        Ok(())
+        Ok(notify)
     }
 }
 
