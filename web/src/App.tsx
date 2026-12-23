@@ -62,6 +62,7 @@ import type {
 } from './api/backend';
 import { AccessConfirmDialog } from './components/AccessConfirmDialog';
 import { ApprovalDialog } from './components/ApprovalDialog';
+import { WakeButton } from './components/WakeButton';
 import { SessionPanel } from './components/SessionPanel';
 import { IrisMark, Segmented, Switch } from './components/UiParts';
 import {
@@ -2213,6 +2214,12 @@ export function App() {
                                         >
                                           连接
                                         </button>
+                                        <WakeButton
+                                          peer={peer}
+                                          peers={status.peers}
+                                          online={online}
+                                          disabled={busy || !canMutateDesktop || isSessionActive}
+                                        />
                                         <button
                                           type="button"
                                           className="icon-btn-sm"

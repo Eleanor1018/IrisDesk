@@ -1,3 +1,4 @@
+import { SessionTools } from './SessionTools';
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
@@ -455,6 +456,8 @@ export function SessionPanel({
           </div>
         </div>
       ) : null}
+
+      {isLiveStreaming ? <SessionTools /> : null}
 
       {showDiagBlock ? (
         <div className="diag-block">
