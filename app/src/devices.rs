@@ -64,6 +64,16 @@ impl Devices {
                  name TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(name) BETWEEN 1 AND 40),
                  endpoint TEXT NOT NULL CHECK (length(endpoint) <= 250)
              ) STRICT;
+             CREATE TABLE IF NOT EXISTS wake_targets (
+                 peer TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
+                 mac TEXT,
+                 helper TEXT REFERENCES peers(id) ON DELETE CASCADE,
+                 allowed TEXT REFERENCES peers(id) ON DELETE SET NULL,
+                 sent INTEGER,
+                 CHECK((mac IS NULL) <> (helper IS NULL)),
+                 CHECK(helper IS NULL OR allowed IS NULL),
+                 CHECK(peer <> helper AND peer <> allowed)
+             ) STRICT;
              CREATE TABLE IF NOT EXISTS peer_activity (
                  sequence INTEGER PRIMARY KEY,
                  peer TEXT NOT NULL UNIQUE REFERENCES peers(id) ON DELETE CASCADE,
@@ -74,7 +84,7 @@ impl Devices {
         Ok(Self(Mutex::new(db)))
     }
 
-    fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
         self.0.lock().map_err(|_| DB_ERROR.to_owned())
     }
 

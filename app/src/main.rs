@@ -4,10 +4,12 @@ mod awake;
 mod desktop;
 mod instance;
 mod tray;
+mod wake_command;
 
 mod calls;
 mod clipboard;
 mod devices;
+mod wake;
 use iris_link::{model, transport};
 mod native;
 mod origin;
@@ -52,6 +54,7 @@ struct Controller {
     configuration: Mutex<()>,
     profile: Mutex<service::Profile>,
     exiting: AtomicBool,
+    wake: wake::Pending,
     status: Shared,
 }
 impl Controller {
@@ -437,6 +440,9 @@ fn main() {
             pin_peer,
             rename_peer,
             forget_peer,
+            wake::load_wake,
+            wake::save_wake,
+            wake_command::wake_peer,
             desktop::desktop_settings,
             desktop::set_desktop_setting,
             calls::set_host_media,

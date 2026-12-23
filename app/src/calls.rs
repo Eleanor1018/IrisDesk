@@ -112,7 +112,7 @@ impl Hub {
             .is_some_and(|reg| Arc::ptr_eq(&reg.generation, &route.generation))
     }
 
-    fn route(&self, peer: &str) -> Result<Route, String> {
+    pub(crate) fn route(&self, peer: &str) -> Result<Route, String> {
         let guard = self.0.lock().unwrap();
         let registration = guard.as_ref().ok_or("请先启用在线目录")?;
         let dir = &registration.directory;
@@ -207,7 +207,7 @@ pub struct Route {
     pub server: String,
     local: String,
     pub peer: String,
-    sender: iris_directory::Sender,
+    pub(crate) sender: iris_directory::Sender,
     generation: Arc<()>,
 }
 
@@ -229,6 +229,14 @@ fn host_options(db: &Devices, peer: &str, server: &str) -> Result<Options, Strin
 
 fn incoming(app: &AppHandle, source: &Arc<()>, peer: &str, letter: Letter) {
     let service = app.state::<Controller>();
+    if matches!(letter.note, Note::Wake(_) | Note::WakeResult(_)) {
+        if let Ok(route) = app.state::<Hub>().route(peer) {
+            if Arc::ptr_eq(source, &route.generation) && letter.round == 0 {
+                crate::wake::receive(&app.state::<Devices>(), &service.wake, &route, letter);
+            }
+        }
+        return;
+    }
     {
         let guard = service.current.lock().unwrap();
         if let Some(r) = guard.as_ref().filter(|r| !r.task.is_finished()) {
@@ -305,7 +313,7 @@ pub struct Inbox {
     pub peer: String,
     id: String,
     tx: Sender<Letter>,
-    sender: iris_directory::Sender,
+    pub(crate) sender: iris_directory::Sender,
     generation: Arc<()>,
 }
 
