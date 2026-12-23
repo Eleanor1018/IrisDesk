@@ -66,11 +66,9 @@ bool compute_nv12_size(int width, int height, size_t* out_y_size, size_t* out_to
     return true;
 }
 
-bool query_physical_display_state(CGDirectDisplayID display_id,
-                                  size_t* out_phys_w,
-                                  size_t* out_phys_h,
-                                  double* out_rotation) {
-    if (display_id == kCGNullDirectDisplay) {
+bool describe_display(CGDirectDisplayID display_id, IrisDisplay& result) {
+    if (!CGDisplayIsActive(display_id) ||
+        CGDisplayMirrorsDisplay(display_id) != kCGNullDirectDisplay) {
         return false;
     }
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id);
@@ -85,9 +83,14 @@ bool query_physical_display_state(CGDirectDisplayID display_id,
         ph > static_cast<size_t>(std::numeric_limits<int>::max())) {
         return false;
     }
-    *out_phys_w = pw;
-    *out_phys_h = ph;
-    *out_rotation = CGDisplayRotation(display_id);
+    const CGRect bounds = CGDisplayBounds(display_id);
+    if (CGRectIsEmpty(bounds) || bounds.size.width < 2 || bounds.size.height < 2) {
+        return false;
+    }
+    // Quartz input uses logical display bounds, independently of Retina scaling.
+    result = {display_id, static_cast<int>(bounds.origin.x), static_cast<int>(bounds.origin.y),
+              static_cast<int>(bounds.size.width), static_cast<int>(bounds.size.height),
+              static_cast<int>(pw), static_cast<int>(ph), CGDisplayIsMain(display_id) ? 1 : 0};
     return true;
 }
 
@@ -157,9 +160,7 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
     FrameCallback frame_cb = nullptr;
     void* user_data = nullptr;
 
-    CGDirectDisplayID display_id = kCGNullDirectDisplay;
-    size_t expected_phys_w = 0;
-    size_t expected_phys_h = 0;
+    IrisDisplay selected{};
     double expected_rotation = 0.0;
 
     int width = 0;
@@ -184,18 +185,13 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
     dispatch_queue_t sample_queue = nil;
 
     bool check_display_unchanged() const {
-        if (CGMainDisplayID() != display_id) {
-            return false;
-        }
-        size_t cur_w = 0;
-        size_t cur_h = 0;
-        double cur_rot = 0.0;
-        if (!query_physical_display_state(display_id, &cur_w, &cur_h, &cur_rot)) {
-            return false;
-        }
-        return cur_w == expected_phys_w &&
-               cur_h == expected_phys_h &&
-               std::fabs(cur_rot - expected_rotation) < 0.01;
+        const auto id = static_cast<CGDirectDisplayID>(selected.id);
+        IrisDisplay now{};
+        return describe_display(id, now) &&
+               now.x == selected.x && now.y == selected.y &&
+               now.width == selected.width && now.height == selected.height &&
+               now.pixel_width == selected.pixel_width && now.pixel_height == selected.pixel_height &&
+               std::fabs(CGDisplayRotation(id) - expected_rotation) < 0.01;
     }
 
     void fail_session() {
@@ -401,11 +397,29 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
 
 extern "C" {
 
-void* iris_capture_start(
-    int fps,
-    void (*frame)(void* user, const unsigned char* nv12, int width, int height),
-    void* user) {
-    if (fps <= 0 || frame == nullptr) {
+int iris_capture_displays(IrisDisplay* output, int capacity) {
+    CGDirectDisplayID ids[32];
+    uint32_t count = 0;
+    if (!output || capacity <= 0 || CGGetActiveDisplayList(32, ids, &count) != kCGErrorSuccess) {
+        return 0;
+    }
+    int used = 0;
+    for (uint32_t i = 0; i < count && used < capacity; ++i) {
+        if (iris_capture_mac::describe_display(ids[i], output[used])) {
+            ++used;
+        }
+    }
+    return used;
+}
+
+void* iris_capture_start(int fps, iris_capture_mac::FrameCallback frame, void* user) {
+    IrisDisplay selected{};
+    return iris_capture_start_on(fps, frame, user, 0, &selected);
+}
+
+void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void* user,
+                            uint64_t requested, IrisDisplay* selected) {
+    if (fps <= 0 || frame == nullptr || !selected || requested > UINT32_MAX) {
         return nullptr;
     }
 
@@ -422,14 +436,14 @@ void* iris_capture_start(
                 return nullptr;
             }
 
-            const CGDirectDisplayID main_display_id = CGMainDisplayID();
-            size_t phys_w = 0;
-            size_t phys_h = 0;
-            double rotation = 0.0;
-            if (!iris_capture_mac::query_physical_display_state(
-                    main_display_id, &phys_w, &phys_h, &rotation)) {
+            const auto display_id = requested ? static_cast<CGDirectDisplayID>(requested)
+                                               : CGMainDisplayID();
+            if (!iris_capture_mac::describe_display(display_id, *selected)) {
                 return nullptr;
             }
+            const size_t phys_w = selected->pixel_width;
+            const size_t phys_h = selected->pixel_height;
+            const double rotation = CGDisplayRotation(display_id);
 
             const int even_w = static_cast<int>(phys_w & ~static_cast<size_t>(1));
             const int even_h = static_cast<int>(phys_h & ~static_cast<size_t>(1));
@@ -459,14 +473,14 @@ void* iris_capture_start(
                 return nullptr;
             }
 
-            SCDisplay* main_display = nil;
+            SCDisplay* sc_display = nil;
             for (SCDisplay* display in shareable_content.displays) {
-                if (display.displayID == main_display_id) {
-                    main_display = display;
+                if (display.displayID == display_id) {
+                    sc_display = display;
                     break;
                 }
             }
-            if (main_display == nil) {
+            if (sc_display == nil) {
                 return nullptr;
             }
 
@@ -480,9 +494,7 @@ void* iris_capture_start(
 
             ctx->frame_cb = frame;
             ctx->user_data = user;
-            ctx->display_id = main_display_id;
-            ctx->expected_phys_w = phys_w;
-            ctx->expected_phys_h = phys_h;
+            ctx->selected = *selected;
             ctx->expected_rotation = rotation;
             ctx->width = even_w;
             ctx->height = even_h;
@@ -502,7 +514,7 @@ void* iris_capture_start(
                 return nullptr;
             }
 
-            SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:main_display
+            SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:sc_display
                                                               excludingWindows:@[]];
             if (filter == nil) {
                 return nullptr;
@@ -525,9 +537,9 @@ void* iris_capture_start(
 
             // If physical display has an odd dimension, crop 1 physical pixel instead of scaling.
             if ((static_cast<size_t>(even_w) != phys_w || static_cast<size_t>(even_h) != phys_h) &&
-                main_display.width > 0 && main_display.height > 0) {
-                const double scale_x = static_cast<double>(phys_w) / static_cast<double>(main_display.width);
-                const double scale_y = static_cast<double>(phys_h) / static_cast<double>(main_display.height);
+                sc_display.width > 0 && sc_display.height > 0) {
+                const double scale_x = static_cast<double>(phys_w) / static_cast<double>(sc_display.width);
+                const double scale_y = static_cast<double>(phys_h) / static_cast<double>(sc_display.height);
                 config.sourceRect = CGRectMake(
                     0.0,
                     0.0,

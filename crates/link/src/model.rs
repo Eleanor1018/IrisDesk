@@ -155,6 +155,8 @@ pub struct Status {
     pub clipboard_warning: String,
     pub reconnecting: bool,
     pub view_only: bool,
+    pub tools_focus: u32,
+    pub tools_available: bool,
     pub approval_id: String,
     #[serde(skip)]
     pub approval_expires: Option<Instant>,

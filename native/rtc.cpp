@@ -148,6 +148,14 @@ int iris_minimums(Peer *p, const char *id, size_t n) {
   return MiniRtcUpdateVideoMinimums(p->rtc, id, n, 0,
                                     MiniRtcVideoQualityFloorHigh);
 }
+int iris_reset_video(Peer *p, const char *id, size_t n) {
+  // MiniRTC invalidates queued encodes synchronously and posts ordered pacer
+  // cleanup before the resume keyframe. Neither audio nor data is paused.
+  const int paused = MiniRtcSetVideoSendPaused(p->rtc, id, n, true);
+  if (paused != 0)
+    return paused;
+  return MiniRtcSetVideoSendPaused(p->rtc, id, n, false);
+}
 int iris_frame(Peer *p, const char *id, size_t n, const char *bytes,
                size_t size, int w, int h) {
   MiniRtcVideoFrame f{};

@@ -4,12 +4,14 @@
 #[cfg(feature = "directory")]
 mod directory;
 mod identity;
+pub mod transfer;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use hmac::{Hmac, Mac};
 pub use identity::{valid_peer_id, DeviceKey, Proof};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::VecDeque;
+pub use transfer::Transfer;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub enum Action {
@@ -29,6 +31,13 @@ pub enum EndReason {
     Stopped,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Monitor {
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Message {
     Request {
@@ -38,6 +47,9 @@ pub enum Message {
         check: u32,
         #[serde(default)]
         report_end: bool,
+        // Negotiated per transport. Older/mobile peers never see new messages.
+        #[serde(default)]
+        desktop_tools: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce: Option<[u8; 32]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +62,9 @@ pub enum Message {
         // Older hosts do not understand Decoded. A viewer must wait for this opt-in.
         #[serde(default)]
         report_size: bool,
+        // Negotiated per transport. Older/mobile peers never see new messages.
+        #[serde(default)]
+        desktop_tools: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<Proof>,
     },
@@ -57,6 +72,17 @@ pub enum Message {
     Decoded(u64, i32, i32),
     Input(u64, Action),
     Clipboard(String),
+    File(Transfer),
+    // Opus frames travel on the lossy lane in the opposite direction to mouse
+    // motion. A fresh generation prevents stale audio after toggling sharing.
+    Sound(Option<u64>),
+    Audio(u64, String),
+    Layout {
+        screen: u64,
+        displays: Vec<Monitor>,
+        selected: u8,
+    },
+    Switch(u64, u8),
     Alive,
     Bye,
     End(EndReason),
@@ -85,6 +111,7 @@ impl Message {
             check,
             report_end: false,
             nonce: None,
+            desktop_tools: false,
             proof: None,
         }
     }
@@ -102,6 +129,7 @@ impl Message {
             clipboard,
             screen,
             report_size: true,
+            desktop_tools: false,
             proof: None,
         }
     }
@@ -145,8 +173,14 @@ impl Wire {
         h.update(body);
         h
     }
+    pub fn congested(&self) -> bool {
+        self.reliable.len() >= 8
+    }
     pub fn enqueue(&mut self, mut message: Message) -> Result<(), String> {
-        let fast = matches!(message, Message::Input(_, Action::Move(..)));
+        let fast = matches!(
+            message,
+            Message::Input(_, Action::Move(..)) | Message::Audio(..)
+        );
         if self.reliable.len() >= 256 {
             return Err("控制通道阻塞，已停止会话".into());
         }
@@ -210,7 +244,11 @@ impl Wire {
             return Err(INVALID.into());
         }
         let msg = serde_json::from_slice(&body[8..]).map_err(|_| INVALID)?;
-        if matches!(msg, Message::Input(_, Action::Move(..))) != fast {
+        if matches!(
+            msg,
+            Message::Input(_, Action::Move(..)) | Message::Audio(..)
+        ) != fast
+        {
             return Err(INVALID.into());
         }
         self.verify_handshake(&msg)?;
@@ -260,6 +298,49 @@ mod tests {
             }
         ));
     }
+    #[test]
+    fn legacy_and_mobile_do_not_negotiate_tools() {
+        let grant: Message =
+            serde_json::from_str(r#"{"Grant":{"control":false,"clipboard":false,"screen":11}}"#)
+                .unwrap();
+        assert!(matches!(
+            grant,
+            Message::Grant {
+                desktop_tools: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Message::request(true, true, 0),
+            Message::Request {
+                desktop_tools: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn audio_coalesces_and_does_not_hold_up_reliable_input() {
+        let mut a = Wire::new(true, [9; 32]);
+        let mut b = Wire::new(false, [9; 32]);
+        a.enqueue(Message::Audio(1, "old".into())).unwrap();
+        a.enqueue(Message::Audio(1, "recent".into())).unwrap();
+        a.enqueue(Message::Alive).unwrap();
+        let mut received = Vec::new();
+        a.flush(|packet, fast| {
+            received.push((b.read(packet, fast)?.unwrap(), fast));
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            received,
+            [
+                (Message::Alive, false),
+                (Message::Audio(1, "recent".into()), true)
+            ]
+        );
+    }
+
     #[test]
     fn rejects_forgery_replay_and_reflection() {
         let mut a = Wire::new(true, [2; 32]);

@@ -64,6 +64,16 @@ fn send(events: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn motion(x: i32, y: i32) -> Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos;
+    // SAFETY: the caller checked that our desktop is active. The DXGI output
+    // rectangle uses physical desktop pixels, including negative origins.
+    if unsafe { SetPhysicalCursorPos(x, y) } == 0 {
+        return Err("Windows 无法移动指针".into());
+    }
+    Ok(())
+}
+
 pub(super) fn key(scan: u16, down: bool) -> Result<()> {
     let mut flags = KEYEVENTF_SCANCODE;
     if scan >> 8 == 0xe0 {

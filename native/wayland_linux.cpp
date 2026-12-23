@@ -222,7 +222,16 @@ public:
   int status() const override { return state_ < 0 ? -1 : 0; }
 
   bool input(const PortalEvent &event) override {
-    return state_ == 1 && !stopping_ && pending_.push(event);
+    if (state_ != 1 || stopping_)
+      return false;
+    // Local-only operation in capture.rs. It is not a valid viewer event.
+    constexpr int pause_input = -1;
+    if (event.kind != pause_input)
+      return pending_.push(event);
+    const auto deadline = Clock::now() + 700ms;
+    auto released = pending_.discard_and_release();
+    return released.wait_until(deadline) == std::future_status::ready &&
+           released.get() && Clock::now() <= deadline && state_ == 1 && !stopping_;
   }
 };
 } // namespace

@@ -97,6 +97,7 @@ inline Item shortcut(SDL_Scancode sc, SDL_Keymod mods) {
         case SDL_SCANCODE_I: return Item::Ime;
         case SDL_SCANCODE_F: return Item::Fullscreen;
         case SDL_SCANCODE_P: return Item::Scale;
+        case SDL_SCANCODE_T: return Item::Tools;
         case SDL_SCANCODE_D: return Item::Disconnect;
         default: return Item::None;
     }

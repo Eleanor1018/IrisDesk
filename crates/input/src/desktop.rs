@@ -1,9 +1,9 @@
 //! Enigo provides the XTEST and Windows pointer backends.
 
 use super::{Control, Device, Event, Result};
+use enigo::{Axis, Button, Direction, Enigo, Mouse, Settings};
 #[cfg(target_os = "linux")]
-use enigo::Keyboard;
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
+use enigo::{Coordinate, Keyboard};
 
 const UNAVAILABLE: &str = "无法访问当前桌面";
 const FAILED: &str = "系统拒绝了输入事件";
@@ -37,6 +37,12 @@ fn root_size() -> Result<(i32, i32)> {
     // Match the captured X11 root. The first available RandR mode may not
     // be active, and need not span all connected displays.
     let (connection, index) = x11rb::connect(None).map_err(|_| UNAVAILABLE)?;
+    // Enigo's XTEST motion uses root=None (the pointer's current root).
+    // Multiple RandR monitors on this root are fine, but on a legacy
+    // multi-root server clicks could reach an entirely unshared screen.
+    if connection.setup().roots.len() != 1 {
+        return Err("此 X11 会话有多个独立根窗口，请使用仅观看模式".into());
+    }
     let screen = connection.setup().roots.get(index).ok_or(UNAVAILABLE)?;
     let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
     if w > 32768 || h > 32768 {
@@ -76,7 +82,11 @@ impl Device for Enigo {
                 },
                 direction(down),
             ),
+            #[cfg(target_os = "linux")]
             Event::Motion(x, y) => self.move_mouse(x, y, Coordinate::Abs),
+            // Enigo 0.6.1 maps absolute positions onto the primary monitor only.
+            #[cfg(windows)]
+            Event::Motion(x, y) => return super::windows::motion(x, y),
             Event::Scroll(x, y) => {
                 for (delta, axis) in [(x, Axis::Horizontal), (y, Axis::Vertical)] {
                     if delta != 0 {

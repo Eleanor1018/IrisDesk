@@ -50,6 +50,9 @@ impl Snapshot {
 pub enum Note {
     Dial,
     Offer(String),
+    // A saved peer ID, never a MAC, destination address or port.
+    Wake(String),
+    WakeResult(bool),
     End,
     Busy,
 }

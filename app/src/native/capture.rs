@@ -1,5 +1,10 @@
 use super::{Frame, Latest};
-use std::{ffi::c_void, ptr::NonNull};
+use std::{
+    collections::hash_map::DefaultHasher,
+    ffi::c_void,
+    hash::{Hash, Hasher},
+    ptr::NonNull,
+};
 
 type Handle = *mut c_void;
 type Sample = unsafe extern "C" fn(Handle, *const u8, i32, i32);
@@ -11,12 +16,94 @@ extern "C" {
         -> Handle;
     #[cfg(target_os = "linux")]
     fn iris_capture_input(ctx: Handle, kind: i32, a: i32, b: i32, c: i32, d: i32) -> i32;
-    fn iris_capture_start(fps: i32, callback: Sample, user: Handle) -> Handle;
+    fn iris_capture_displays(output: *mut NativeDisplay, capacity: i32) -> i32;
+    fn iris_capture_start_on(
+        fps: i32,
+        callback: Sample,
+        user: Handle,
+        display: u64,
+        selected: *mut NativeDisplay,
+    ) -> Handle;
     fn iris_capture_stop(ctx: Handle);
     fn iris_capture_status(ctx: Handle) -> i32;
 }
 
+/// Opaque local identifier. Only expose session-scoped ordinals to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Display {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Hash)]
+struct NativeDisplay {
+    id: u64,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    pixel_width: i32,
+    pixel_height: i32,
+    primary: i32,
+}
+
+impl NativeDisplay {
+    // A platform can recycle a monitor handle after a topology change.
+    // Bind each local choice to its original desktop and pixel geometry.
+    // This process-local lookup key is never an authorization credential.
+    fn key(&self) -> u64 {
+        if self.id == 0 {
+            return 0;
+        }
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish().max(1)
+    }
+
+    fn usable(&self) -> bool {
+        self.id != 0
+            && self.width >= 2
+            && self.height >= 2
+            && Frame::size(self.pixel_width & !1, self.pixel_height & !1).is_some()
+    }
+
+    fn enumerate() -> Vec<Self> {
+        let mut displays = [Self::default(); 32];
+        // SAFETY: enumeration writes at most capacity entries and retains no pointers.
+        let n = unsafe { iris_capture_displays(displays.as_mut_ptr(), displays.len() as i32) };
+        displays.get(..n as usize).unwrap_or_default().to_vec()
+    }
+}
+
+// NV12 crops one trailing pixel on odd-sized displays. The pointer may
+// only reach logical points that overlap the transmitted image.
+fn visible_extent(logical: i32, pixels: i32) -> i32 {
+    let extent = i64::from(logical) * i64::from(pixels & !1);
+    ((extent + i64::from(pixels) - 1) / i64::from(pixels)) as i32
+}
+
+fn display_list(native: &[NativeDisplay]) -> Vec<Display> {
+    let mut list = Vec::new();
+    for d in native {
+        if d.usable() {
+            list.push(Display {
+                id: d.key(),
+                width: d.pixel_width as u32,
+                height: d.pixel_height as u32,
+                primary: d.primary != 0,
+            });
+        }
+    }
+    // Give displays stable session ordinals even when OS enumeration order varies.
+    list.sort_unstable_by_key(|d| (!d.primary, d.id));
+    list
+}
+
 pub struct Capture {
+    selected: NativeDisplay,
     handle: NonNull<c_void>,
     frames: Box<Latest>,
     portal_control: Option<bool>,
@@ -72,29 +159,97 @@ impl Capture {
         false
     }
 
+    pub fn displays() -> Vec<Display> {
+        display_list(&NativeDisplay::enumerate())
+    }
+
+    pub fn display_id(&self) -> u64 {
+        self.selected.key()
+    }
+
+    pub fn configure_input(&self, input: &mut iris_input::Input) -> Result<(), String> {
+        self.check()?;
+        let d = self.selected;
+        if self.portal_control.is_some() || d.id == 0 {
+            return Err("当前共享仅支持系统授权的输入".into());
+        }
+        input.select_display(
+            d.x,
+            d.y,
+            visible_extent(d.width, d.pixel_width),
+            visible_extent(d.height, d.pixel_height),
+        )
+    }
+
     /// None uses the direct backend. Some requests a fresh portal session,
     /// with input devices only when the local user explicitly approved control.
     pub fn start(text: bool, portal_control: Option<bool>) -> Result<Self, String> {
+        Self::start_on(text, portal_control, 0)
+    }
+
+    pub fn start_on(
+        text: bool,
+        portal_control: Option<bool>,
+        display: u64,
+    ) -> Result<Self, String> {
+        if portal_control.is_some() && display != 0 {
+            return Err("请使用系统选择器切换显示器".into());
+        }
         if portal_control.is_some() != Self::portal_required() {
             return Err("桌面环境已变化，请重新授权".into());
         }
+        let requested = if display == 0 {
+            0
+        } else {
+            NativeDisplay::enumerate()
+                .into_iter()
+                .find(|d| d.usable() && d.key() == display)
+                .ok_or("显示器布局已变化，请重新连接")?
+                .id
+        };
         let frames = Box::new(Latest::default());
         let user = std::ptr::from_ref(&*frames).cast_mut().cast();
         let fps = if text { 30 } else { 60 };
+        let mut selected = NativeDisplay::default();
         let handle = unsafe {
             match portal_control {
                 #[cfg(target_os = "linux")]
                 Some(control) => iris_capture_start_wayland(fps, sample, user, control.into()),
                 #[cfg(not(target_os = "linux"))]
                 Some(_) => return Err("当前系统不支持 Wayland".into()),
-                None => iris_capture_start(fps, sample, user),
+                None => iris_capture_start_on(fps, sample, user, requested, &mut selected),
             }
         };
-        Ok(Self {
+        let capture = Self {
             handle: NonNull::new(handle).ok_or("无法采集屏幕，请检查系统权限和桌面状态")?,
+            selected,
             frames,
             portal_control,
-        })
+        };
+        // Recheck after opening. A display could have moved while the OS
+        // initialized capture. Drop the handle and its unpublished frames.
+        if portal_control.is_none()
+            && (!selected.usable() || (display != 0 && capture.display_id() != display))
+        {
+            return Err("显示器布局或尺寸已变化，请重新连接".into());
+        }
+        Ok(capture)
+    }
+
+    /// Called after gating remote input and before showing a local dialog.
+    /// A normal Release only enqueues work and cannot authorize a dialog.
+    #[cfg(target_os = "linux")]
+    pub fn pause_portal_input(&self) -> Result<(), String> {
+        const PAUSE_INPUT: i32 = -1;
+        if self.portal_control != Some(true) {
+            return Err("当前共享未授权远程控制".into());
+        }
+        // SAFETY: the session retains the capture handle for this bounded wait.
+        // Only the local consent path can issue this private control operation.
+        if unsafe { iris_capture_input(self.handle.as_ptr(), PAUSE_INPUT, 0, 0, 0, 0) } != 0 {
+            return Err("无法确认系统已暂停远程输入".into());
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -178,6 +333,48 @@ impl Drop for Capture {
 mod tests {
     use super::dispatch_portal;
     use crate::protocol::Action;
+
+    #[test]
+    fn display_list_reports_pixels_without_exposing_event_coordinates() {
+        use super::{display_list, Display, NativeDisplay};
+        let retina = NativeDisplay {
+            id: 55,
+            x: -1440,
+            width: 1440,
+            height: 900,
+            pixel_width: 2880,
+            pixel_height: 1800,
+            primary: 1,
+            ..Default::default()
+        };
+        let other = NativeDisplay {
+            id: 1,
+            primary: 0,
+            ..retina
+        };
+        let list = display_list(&[other, NativeDisplay::default(), retina]);
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list[0],
+            Display {
+                id: retina.key(),
+                width: 2880,
+                height: 1800,
+                primary: true
+            }
+        );
+        assert_eq!(list[1].id, other.key());
+        let moved = NativeDisplay { x: 0, ..retina };
+        assert_ne!(retina.key(), moved.key());
+        assert_eq!(NativeDisplay::default().key(), 0);
+    }
+
+    #[test]
+    fn pointer_excludes_the_unsent_nv12_edge() {
+        assert_eq!(super::visible_extent(1921, 1921), 1920);
+        assert_eq!(super::visible_extent(1440, 2880), 1440);
+        assert_eq!(super::visible_extent(1440, 2879), 1440);
+    }
 
     #[test]
     fn portal_input_preserves_click_positions_evdev_and_unicode() {

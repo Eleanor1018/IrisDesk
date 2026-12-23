@@ -1,0 +1,459 @@
+.iris-tools,
+.iris-tools *,
+.iris-tools *::before,
+.iris-tools *::after {
+  box-sizing: border-box;
+}
+
+.iris-tools {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--surface-card);
+  border: 1px solid var(--outline-soft);
+  box-shadow: var(--shadow-sm);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.iris-tools-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.iris-tools-icon {
+  flex-shrink: 0;
+  display: block;
+}
+
+.iris-tools-chip,
+.iris-tools-send,
+.iris-tools-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font-family: inherit;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease),
+    color 160ms var(--ease),
+    border-color 160ms var(--ease),
+    opacity 160ms var(--ease);
+}
+
+.iris-tools-chip:focus-visible,
+.iris-tools-send:focus-visible,
+.iris-tools-btn:focus-visible,
+.iris-tools-select:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.iris-tools-chip:disabled,
+.iris-tools-send:disabled,
+.iris-tools-btn:disabled,
+.iris-tools-select:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.iris-tools-chip {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--outline) 60%, transparent);
+  background: var(--surface-low);
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.iris-tools-chip:hover:not(:disabled) {
+  background: var(--surface-high);
+  border-color: var(--outline);
+  color: var(--text);
+}
+
+.iris-tools-chip-active {
+  background: var(--primary-container);
+  border-color: transparent;
+  color: var(--on-primary-container);
+}
+
+.iris-tools-chip-active:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary-container) 92%, var(--on-primary-container));
+  border-color: transparent;
+  color: var(--on-primary-container);
+}
+
+.iris-tools-chip-muted {
+  background: var(--tertiary-container);
+  border-color: transparent;
+  color: var(--on-tertiary-container);
+}
+
+.iris-tools-chip-muted:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tertiary-container) 92%, var(--on-tertiary-container));
+  border-color: transparent;
+  color: var(--on-tertiary-container);
+}
+
+.iris-tools-passive {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 8px;
+  color: var(--text-subtle);
+  font-size: 12.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.iris-tools-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--text-muted);
+}
+
+.iris-tools-select-wrap.iris-tools-is-disabled {
+  color: var(--text-subtle);
+}
+
+.iris-tools-select-lead {
+  position: absolute;
+  left: 11px;
+  pointer-events: none;
+}
+
+.iris-tools-select-trail {
+  position: absolute;
+  right: 10px;
+  pointer-events: none;
+}
+
+.iris-tools-select {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 6px 30px 6px 32px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--outline) 60%, transparent);
+  background: var(--surface-low);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition:
+    background-color 160ms var(--ease),
+    border-color 160ms var(--ease),
+    opacity 160ms var(--ease);
+}
+
+.iris-tools-select:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--outline);
+}
+
+.iris-tools-select option {
+  background: var(--surface);
+  color: var(--text);
+}
+
+.iris-tools-send {
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.iris-tools-send:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--secondary-container) 92%, var(--on-secondary-container));
+}
+
+.iris-tools-file {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-low);
+  border: 1px solid var(--outline-soft);
+}
+
+.iris-tools-file-offered {
+  border-color: color-mix(in srgb, var(--primary) 26%, var(--outline-soft));
+}
+
+.iris-tools-file-complete {
+  border-color: color-mix(in srgb, var(--ok) 28%, var(--outline-soft));
+}
+
+.iris-tools-file-failed {
+  border-color: color-mix(in srgb, var(--error) 30%, var(--outline-soft));
+}
+
+.iris-tools-file-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  min-width: 0;
+}
+
+.iris-tools-file-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 168px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.iris-tools-file-badge {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.iris-tools-file-badge-complete {
+  background: var(--ok-container);
+  color: var(--on-ok-container);
+}
+
+.iris-tools-file-badge-cancelled {
+  background: var(--surface-high);
+  color: var(--text-muted);
+}
+
+.iris-tools-file-badge-failed {
+  background: var(--error-container);
+  color: var(--on-error-container);
+}
+
+.iris-tools-file-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.iris-tools-file-name {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  unicode-bidi: isolate;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.iris-tools-file-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.iris-tools-file-status {
+  font-weight: 500;
+}
+
+.iris-tools-file-status-offered,
+.iris-tools-file-status-transferring {
+  color: var(--primary);
+}
+
+.iris-tools-file-status-complete {
+  color: var(--ok);
+}
+
+.iris-tools-file-status-cancelled {
+  color: var(--text-subtle);
+}
+
+.iris-tools-file-status-failed {
+  color: var(--error);
+}
+
+.iris-tools-file-dot {
+  color: var(--text-subtle);
+}
+
+.iris-tools-file-size {
+  font-variant-numeric: tabular-nums;
+}
+
+.iris-tools-file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.iris-tools-btn {
+  min-height: 32px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  line-height: 1.25;
+}
+
+.iris-tools-btn-primary {
+  background: var(--primary);
+  border: 1px solid transparent;
+  color: var(--on-primary);
+}
+
+.iris-tools-btn-primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+
+.iris-tools-btn-ghost {
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--outline) 70%, transparent);
+  color: var(--text-muted);
+}
+
+.iris-tools-btn-ghost:hover:not(:disabled) {
+  background: var(--surface-high);
+  border-color: var(--outline);
+  color: var(--text);
+}
+
+.iris-tools-progress {
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--surface-high);
+}
+
+.iris-tools-progress-fill {
+  height: 100%;
+  min-width: 0;
+  border-radius: 999px;
+  background: var(--primary);
+  transition: width 180ms var(--ease);
+}
+
+.iris-tools-file-error {
+  margin: 0;
+  min-width: 0;
+  color: var(--error);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.iris-tools-notices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.iris-tools-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 11px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.iris-tools-notice-icon {
+  margin-top: 2px;
+}
+
+.iris-tools-notice-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.iris-tools-notice-warn {
+  background: color-mix(in srgb, var(--warn) 12%, var(--surface-low));
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
+  color: var(--text);
+}
+
+.iris-tools-notice-warn .iris-tools-notice-icon {
+  color: var(--warn);
+}
+
+.iris-tools-notice-error {
+  background: var(--error-container);
+  border: 1px solid color-mix(in srgb, var(--error) 24%, transparent);
+  color: var(--on-error-container);
+}
+
+.iris-tools-notice-error .iris-tools-notice-icon {
+  color: var(--error);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iris-tools-chip,
+  .iris-tools-send,
+  .iris-tools-btn,
+  .iris-tools-select,
+  .iris-tools-progress-fill {
+    transition: none;
+  }
+}

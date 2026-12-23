@@ -84,6 +84,43 @@ void text() {
     assert(!out.dispatch({IRIS_EVENT_TEXT, code, 0, 0, 0}));
 }
 
+void consent_barrier() {
+  PortalQueue queue;
+  Recorder out;
+  assert(!queue.push({-1, 0, 0, 0, 0})); // Never accepted as viewer input.
+  assert(queue.push(ctrl) && queue.push(press));
+  struct CheckedSink {
+    Recorder &out;
+    PortalQueue &queue;
+    std::future<bool> receipt;
+    bool dispatch(PortalEvent e) {
+      // Model a pause arriving while a key is in flight and a click is pending.
+      if (e.kind == IRIS_EVENT_KEY)
+        receipt = queue.discard_and_release();
+      else
+        assert(e.kind == IRIS_EVENT_RELEASE_ALL);
+      assert(receipt.wait_for(0ms) == std::future_status::timeout);
+      return out.dispatch(e);
+    }
+  } sink{out, queue, {}};
+  assert(queue.drain(sink) && queue.drain(sink));
+  assert(sink.receipt.wait_for(0ms) == std::future_status::ready && sink.receipt.get());
+  assert((out.events == std::vector<Recorder::Event>{
+      {IRIS_EVENT_KEY, 29, 1}, {IRIS_EVENT_KEY, 29, 0}}));
+
+  // A late completion cannot satisfy another dialog. Denial propagates
+  // through both the worker result and the waiting session's receipt.
+  auto previous = queue.discard_and_release();
+  assert(queue.drain(out));
+  assert(out.dispatch(press));
+  out.granted = false;
+  auto failed = queue.discard_and_release();
+  assert(previous.get());
+  assert(failed.wait_for(0ms) == std::future_status::timeout);
+  assert(!queue.drain(out));
+  assert(failed.wait_for(0ms) == std::future_status::ready && !failed.get());
+}
+
 void backlog() {
   PortalQueue queue;
   Recorder out;
@@ -106,5 +143,6 @@ int main() {
   permissions();
   pointer_and_focus();
   text();
+  consent_barrier();
   backlog();
 }

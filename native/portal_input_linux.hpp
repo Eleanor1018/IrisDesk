@@ -6,8 +6,11 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace iris::linux_capture {
@@ -55,6 +58,7 @@ class PortalQueue {
   struct Item {
     PortalEvent event;
     Clock::time_point queued;
+    std::unique_ptr<std::promise<bool>> receipt;
   };
   std::mutex mutex_;
   std::deque<Item> queue_;
@@ -71,8 +75,20 @@ public:
       queue_.pop_back();
     if (queue_.size() >= 512)
       return false;
-    queue_.push_back({event, now});
+    queue_.push_back({event, now, nullptr});
     return true;
+  }
+
+  // Called only by the session thread while new remote input is gated.
+  // The worker may already be inside a Notify* call. Its next dispatch must
+  // finish releasing those controls before a local consent dialog can open.
+  std::future<bool> discard_and_release() {
+    auto done = std::make_unique<std::promise<bool>>();
+    auto receipt = done->get_future();
+    std::lock_guard<std::mutex> lock(mutex_);
+    queue_.clear();
+    queue_.push_back({{IRIS_EVENT_RELEASE_ALL, 0, 0, 0, 0}, Clock::now(), std::move(done)});
+    return receipt;
   }
 
   template <class Sink> bool drain(Sink &sink) {
@@ -81,11 +97,14 @@ public:
       std::unique_lock<std::mutex> lock(mutex_);
       if (queue_.empty())
         break;
-      const auto item = queue_.front();
+      auto item = std::move(queue_.front());
       queue_.pop_front();
       lock.unlock();
-      if (Clock::now() - item.queued > std::chrono::seconds(1) ||
-          !sink.dispatch(item.event))
+      const bool ok = Clock::now() - item.queued <= std::chrono::seconds(1) &&
+                      sink.dispatch(item.event);
+      if (item.receipt)
+        item.receipt->set_value(ok);
+      if (!ok)
         return false;
     } while (Clock::now() < end);
     return true;

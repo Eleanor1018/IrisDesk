@@ -51,6 +51,7 @@ interface SessionPanelProps {
   busy: boolean;
   onStop: () => void;
   onCopyError: (msg: string) => void;
+  onTools: () => void;
   onPinPeer: (name: string, peerId: string) => Promise<void>;
 }
 
@@ -60,6 +61,7 @@ export function SessionPanel({
   onStop,
   onCopyError,
   onPinPeer,
+  onTools,
 }: SessionPanelProps) {
   const [revealState, setRevealState] = useState<{ invite: string; shown: boolean }>({
     invite: '',
@@ -157,7 +159,8 @@ export function SessionPanel({
     Boolean(connectTiming) ||
     Boolean(recoveryTiming);
   const showDiagBlock = !isReconnecting && (isStreaming || hasDiagnostics);
-  const showDiag = diagToggle ?? isLiveStreaming;
+  const showDiag = diagToggle ?? false;
+  const toolsAvailable = status.toolsAvailable;
   const collapsedSummary =
     !showDiag && isLiveStreaming
       ? [routeInfo.label, rttText].filter(Boolean).join(' · ')
@@ -296,15 +299,26 @@ export function SessionPanel({
             </div>
           </div>
         </div>
-        <button
-          type="button"
-          className="btn btn-danger session-stop-btn"
-          disabled={busy}
-          onClick={onStop}
-        >
-          <Square size={14} fill="currentColor" />
-          <span>{isStreaming ? '断开连接' : '停止'}</span>
-        </button>
+        <div className="section-head-end">
+          {isLiveStreaming && toolsAvailable ? (
+            <button
+              type="button"
+              className="btn btn-tonal-sm"
+              onClick={() => onTools()}
+            >
+              会话工具
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn-danger session-stop-btn"
+            disabled={busy}
+            onClick={onStop}
+          >
+            <Square size={14} fill="currentColor" />
+            <span>{isStreaming ? '断开连接' : '停止'}</span>
+          </button>
+        </div>
       </div>
 
       {showStatusNote ? (

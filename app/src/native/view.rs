@@ -47,6 +47,7 @@ extern "C" {
 
 pub enum Feedback {
     Presented,
+    Tools,
     Close,
     Error,
     Input(Action),
@@ -83,19 +84,29 @@ impl Window {
     }
     fn pump(&mut self, frame: Option<Frame>, tx: &Sender<Feedback>) -> Option<()> {
         let p = self.ptr.as_ptr();
+        let first = !self.ready && frame.is_some();
         if let Some(f) = frame {
             if unsafe { iris_view_present(p, f.bytes.as_ptr(), f.width, f.height) } != 0 {
                 return None;
-            }
-            if !self.ready {
-                self.ready = true;
-                tx.try_send(Feedback::Presented).ok()?;
             }
         }
         for _ in 0..128 {
             let mut e: Raw = unsafe { std::mem::zeroed() };
             if unsafe { iris_view_poll(p, &mut e) } == 0 {
+                // Never stamp events queued for an old image with a new
+                // screen ID. A full queue defers the ACK to the next frame.
+                if first {
+                    self.ready = true;
+                    tx.try_send(Feedback::Presented).ok()?;
+                }
                 break;
+            }
+            if !self.ready && e.kind != 1 {
+                continue;
+            }
+            if e.kind == 8 {
+                tx.try_send(Feedback::Tools).ok()?;
+                continue;
             }
             let input = match e.kind {
                 1 => {
@@ -127,6 +138,7 @@ pub struct View {
     layout: Arc<Mutex<Layout>>,
     frames: Latest,
     scheduled: Arc<AtomicBool>,
+    reset: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     tx: Sender<Feedback>,
     pub events: Receiver<Feedback>,
@@ -141,10 +153,15 @@ impl View {
             layout: CALL_LAYOUT.with(Arc::clone),
             frames: Latest::default(),
             scheduled: Arc::default(),
+            reset: Arc::default(),
             failed: Arc::default(),
             tx,
             events,
         }
+    }
+    pub fn rearm(&self) {
+        self.frames.take();
+        self.reset.store(true, Ordering::Release);
     }
     pub fn tick(&self, frame: Option<Frame>) -> Result<(), String> {
         if self.failed.load(Ordering::Acquire) {
@@ -157,6 +174,7 @@ impl View {
             return Ok(());
         }
         let layout = self.layout.clone();
+        let reset = self.reset.clone();
         let (frames, tx, busy, failed, id, pixel) = (
             self.frames.clone(),
             self.tx.clone(),
@@ -168,6 +186,7 @@ impl View {
         self.app
             .run_on_main_thread(move || {
                 let ok = WINDOW.with_borrow_mut(|slot| {
+                    let changed = reset.swap(false, Ordering::AcqRel);
                     let next = frames.take();
                     if slot.is_none() {
                         let Some(ref f) = next else { return Some(()) };
@@ -178,6 +197,9 @@ impl View {
                     let window = slot.as_mut()?;
                     if window.owner != id {
                         return None;
+                    }
+                    if changed {
+                        window.ready = false;
                     }
                     window.pump(next, &tx)
                 });

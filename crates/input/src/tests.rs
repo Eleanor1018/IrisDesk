@@ -32,10 +32,49 @@ fn fixture() -> (Input, Rc<RefCell<Trace>>) {
     let input = Input {
         device: Box::new(trace.clone()),
         size: (3840, 2160),
+        origin: (0, 0),
         held: vec![],
         swap_ctrl: false,
     };
     (input, trace)
+}
+
+#[test]
+fn changing_displays_releases_a_drag_and_maps_each_edge_in_global_coordinates() {
+    let (mut input, trace) = fixture();
+    input.button(0, 0, 1, true).unwrap();
+    input.select_display(-1920, -240, 1920, 1080).unwrap();
+    input.motion(0, 0).unwrap();
+    input.motion(u16::MAX, u16::MAX).unwrap();
+    input.select_display(3840, 360, 1080, 1920).unwrap();
+    input.button(u16::MAX, 0, 2, true).unwrap();
+    let trace = trace.borrow();
+    assert_eq!(
+        trace.controls,
+        [
+            (Control::Button(1), true),
+            (Control::Button(1), false),
+            (Control::Button(2), true)
+        ]
+    );
+    assert_eq!(
+        trace.motion,
+        [(0, 0), (-1920, -240), (-1, 839), (4919, 360)]
+    );
+}
+
+#[test]
+fn invalid_display_or_failed_release_preserves_the_old_mapping() {
+    let (mut input, trace) = fixture();
+    input.key(4, true).unwrap();
+    assert!(input.select_display(1, 0, 1, 800).is_err());
+    assert!(input.select_display(i32::MAX, 0, 2, 800).is_err());
+    trace.borrow_mut().fail_next = true;
+    assert!(input.select_display(4000, 0, 1920, 1080).is_err());
+    input.motion(u16::MAX, u16::MAX).unwrap();
+    assert_eq!(trace.borrow().motion, [(3839, 2159)]);
+    drop(input);
+    assert_eq!(trace.borrow().controls.len(), 2);
 }
 
 #[test]
@@ -155,7 +194,7 @@ fn release_failure_does_not_abandon_modifiers_and_drop_retries() {
     input.key(225, true).unwrap();
     input.key(4, true).unwrap();
     trace.borrow_mut().fail_next = true;
-    input.release_all();
+    assert!(input.pause().is_err());
     assert_eq!(input.held, [map_key(4, false).unwrap()]);
     drop(input);
     assert_eq!(trace.borrow().controls.len(), 4);

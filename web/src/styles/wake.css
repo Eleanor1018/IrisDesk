@@ -1,0 +1,546 @@
+.iris-wake-trigger,
+.iris-wake-dialog,
+.iris-wake-dialog * {
+  box-sizing: border-box;
+}
+
+.iris-wake-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  height: 32px;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color 150ms var(--ease),
+    color 150ms var(--ease),
+    border-color 150ms var(--ease),
+    box-shadow 150ms var(--ease),
+    opacity 150ms var(--ease);
+}
+
+.iris-wake-trigger--offline {
+  gap: 5px;
+  padding: 0 12px;
+  border: 1px solid var(--outline-soft);
+  background-color: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.iris-wake-trigger--offline:hover:not(:disabled) {
+  background-color: var(--secondary-container);
+  border-color: var(--outline);
+}
+
+.iris-wake-trigger--offline:active:not(:disabled) {
+  background-color: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.iris-wake-trigger--online {
+  width: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  background-color: transparent;
+  color: var(--text-muted);
+}
+
+.iris-wake-trigger--online:hover:not(:disabled) {
+  background-color: var(--surface-high);
+  color: var(--text);
+}
+
+.iris-wake-trigger--online:active:not(:disabled) {
+  background-color: var(--secondary-container);
+  color: var(--on-secondary-container);
+}
+
+.iris-wake-trigger:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.iris-wake-trigger:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.iris-wake-trigger-label {
+  line-height: 1;
+}
+
+.iris-wake-dialog {
+  width: min(380px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--outline-soft);
+  border-radius: 24px;
+  background-color: var(--surface-low);
+  color: var(--text);
+  box-shadow: var(--shadow-lg);
+  font-family: var(--font-sans);
+  overflow: hidden;
+}
+
+.iris-wake-dialog:not([open]) {
+  display: none;
+}
+
+.iris-wake-dialog[open] {
+  animation: iris-wake-in 180ms var(--ease);
+}
+
+.iris-wake-dialog::backdrop {
+  background-color: rgba(20, 18, 24, 0.44);
+  backdrop-filter: blur(4px);
+}
+
+:root[data-theme='dark'] .iris-wake-dialog::backdrop {
+  background-color: rgba(0, 0, 0, 0.62);
+}
+
+.iris-wake-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: calc(100vh - 34px);
+  padding: 20px 22px 22px;
+  overflow-y: auto;
+}
+
+.iris-wake-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.iris-wake-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.iris-wake-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background-color: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease),
+    color 150ms var(--ease);
+}
+
+.iris-wake-close:hover {
+  background-color: var(--surface-high);
+  color: var(--text);
+}
+
+.iris-wake-close:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.iris-wake-peer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--outline-soft);
+  border-radius: 14px;
+  background-color: var(--surface);
+}
+
+.iris-wake-peer-info {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.iris-wake-peer-label {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-subtle);
+}
+
+.iris-wake-peer-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.iris-wake-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.iris-wake-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background-color: currentColor;
+}
+
+.iris-wake-status--online {
+  background-color: var(--ok-container);
+  color: var(--on-ok-container);
+}
+
+.iris-wake-status--online .iris-wake-status-dot {
+  background-color: var(--ok);
+}
+
+.iris-wake-status--offline {
+  background-color: var(--surface-high);
+  color: var(--text-muted);
+}
+
+.iris-wake-status--offline .iris-wake-status-dot {
+  background-color: var(--text-subtle);
+}
+
+.iris-wake-form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.iris-wake-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 84px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.iris-wake-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.iris-wake-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.iris-wake-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text-muted);
+}
+
+.iris-wake-select-wrap {
+  position: relative;
+}
+
+.iris-wake-select-wrap::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: 14px;
+  width: 7px;
+  height: 7px;
+  border-right: 1.75px solid var(--text-muted);
+  border-bottom: 1.75px solid var(--text-muted);
+  transform: translateY(-65%) rotate(45deg);
+  pointer-events: none;
+}
+
+.iris-wake-control {
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.4;
+  transition:
+    border-color 150ms var(--ease),
+    box-shadow 150ms var(--ease),
+    background-color 150ms var(--ease);
+}
+
+.iris-wake-control:hover:not(:disabled) {
+  border-color: var(--text-muted);
+}
+
+.iris-wake-control:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--outline-soft);
+}
+
+.iris-wake-control:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.iris-wake-control--invalid {
+  border-color: var(--error);
+}
+
+.iris-wake-control--invalid:focus {
+  border-color: var(--error);
+  box-shadow: 0 0 0 3px var(--error-container);
+}
+
+.iris-wake-select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 36px;
+  cursor: pointer;
+}
+
+.iris-wake-select option {
+  background-color: var(--surface-low);
+  color: var(--text);
+}
+
+.iris-wake-input {
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  letter-spacing: 0.02em;
+}
+
+.iris-wake-input::placeholder {
+  color: var(--text-subtle);
+  opacity: 0.85;
+}
+
+.iris-wake-reminder {
+  margin: 0;
+  padding: 11px 13px;
+  border: 1px solid var(--outline-soft);
+  border-radius: 12px;
+  background-color: var(--surface);
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.iris-wake-feedback {
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.iris-wake-feedback--row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.iris-wake-feedback-text {
+  min-width: 0;
+}
+
+.iris-wake-feedback--error {
+  background-color: var(--error-container);
+  color: var(--on-error-container);
+}
+
+.iris-wake-feedback--ok {
+  background-color: var(--ok-container);
+  color: var(--on-ok-container);
+}
+
+.iris-wake-retry {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background-color: transparent;
+  color: inherit;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.iris-wake-retry:hover {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+.iris-wake-retry:focus-visible {
+  outline: 2px solid var(--error);
+  outline-offset: 2px;
+}
+
+.iris-wake-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.iris-wake-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 68px;
+  height: 36px;
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 150ms var(--ease),
+    color 150ms var(--ease),
+    border-color 150ms var(--ease),
+    opacity 150ms var(--ease);
+}
+
+.iris-wake-btn:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.iris-wake-btn:disabled {
+  opacity: 0.44;
+  cursor: not-allowed;
+}
+
+.iris-wake-btn--text {
+  background-color: transparent;
+  color: var(--text-muted);
+}
+
+.iris-wake-btn--text:hover:not(:disabled) {
+  background-color: var(--surface-high);
+  color: var(--text);
+}
+
+.iris-wake-btn--tonal {
+  background-color: var(--secondary-container);
+  color: var(--on-secondary-container);
+}
+
+.iris-wake-btn--tonal:hover:not(:disabled) {
+  background-color: var(--primary-container);
+  color: var(--on-primary-container);
+}
+
+.iris-wake-btn--primary {
+  background-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.iris-wake-btn--primary:hover:not(:disabled) {
+  background-color: var(--primary-hover);
+}
+
+.iris-wake-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--outline);
+  border-top-color: var(--primary);
+  border-radius: 999px;
+  animation: iris-wake-spin 700ms linear infinite;
+}
+
+.iris-wake-spinner--sm {
+  width: 14px;
+  height: 14px;
+  border-color: currentColor;
+  border-top-color: transparent;
+  opacity: 0.9;
+}
+
+@keyframes iris-wake-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes iris-wake-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (max-width: 440px) {
+  .iris-wake-dialog {
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+    border-radius: 20px;
+  }
+
+  .iris-wake-sheet {
+    padding: 18px 18px 20px;
+  }
+
+  .iris-wake-btn {
+    padding: 0 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iris-wake-dialog[open] {
+    animation: none;
+  }
+
+  .iris-wake-trigger,
+  .iris-wake-close,
+  .iris-wake-control,
+  .iris-wake-btn {
+    transition: none;
+  }
+}

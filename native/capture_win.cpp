@@ -7,6 +7,8 @@
 #include <wrl/client.h>
 #include <wtsapi32.h>
 #include <libyuv.h>
+#define IRIS_CAPTURE_API __declspec(dllexport)
+#include "capture.h"
 #include "cursor.hpp"
 
 #include <atomic>
@@ -54,8 +56,33 @@ bool interactive_desktop() {
   return unlocked;
 }
 
-HMONITOR primary_monitor() {
-  return MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+bool describe_display(HMONITOR monitor, IrisDisplay &display) {
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  if (!monitor || !GetMonitorInfoW(monitor, &info))
+    return false;
+  const RECT &rect = info.rcMonitor;
+  const int width = rect.right - rect.left;
+  const int height = rect.bottom - rect.top;
+  if (width < 2 || height < 2)
+    return false;
+  display = {reinterpret_cast<uintptr_t>(monitor), static_cast<int>(rect.left),
+             static_cast<int>(rect.top), width, height, width, height,
+             (info.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0};
+  return true;
+}
+
+struct DisplayList {
+  IrisDisplay *output;
+  int capacity;
+  int used = 0;
+};
+
+BOOL CALLBACK enumerate(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
+  auto &list = *reinterpret_cast<DisplayList *>(data);
+  if (list.used < list.capacity && describe_display(monitor, list.output[list.used]))
+    ++list.used;
+  return TRUE;
 }
 
 // A software cursor is already in the surface. A hardware cursor arrives
@@ -113,6 +140,7 @@ struct Capture {
   ComPtr<ID3D11Texture2D> staging;
   Pointer pointer;
   HMONITOR monitor = nullptr;
+  IrisDisplay selected{};
   libyuv::RotationMode rotation = libyuv::kRotate0;
   std::vector<unsigned char> rotated;
   std::vector<unsigned char> nv12;
@@ -122,7 +150,11 @@ struct Capture {
   std::thread worker;
 
   bool still_authorized() const {
-    return factory->IsCurrent() && primary_monitor() == monitor && interactive_desktop();
+    IrisDisplay current{};
+    return factory->IsCurrent() && describe_display(monitor, current) &&
+        current.x == selected.x && current.y == selected.y &&
+        current.width == selected.width && current.height == selected.height &&
+        interactive_desktop();
   }
 
   bool start_device(IDXGIAdapter1 *adapter, IDXGIOutput *output) {
@@ -145,9 +177,11 @@ struct Capture {
     return true;
   }
 
-  bool open() {
-    monitor = primary_monitor();
-    if (!monitor || !interactive_desktop() ||
+  bool open(uint64_t requested) {
+    monitor = requested ? reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(requested))
+                        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!describe_display(monitor, selected) || (requested && selected.id != requested) ||
+        !interactive_desktop() ||
         FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
       return false;
     for (UINT i = 0;; ++i) {
@@ -205,6 +239,8 @@ struct Capture {
     const bool swap = rotation == libyuv::kRotate90 || rotation == libyuv::kRotate270;
     width = (swap ? h : w) & ~1;
     height = (swap ? w : h) & ~1;
+    if (width != (selected.width & ~1) || height != (selected.height & ~1))
+      return false;
     const auto area = static_cast<size_t>(width) * height;
     nv12.resize(area * 3 / 2);
     if (rotation != libyuv::kRotate0)
@@ -265,13 +301,28 @@ struct Capture {
 };
 } // namespace
 
-extern "C" __declspec(dllexport) void *iris_capture_start(int fps, Callback frame, void *user) {
-  if (!frame || fps < 1 || fps > 144)
+extern "C" int iris_capture_displays(IrisDisplay *output, int capacity) {
+  if (!output || capacity <= 0)
+    return 0;
+  DisplayList list{output, capacity};
+  return EnumDisplayMonitors(nullptr, nullptr, enumerate, reinterpret_cast<LPARAM>(&list))
+      ? list.used : 0;
+}
+
+extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
+  IrisDisplay selected{};
+  return iris_capture_start_on(fps, frame, user, 0, &selected);
+}
+
+extern "C" void *iris_capture_start_on(
+    int fps, Callback frame, void *user, uint64_t requested, IrisDisplay *selected) {
+  if (!frame || fps < 1 || fps > 144 || !selected)
     return nullptr;
   try {
     auto capture = std::make_unique<Capture>();
-    if (!capture->open())
+    if (!capture->open(requested))
       return nullptr;
+    *selected = capture->selected;
     capture->worker = std::thread([self = capture.get(), fps, frame, user] {
       try {
         if (self->run(fps, frame, user))
@@ -287,7 +338,7 @@ extern "C" __declspec(dllexport) void *iris_capture_start(int fps, Callback fram
   }
 }
 
-extern "C" __declspec(dllexport) void iris_capture_stop(void *handle) {
+extern "C" void iris_capture_stop(void *handle) {
   std::unique_ptr<Capture> capture(static_cast<Capture *>(handle));
   if (!capture)
     return;
@@ -295,7 +346,7 @@ extern "C" __declspec(dllexport) void iris_capture_stop(void *handle) {
   capture->worker.join();
 }
 
-extern "C" __declspec(dllexport) int iris_capture_status(void *handle) {
+extern "C" int iris_capture_status(void *handle) {
   return handle ? static_cast<Capture *>(handle)->status.load() : -1;
 }
 #endif

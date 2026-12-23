@@ -360,14 +360,6 @@ select:focus-visible {
   gap: 16px;
 }
 
-.home-mode-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 36px;
-}
-
 .mode-segmented {
   display: inline-flex;
   align-items: center;
@@ -822,7 +814,6 @@ select:focus-visible {
   box-shadow: 0 0 0 10px var(--outline-soft);
 }
 
-.target-pill,
 .meta-pill {
   display: inline-flex;
   align-items: center;
@@ -836,12 +827,6 @@ select:focus-visible {
   max-width: 100%;
 }
 
-.target-pill.is-warn {
-  background: var(--error-container);
-  color: var(--on-error-container);
-}
-
-.target-pill span,
 .meta-pill span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2076,10 +2061,6 @@ select:focus-visible {
   .device-form,
   .diag-grid {
     grid-template-columns: 1fr;
-  }
-
-  .home-mode-bar {
-    flex-wrap: wrap;
   }
 
   .diag-cell.diag-span-2,

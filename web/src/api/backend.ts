@@ -48,6 +48,8 @@ export interface Status {
   clipboardGranted: boolean;
   reconnecting: boolean;
   viewOnly: boolean;
+  toolsFocus: number;
+  toolsAvailable: boolean;
   invite: string;
   inviteRemainingSecs: number;
   clipboardWarning: string;
@@ -106,6 +108,8 @@ export const INITIAL_IDLE_STATUS: Status = {
   clipboardGranted: false,
   reconnecting: false,
   viewOnly: false,
+  toolsFocus: 0,
+  toolsAvailable: false,
   invite: '',
   inviteRemainingSecs: 0,
   clipboardWarning: '',
@@ -305,6 +309,8 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     clipboardGranted: raw.clipboardGranted === true,
     reconnecting: raw.reconnecting === true,
     viewOnly: raw.viewOnly === true,
+    toolsAvailable: raw.toolsAvailable === true,
+    toolsFocus: typeof raw.toolsFocus === 'number' ? raw.toolsFocus : 0,
     invite: typeof raw.invite === 'string' ? raw.invite : '',
     inviteRemainingSecs:
       typeof raw.inviteRemainingSecs === 'number' &&

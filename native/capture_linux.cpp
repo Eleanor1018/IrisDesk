@@ -1,7 +1,7 @@
 #if defined(__linux__) && !defined(__ANDROID__)
-// X11 root capture. XCB exposes GetImage protocol errors to this session
+// X11 RandR monitor capture. XCB exposes GetImage protocol errors to this session
 // without installing process-wide Xlib handlers or exiting on disconnect.
-// Link libxcb, libsystemd (sd-bus), libyuv, libdl and pthread.
+// Link libxcb, libxcb-randr, libsystemd (sd-bus), libyuv, libdl and pthread.
 // XFixes needs the XCB headers at build time. The library is optional.
 #include "capture.h"
 #include "capture_linux.hpp"
@@ -12,10 +12,12 @@
 #include <libyuv.h>
 #include <poll.h>
 #include <systemd/sd-bus.h>
+#include <xcb/randr.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
 #include <xcb/xfixes.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -121,6 +123,8 @@ class X11 final : public Capture {
   std::unique_ptr<xcb_connection_t, decltype(&xcb_disconnect)> connection_{
       nullptr, xcb_disconnect};
   xcb_screen_t root_{};
+  bool randr_ = false;
+  IrisDisplay selected_{};
   int width_ = 0, height_ = 0;
   std::vector<uint8_t> nv12_;
   std::atomic<bool> stopping_{false};
@@ -151,6 +155,60 @@ class X11 final : public Capture {
         break;
     }
     return {nullptr, std::free};
+  }
+
+  // RandR 1.5 maps active logical monitors to rectangles within this root,
+  // including mirrored outputs. Older X servers expose the root as one screen.
+  bool probe_monitors() {
+    auto *c = connection_.get();
+    const auto deadline = Clock::now() + 750ms;
+    xcb_prefetch_extension_data(c, &xcb_randr_id);
+    const auto sync = xcb_get_geometry(c, root_.root);
+    if (xcb_flush(c) <= 0 || !receive<xcb_get_geometry_reply_t>(sync.sequence, deadline))
+      return false;
+    const auto *ext = xcb_get_extension_data(c, &xcb_randr_id);
+    if (!ext)
+      return false;
+    if (!ext->present)
+      return true;
+    auto query = xcb_randr_query_version(c, 1, 5);
+    if (xcb_flush(c) <= 0)
+      return false;
+    auto version = receive<xcb_randr_query_version_reply_t>(query.sequence, deadline);
+    if (!version)
+      return false;
+    randr_ = version->major_version > 1 ||
+             (version->major_version == 1 && version->minor_version >= 5);
+    return true;
+  }
+
+  int monitors(unsigned sequence, Clock::time_point deadline, IrisDisplay *out, int capacity) {
+    if (!randr_) {
+      const int w = root_.width_in_pixels, h = root_.height_in_pixels;
+      out[0] = {UINT64_MAX, 0, 0, w, h, w, h, 1};
+      return 1;
+    }
+    auto reply = receive<xcb_randr_get_monitors_reply_t>(sequence, deadline);
+    if (!reply || reply->nMonitors > 32)
+      return 0;
+
+    int used = 0;
+    size_t remaining = size_t(reply->length) * 4;
+    for (auto it = xcb_randr_get_monitors_monitors_iterator(reply.get());
+         it.rem && used < capacity; xcb_randr_monitor_info_next(&it)) {
+      if (remaining < sizeof(*it.data))
+        return 0;
+      const auto &m = *it.data;
+      const size_t length = sizeof(m) + size_t(m.nOutput) * sizeof(xcb_randr_output_t);
+      if (remaining < length)
+        return 0;
+      remaining -= length;
+      if (!m.name || m.x < 0 || m.y < 0 || m.width < 2 || m.height < 2 ||
+          m.x + m.width > root_.width_in_pixels || m.y + m.height > root_.height_in_pixels)
+        continue;
+      out[used++] = {m.name, m.x, m.y, m.width, m.height, m.width, m.height, m.primary};
+    }
+    return used;
   }
 
   void enable_cursor() {
@@ -187,8 +245,11 @@ class X11 final : public Capture {
     if (!session_.unlocked() || stopping_)
       return false;
     auto *c = connection_.get();
-    auto image = xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, root_.root, 0, 0,
-                               width_, height_, UINT32_MAX);
+    auto image = xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, root_.root,
+                               selected_.x, selected_.y, width_, height_, UINT32_MAX);
+    // Even when root geometry is unchanged an output may have moved. Verify
+    // the selected region in this batch before releasing any pixels.
+    const auto layout = randr_ ? xcb_randr_get_monitors(c, root_.root, 1).sequence : 0;
     // Ask in the same batch as the desktop image. XFixes reports a global
     // cursor, so on multi-root servers also verify it belongs to this root.
     const auto pointer = cursor_ ? cursor_(c).sequence : 0;
@@ -207,6 +268,15 @@ class X11 final : public Capture {
     if (!size || size->width != root_.width_in_pixels ||
         size->height != root_.height_in_pixels || size->depth != root_.root_depth)
       return false;
+    if (randr_) {
+      IrisDisplay current[32];
+      const int count = monitors(layout, deadline, current, 32);
+      if (std::none_of(current, current + count, [this](const IrisDisplay &d) {
+            return d.id == selected_.id && d.x == selected_.x && d.y == selected_.y &&
+                   d.width == selected_.width && d.height == selected_.height;
+          }))
+        return false;
+    }
     auto *bgra = xcb_get_image_data(pixels.get());
     if (pointer) {
       auto shape = receive<xcb_xfixes_get_cursor_image_reply_t>(pointer, deadline);
@@ -222,7 +292,7 @@ class X11 final : public Capture {
         const cursor::Shape sprite{cursor::Format::Premultiplied, shape->width, shape->height,
                                    shape->width * 4u, data, size_t(shape->length) * 4};
         sprite.draw(bgra, width_, height_, width_ * 4,
-                    shape->x - shape->xhot, shape->y - shape->yhot);
+                    shape->x - shape->xhot - selected_.x, shape->y - shape->yhot - selected_.y);
       }
     }
     auto *y = nv12_.data();
@@ -255,25 +325,46 @@ class X11 final : public Capture {
   }
 
 public:
-  bool start(int fps, Callback frame, void *user) {
+  int list(IrisDisplay *out, int capacity) {
     const char *display = std::getenv("DISPLAY");
     if (!display || display[0] != ':' || !session_.open("x11", display))
-      return false;
+      return 0;
 
     int index = 0;
     connection_.reset(xcb_connect(display, &index));
     auto *c = connection_.get();
     if (!c || xcb_connection_has_error(c) || index < 0)
-      return false;
+      return 0;
     const auto *setup = xcb_get_setup(c);
     auto screens = xcb_setup_roots_iterator(setup);
     while (screens.rem && index-- > 0)
       xcb_screen_next(&screens);
     if (!screens.rem || !compatible(setup, screens.data))
-      return false;
+      return 0;
     root_ = *screens.data;
-    width_ = root_.width_in_pixels & ~1;
-    height_ = root_.height_in_pixels & ~1;
+    if (!probe_monitors())
+      return 0;
+    const auto layout = randr_ ? xcb_randr_get_monitors(c, root_.root, 1).sequence : 0;
+    if (randr_ && xcb_flush(c) <= 0)
+      return 0;
+    return monitors(layout, Clock::now() + 750ms, out, capacity);
+  }
+
+  bool start(int fps, Callback frame, void *user, uint64_t requested, IrisDisplay &selected) {
+    IrisDisplay displays[32];
+    const int count = list(displays, 32);
+    for (int i = 0; i < count; ++i) {
+      const auto &d = displays[i];
+      if (requested && d.id != requested)
+        continue;
+      if (!selected_.id || d.primary)
+        selected_ = d;
+    }
+    if (!selected_.id)
+      return false;
+    selected = selected_;
+    width_ = selected_.width & ~1;
+    height_ = selected_.height & ~1;
     if (width_ < 2 || height_ < 2 || width_ > 16384 || height_ > 16384 ||
         width_ * height_ > 40000000)
       return false;
@@ -326,14 +417,30 @@ extern "C" int iris_capture_input(void *handle, int kind, int a, int b, int c, i
   }
 }
 
-extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
+extern "C" int iris_capture_displays(IrisDisplay *output, int capacity) {
   try {
-    if (!frame || fps < 1 || fps > 144)
+    if (iris_capture_view_only() || !output || capacity <= 0)
+      return 0;
+    return X11().list(output, capacity);
+  } catch (...) {
+    return 0;
+  }
+}
+
+extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
+  if (iris_capture_view_only())
+    return iris_capture_start_wayland(fps, frame, user, 0);
+  IrisDisplay selected{};
+  return iris_capture_start_on(fps, frame, user, 0, &selected);
+}
+
+extern "C" void *iris_capture_start_on(int fps, Callback frame, void *user,
+                                        uint64_t requested, IrisDisplay *selected) {
+  try {
+    if (!frame || fps < 1 || fps > 144 || !selected || iris_capture_view_only())
       return nullptr;
-    if (iris_capture_view_only())
-      return iris_capture_start_wayland(fps, frame, user, 0);
     auto capture = std::make_unique<X11>();
-    if (!capture->start(fps, frame, user))
+    if (!capture->start(fps, frame, user, requested, *selected))
       return nullptr;
     return static_cast<Capture *>(capture.release());
   } catch (...) {
