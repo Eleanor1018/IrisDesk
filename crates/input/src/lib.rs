@@ -166,6 +166,16 @@ impl Input {
         self.send(Event::Scroll(x.clamp(-32, 32), y.clamp(-32, 32)))
     }
 
+    /// A local confirmation must not inherit an injected key or drag.
+    pub fn pause(&mut self) -> Result<()> {
+        self.release_all();
+        if self.held.is_empty() {
+            Ok(())
+        } else {
+            Err("未能释放全部按键，请重试".into())
+        }
+    }
+
     /// Release in reverse order, trying every control even after a failure.
     /// Failed releases remain tracked for another attempt on drop.
     pub fn release_all(&mut self) {

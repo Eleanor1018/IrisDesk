@@ -194,7 +194,7 @@ fn release_failure_does_not_abandon_modifiers_and_drop_retries() {
     input.key(225, true).unwrap();
     input.key(4, true).unwrap();
     trace.borrow_mut().fail_next = true;
-    input.release_all();
+    assert!(input.pause().is_err());
     assert_eq!(input.held, [map_key(4, false).unwrap()]);
     drop(input);
     assert_eq!(trace.borrow().controls.len(), 4);
