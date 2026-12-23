@@ -283,7 +283,7 @@ export function SessionPanel({
                   {effectiveClipboardGranted ? (
                     <span className="meta-pill is-accent">
                       <Clipboard size={13} />
-                      <span>剪贴板同步</span>
+                      <span>跨设备同步剪贴板</span>
                     </span>
                   ) : null}
                 </>

@@ -185,7 +185,6 @@ export function App() {
 
   const [viewerInvite, setViewerInvite] = useState('');
   const [viewerInviteShown, setViewerInviteShown] = useState(false);
-  const [viewerClipboard, setViewerClipboard] = useState(false);
   const [selectedPeerId, setSelectedPeerId] = useState('');
   const [startingShare, setStartingShare] = useState(false);
   const [copiedShareInvite, setCopiedShareInvite] = useState('');
@@ -545,13 +544,12 @@ export function App() {
         hardware: prefs.hardware,
         relay: Boolean(server) && prefs.relay,
         pixelPerfect: prefs.pixelPerfect,
-        clipboard: viewerClipboard,
+        clipboard: prefs.clipboard,
         identity: effectiveIdentity,
         expectedPeer,
       });
       setViewerInvite('');
       setViewerInviteShown(false);
-      setViewerClipboard(false);
       await refreshStatus(false);
     } catch (err) {
       setActionError(formatBackendError(err, invite));
@@ -1204,7 +1202,7 @@ export function App() {
       }
       await dialPeer({
         peerId: freshPeer.id,
-        clipboard: viewerClipboard,
+        clipboard: prefs.clipboard,
         quality: prefs.quality,
         hardware: prefs.hardware,
         relay: prefs.relay,
@@ -1213,7 +1211,6 @@ export function App() {
       if (!mountedRef.current) return;
       setViewerInvite('');
       setViewerInviteShown(false);
-      setViewerClipboard(false);
       setTab('connect');
       await refreshStatus(false);
     } catch (err) {
@@ -1779,39 +1776,18 @@ export function App() {
                           </div>
                         </div>
 
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: 12,
-                            }}
-                          >
-                            <span className="setting-label" style={{ fontSize: 13 }}>
-                              同步剪贴板
-                            </span>
-                            <Switch
-                              checked={viewerClipboard}
-                              disabled={busy || leftCardDisabled}
-                              ariaLabel="同步剪贴板"
-                              onChange={setViewerClipboard}
-                            />
-                          </div>
-
-                          <button
-                            type="submit"
-                            className="btn btn-filled btn-block"
-                            disabled={
-                              !canMutateDesktop ||
-                              leftCardDisabled ||
-                              !viewerInvite.trim() ||
-                              selectedPeerMissing
-                            }
-                          >
-                            连接
-                          </button>
-                        </div>
+                        <button
+                          type="submit"
+                          className="btn btn-filled btn-block"
+                          disabled={
+                            !canMutateDesktop ||
+                            leftCardDisabled ||
+                            !viewerInvite.trim() ||
+                            selectedPeerMissing
+                          }
+                        >
+                          连接
+                        </button>
                       </div>
 
                       {recentPeers.length > 0 ? (
@@ -2578,6 +2554,14 @@ export function App() {
                       checked={prefs.pixelPerfect}
                       ariaLabel="像素对齐"
                       onChange={(pixelPerfect) => updatePrefs({ pixelPerfect })}
+                    />
+                  </div>
+                  <div className="setting-row">
+                    <span className="setting-label">跨设备同步剪贴板</span>
+                    <Switch
+                      checked={prefs.clipboard}
+                      ariaLabel="跨设备同步剪贴板"
+                      onChange={(clipboard) => updatePrefs({ clipboard })}
                     />
                   </div>
                   <div className="setting-row">
