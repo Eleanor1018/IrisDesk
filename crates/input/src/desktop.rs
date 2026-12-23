@@ -37,6 +37,12 @@ fn root_size() -> Result<(i32, i32)> {
     // Match the captured X11 root. The first available RandR mode may not
     // be active, and need not span all connected displays.
     let (connection, index) = x11rb::connect(None).map_err(|_| UNAVAILABLE)?;
+    // Enigo's XTEST motion uses root=None (the pointer's current root).
+    // Multiple RandR monitors on this root are fine, but on a legacy
+    // multi-root server clicks could reach an entirely unshared screen.
+    if connection.setup().roots.len() != 1 {
+        return Err("此 X11 会话有多个独立根窗口，请使用仅观看模式".into());
+    }
     let screen = connection.setup().roots.get(index).ok_or(UNAVAILABLE)?;
     let (w, h) = (screen.width_in_pixels, screen.height_in_pixels);
     if w > 32768 || h > 32768 {
