@@ -1,5 +1,8 @@
 // Build with audio.cpp (without the OS tap), libopus and SDL3. Only silence
 // is passed through Opus. No microphone, system tap or real playback device.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "audio.h"
 #include "audio.hpp"
 #include <SDL3/SDL.h>
@@ -20,9 +23,10 @@ std::unique_ptr<Source> Source::open() {
 }
 
 int main() {
-    assert(SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
+    if (!SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE)) return 1;
     iris_audio_init();
-    assert(std::strcmp(SDL_GetCurrentAudioDriver(), "dummy") == 0);
+    const char* driver = SDL_GetCurrentAudioDriver();
+    if (!driver || std::strcmp(driver, "dummy") != 0) return 1;
     auto* sender = iris_audio_sender();
     auto* player = iris_audio_player();
     assert(sender && player);
