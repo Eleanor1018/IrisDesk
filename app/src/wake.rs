@@ -19,9 +19,9 @@ const WAIT: &str = "请稍后再唤醒这台设备";
 #[derive(Default, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
-    mac: String,
-    helper: String,
-    allow_from: String,
+    pub mac: String,
+    pub helper: String,
+    pub allow_from: String,
 }
 
 fn parse_mac(value: &str) -> Result<[u8; 6], String> {
@@ -199,7 +199,15 @@ pub fn receive(db: &Devices, pending: &Pending, route: &Route, letter: Letter) {
 }
 
 #[tauri::command]
-pub fn load_wake(peer_id: String, devices: State<Devices>) -> Result<Config, String> {
+pub fn load_wake(
+    peer_id: String,
+    devices: State<Devices>,
+    service: State<Controller>,
+) -> Result<Config, String> {
+    let running = service.current.lock().unwrap();
+    if running.as_ref().is_some_and(|r| !r.task.is_finished()) {
+        return Err("请先结束会话再查看唤醒设置".into());
+    }
     devices.wake_config(&peer_id)
 }
 
@@ -265,6 +273,37 @@ mod tests {
         assert_eq!(&buf[..6], &[255; 6]);
         assert_eq!(buf[6..102], mac.repeat(16));
     }
+    #[test]
+    fn directory_changes_revoke_wake_grants_without_losing_local_addresses() {
+        let db = Devices::open(std::path::Path::new(":memory:")).unwrap();
+        let target = "a".repeat(64);
+        let helper = "b".repeat(64);
+        db.pin(&target, "target", "").unwrap();
+        db.pin(&helper, "helper", "").unwrap();
+        let old = "wss://old.example.org:443";
+        db.set_directory(old).unwrap();
+        let set = || {
+            db.store_wake(
+                &target,
+                Config {
+                    mac: "02:11:22:33:44:55".into(),
+                    allow_from: helper.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        set();
+        db.rebind_profile(&db.directory().unwrap(), "wss://new.example.org:443")
+            .unwrap();
+        assert!(db.wake_config(&target).unwrap().allow_from.is_empty());
+        set();
+        db.set_directory("").unwrap();
+        let c = db.wake_config(&target).unwrap();
+        assert!(c.allow_from.is_empty());
+        assert_eq!(c.mac, "02:11:22:33:44:55");
+    }
+
     #[test]
     fn relay_requires_a_saved_target_and_an_explicit_non_forwardable_grant() {
         let db = Devices::open(std::path::Path::new(":memory:")).unwrap();

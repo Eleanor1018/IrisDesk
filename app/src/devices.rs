@@ -255,7 +255,7 @@ impl Devices {
         let tx = connection.transaction().map_err(|_| DB_ERROR)?;
         // Moving to a different service must not silently carry over unattended grants.
         if tx.execute("INSERT INTO directory(slot,server) VALUES(1,?1) ON CONFLICT(slot) DO UPDATE SET server=excluded.server WHERE directory.server<>excluded.server",[address]).map_err(|_|DB_ERROR)? > 0 {
-            tx.execute("DELETE FROM direct_access",[]).map_err(|_|DB_ERROR)?;
+            tx.execute_batch("DELETE FROM direct_access; UPDATE wake_targets SET allowed=NULL;").map_err(|_|DB_ERROR)?;
         }
         tx.commit().map_err(|_| DB_ERROR.into())
     }
@@ -276,7 +276,7 @@ impl Devices {
             .map_err(|_| DB_ERROR)?
             != 0;
         if bound {
-            tx.execute("DELETE FROM direct_access", [])
+            tx.execute_batch("DELETE FROM direct_access; UPDATE wake_targets SET allowed=NULL;")
                 .map_err(|_| DB_ERROR)?;
         }
         tx.execute("UPDATE peers SET endpoint=?2 WHERE endpoint=?1", [old, new])
