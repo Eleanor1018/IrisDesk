@@ -14,6 +14,7 @@ export interface WakeButtonProps {
   peer: WakePeer;
   peers: Array<WakePeer>;
   online: boolean;
+  initiallyOpen: boolean;
   disabled: boolean;
 }
 
@@ -102,13 +103,14 @@ export function WakeButton({
   peer,
   peers,
   online,
+  initiallyOpen,
   disabled,
 }: WakeButtonProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const sessionRef = useRef(0);
   const backdropPressRef = useRef(false);
 
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initiallyOpen && !disabled);
   const [reloadToken, setReloadToken] = useState(0);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -383,17 +385,15 @@ export function WakeButton({
     <>
       <button
         type="button"
-        className={`iris-wake-trigger ${
-          online ? 'iris-wake-trigger--online' : 'iris-wake-trigger--offline'
-        }`}
+        className="iris-wake-trigger iris-wake-trigger--offline"
         disabled={disabled}
-        title={online ? '唤醒设置' : `唤醒 ${peer.name}`}
-        aria-label={online ? '唤醒设置' : undefined}
+        title="唤醒设置"
+        aria-label={`${peer.name} 唤醒设置`}
         aria-haspopup="dialog"
         onClick={openDialog}
       >
         <Power size={15} strokeWidth={2} aria-hidden="true" />
-        {!online && <span className="iris-wake-trigger-label">唤醒</span>}
+        <span className="iris-wake-trigger-label">唤醒设置</span>
       </button>
 
       <dialog
