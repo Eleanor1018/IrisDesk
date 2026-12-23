@@ -39,6 +39,7 @@ extern "C" {
     ) -> i32;
     fn iris_signal(p: Handle, msg: *const u8, n: usize) -> i32;
     fn iris_send(p: Handle, id: *const u8, n: usize, msg: *const u8, len: usize, fast: i32) -> i32;
+    fn iris_reset_video(p: Handle, id: *const u8, n: usize) -> i32;
     fn iris_frame(
         p: Handle,
         id: *const u8,
@@ -298,6 +299,12 @@ impl Peer {
         check(rc)?;
         Ok(true)
     }
+    /// Call between dropping the old source's refresh and submitting the new
+    /// display. A failed resume may leave video paused, so end the session on
+    /// error. Already transmitted frames still need a receiver-side barrier.
+    pub fn reset_video(&self, id: &str) -> Result<(), String> {
+        check(unsafe { iris_reset_video(self.raw(), id.as_ptr(), id.len()) })
+    }
     pub fn frame(&self, id: &str, f: &Frame) -> Result<(), String> {
         check(unsafe {
             iris_frame(
@@ -316,6 +323,14 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reset_video_rejects_missing_peer() {
+        let peer = Peer::new("", false, false, true, false).unwrap();
+        assert!(peer.reset_video("").is_err());
+        assert!(peer.reset_video("absent").is_err());
+        assert!(peer.healthy());
+    }
+
     #[test]
     fn create_destroy_without_connecting() {
         for i in 0..100 {

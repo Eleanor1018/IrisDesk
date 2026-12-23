@@ -291,8 +291,16 @@ mod tests {
         let start = Instant::now();
         let mut next = start;
         let mut sent = false;
+        let mut switched = false;
         let mut decoded = false;
-        let frame = stripes();
+        let landscape = stripes();
+        let mut pixels = vec![128; 384 * 640 * 3 / 2];
+        pixels[..384 * 640].fill(112);
+        let portrait = Frame {
+            width: 384,
+            height: 640,
+            bytes: pixels.into(),
+        };
         while start.elapsed() < Duration::from_secs(20) {
             pump(&viewer, &host, true, &mut v)?;
             pump(&host, &viewer, false, &mut h)?;
@@ -305,23 +313,27 @@ mod tests {
                 if !v.cursor {
                     host.send("viewer", b"motion", true)?;
                 }
-                host.frame("viewer", &frame)?;
+                host.frame("viewer", if switched { &portrait } else { &landscape })?;
             }
             if let Some(received) = viewer.take() {
-                check_stripes(&received);
-                if !decoded {
-                    eprintln!(
-                        "decoded {}x{} H.264 stripes in {:?}",
-                        received.width,
-                        received.height,
-                        start.elapsed()
-                    );
+                if !switched {
+                    check_stripes(&received);
+                    host.reset_video("viewer")?;
+                    switched = true;
+                } else if received.height > received.width {
+                    // Previously transmitted landscape packets can still arrive.
+                    // Match the synthetic second monitor after adaptive scaling.
+                    let (w, h) = (received.width as usize, received.height as usize);
+                    for i in 0..4 {
+                        let y = received.bytes[h / 2 * w + w * (2 * i + 1) / 8];
+                        assert!(y.abs_diff(112) < 20, "portrait sample {i}: Y={y}");
+                    }
+                    decoded = true;
                 }
-                decoded = true;
             }
             if h.secure && v.secure && h.reliable && v.cursor && decoded {
                 eprintln!(
-                    "P2P + SRTP, control and cursor verified in {:?}",
+                    "P2P + SRTP, display switch, control and cursor verified in {:?}",
                     start.elapsed()
                 );
                 return Ok(());
@@ -329,7 +341,7 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         Err(format!(
-            "MiniRTC timeout: host={h:?} viewer={v:?} decoded={decoded}"
+            "MiniRTC timeout: host={h:?} viewer={v:?} switched={switched} decoded={decoded}"
         ))
     }
 }

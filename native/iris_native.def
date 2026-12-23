@@ -8,6 +8,7 @@ EXPORTS
     iris_join
     iris_signal
     iris_minimums
+    iris_reset_video
     iris_frame
     iris_send
     iris_audio_init
