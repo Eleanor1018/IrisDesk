@@ -49,7 +49,12 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
     shutil.copy(HERE / "first_share.rs", src)
-    shutil.copy(app / "service.rs", src)
+    for name in ("service.rs", "tools.rs", "transfer.rs"):
+        shutil.copy(app / name, src)
+    wake = (app / "wake.rs").read_text().replace("#[tauri::command]", "")
+    # Even a regression in relay authorization cannot send a LAN broadcast.
+    wake = replace_once(wake.split("#[cfg(test)]")[0], "MagicPacket::new(&mac)", "crate::mock::capture_wake(mac)")
+    (src / "wake.rs").write_text(wake)
     for file in ("session.rs", "calls.rs", "devices.rs"):
         body = (app / file).read_text().replace("#[tauri::command]", "")
         if force_both and file == "calls.rs":

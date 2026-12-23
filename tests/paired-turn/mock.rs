@@ -154,12 +154,55 @@ impl Input {
     pub fn scroll(&mut self, x: i32, y: i32) -> Result<(), String> {
         self.record(Action::Wheel(x, y))
     }
+    pub fn pause(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     pub fn release_all(&mut self) {
         self.record(Action::Release).unwrap();
     }
 }
 
+pub static WAKE: Mutex<Vec<[u8; 6]>> = Mutex::new(Vec::new());
+pub struct SimulatedBroadcast;
+pub fn capture_wake(mac: [u8; 6]) -> SimulatedBroadcast {
+    WAKE.lock().unwrap().push(mac);
+    SimulatedBroadcast
+}
+impl SimulatedBroadcast {
+    pub fn send(&self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
 pub mod native {
+    pub mod audio {
+        use super::super::*;
+        pub static PLAYED: AtomicUsize = AtomicUsize::new(0);
+        pub struct Sender(std::time::Instant);
+        impl Sender {
+            pub fn new() -> Result<Self, String> {
+                Ok(Self(std::time::Instant::now()))
+            }
+            pub fn poll(&mut self) -> Result<Option<Vec<u8>>, String> {
+                if self.0.elapsed().as_millis() < 20 {
+                    return Ok(None);
+                }
+                self.0 = std::time::Instant::now();
+                Ok(Some(vec![0; 160]))
+            }
+        }
+        pub struct Player;
+        impl Player {
+            pub fn new() -> Result<Self, String> {
+                Ok(Self)
+            }
+            pub fn push(&mut self, packet: &[u8]) -> Result<(), String> {
+                assert_eq!(packet, &[0; 160]);
+                PLAYED.fetch_add(1, SeqCst);
+                Ok(())
+            }
+        }
+    }
     pub fn request_attention(_: &super::AppHandle) {}
     pub static SHARING: AtomicBool = AtomicBool::new(false);
     pub struct Sharing;
@@ -178,13 +221,52 @@ pub mod native {
     pub use iris_link::native::Frame;
     use std::{cell::Cell, time::Instant};
 
-    pub struct Capture(Instant, Cell<Option<u64>>);
+    pub struct Display {
+        pub id: u64,
+        pub width: u32,
+        pub height: u32,
+        pub primary: bool,
+    }
+    pub static SECOND: AtomicBool = AtomicBool::new(false);
+    pub struct Capture(Instant, Cell<Option<u64>>, u64);
     impl Capture {
+        pub fn displays() -> Vec<Display> {
+            vec![
+                Display {
+                    id: 1,
+                    width: 960,
+                    height: 540,
+                    primary: true,
+                },
+                Display {
+                    id: 2,
+                    width: 640,
+                    height: 480,
+                    primary: false,
+                },
+            ]
+        }
+        pub fn display_id(&self) -> u64 {
+            self.2
+        }
+        pub fn configure_input(&self, _: &mut Input) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn start_on(_: bool, portal: Option<bool>, id: u64) -> Result<Self, String> {
+            assert_eq!(id, 2);
+            assert!(portal.is_none());
+            assert_eq!(CAPTURES.fetch_add(1, SeqCst), 1);
+            Ok(Self(Instant::now(), Cell::new(None), id))
+        }
         pub fn request_permission() -> Result<Option<Receiver<bool>>, String> {
             Ok(None)
         }
         pub fn portal_required() -> bool {
             false
+        }
+        #[cfg(target_os = "linux")]
+        pub fn pause_portal_input(&self) -> Result<(), String> {
+            unreachable!()
         }
         #[cfg(target_os = "linux")]
         pub fn portal_input(&self, _: Action, _: bool) -> Result<(), String> {
@@ -197,7 +279,7 @@ pub mod native {
             if SLOW_START.swap(false, SeqCst) {
                 std::thread::sleep(std::time::Duration::from_millis(2150));
             }
-            Ok(Self(Instant::now(), Cell::new(None)))
+            Ok(Self(Instant::now(), Cell::new(None), 1))
         }
         pub fn check(&self) -> Result<(), String> {
             Ok(())
@@ -207,7 +289,7 @@ pub mod native {
             if self.1.replace(Some(tick)) == Some(tick) {
                 return None;
             }
-            let (w, h) = (960, 540);
+            let (w, h) = if self.2 == 1 { (960, 540) } else { (640, 480) };
             let mut pixels = vec![128u8; w * h * 3 / 2];
             pixels[..w * h].fill(218);
             let x = (tick as usize * 9) % (w - 192);
@@ -247,13 +329,23 @@ pub mod native {
                 shown: Cell::new(false),
             }
         }
+        pub fn rearm(&self) {
+            self.shown.set(false);
+        }
         pub fn tick(&self, frame: Option<Frame>) -> Result<(), String> {
             let Some(frame) = frame else { return Ok(()) };
             if HOLD_PRESENTATION.load(SeqCst) {
                 HELD_FRAMES.fetch_add(1, SeqCst);
                 return Ok(());
             }
+            if frame.width * 3 == frame.height * 4 {
+                SECOND.store(true, SeqCst);
+            }
             if !self.shown.replace(true) {
+                if PRESENTED.load(SeqCst) == 1 && STARTS.load(SeqCst) == 1 {
+                    self.tx.send(Feedback::Presented).unwrap();
+                    return Ok(());
+                }
                 let luma = &frame.bytes[..(frame.width * frame.height) as usize];
                 assert!(luma.iter().any(|&y| y < 90) && luma.iter().any(|&y| y > 180));
                 println!("decoded {} × {}", frame.width, frame.height);

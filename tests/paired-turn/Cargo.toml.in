@@ -17,3 +17,5 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 tempfile = "3"
+wake-on-lan = "0.2"
+base64 = "0.22"

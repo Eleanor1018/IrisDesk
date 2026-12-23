@@ -56,6 +56,93 @@ fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
     assert_eq!(remote.snapshot().message, "对方已结束会话");
 }
 
+fn tools_roundtrip(host: &AppHandle, viewer: &AppHandle, root: &Path) -> Result<(), String> {
+    use tools::Command;
+    let h = &host.state::<Controller>().tools;
+    let v = &viewer.state::<Controller>().tools;
+    let host_tools = h.endpoint(&h.snapshot().unwrap().token)?;
+    let viewer_tools = v.endpoint(&v.snapshot().unwrap().token)?;
+    host_tools.send(Command::Audio(true))?;
+    host_tools.send(Command::AllowSwitch(true))?;
+    wait("authenticated audio packets", host, viewer, |_, _| {
+        mock::native::audio::PLAYED.load(SeqCst) >= 3
+    });
+    viewer_tools.send(Command::Display(1))?;
+    wait("viewer-selected second display", host, viewer, |_, _| {
+        mock::native::SECOND.load(SeqCst)
+    });
+    host_tools.send(Command::Audio(false))?;
+    host_tools.send(Command::AllowSwitch(false))?;
+    for (i, (source, dest)) in [(v, h), (h, v)].into_iter().enumerate() {
+        let path = root.join(format!("文件-{i}.bin"));
+        let out = root.join(format!("saved-{i}.bin"));
+        let content = (0..177_107).map(|j| (j % 251) as u8).collect::<Vec<_>>();
+        std::fs::write(&path, &content).unwrap();
+        source
+            .endpoint(&source.snapshot().unwrap().token)?
+            .send(Command::Send(path))?;
+        wait("file offered", host, viewer, |_, _| {
+            dest.snapshot()
+                .unwrap()
+                .file
+                .is_some_and(|f| f.incoming && f.phase == "offered")
+        });
+        assert!(!out.exists());
+        let state = dest.snapshot().unwrap();
+        dest.endpoint(&state.token)?
+            .send(Command::Accept(state.file.unwrap().id, out.clone()))?;
+        wait("file saved", host, viewer, |_, _| {
+            [dest, source].iter().all(|ep| {
+                ep.snapshot()
+                    .unwrap()
+                    .file
+                    .is_some_and(|f| f.phase == "complete")
+            })
+        });
+        assert_eq!(std::fs::read(out).unwrap(), content);
+    }
+    println!("desktop tools: audio packets, screen switch, bidirectional file saves passed");
+    Ok(())
+}
+fn relay_roundtrip(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
+    let target = "11".repeat(32);
+    for device in [host, viewer] {
+        device.state::<Devices>().pin(&target, "Fixture", "")?;
+    }
+    let setup = |app: &AppHandle, config| {
+        wake::save_wake(
+            target.clone(),
+            config,
+            app.state::<Devices>(),
+            app.state::<Controller>(),
+        )
+    };
+    setup(
+        viewer,
+        wake::Config {
+            helper: host.id(),
+            ..Default::default()
+        },
+    )?;
+    assert!(wake::wake(viewer, target.clone()).is_err());
+    assert!(mock::WAKE.lock().unwrap().is_empty());
+    setup(
+        host,
+        wake::Config {
+            mac: "02:00:11:22:33:44".into(),
+            allow_from: viewer.id(),
+            ..Default::default()
+        },
+    )?;
+    wake::wake(viewer, target.clone())?;
+    assert_eq!(*mock::WAKE.lock().unwrap(), vec![[2, 0, 17, 34, 51, 68]]);
+    for device in [host, viewer] {
+        device.state::<Devices>().forget_peer(&target)?;
+    }
+    println!("desktop tools: unauthorized relay rejected, paired helper acknowledged simulated broadcast");
+    Ok(())
+}
+
 pub fn run(server: &str, path: &str) -> Result<(), String> {
     assert!(path.starts_with("/fixture-"));
     let url = format!("{server}{path}");
@@ -126,7 +213,9 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
                 && RECEIVED.lock().unwrap().len() == probe().len()
         },
     );
+    tools_roundtrip(&host, &viewer, root.path())?;
     end(&host, &viewer, Role::Viewer);
+    relay_roundtrip(&host, &viewer)?;
     calls::dial_peer(
         viewer.clone(),
         hid.clone(),
