@@ -1,9 +1,9 @@
 //! Enigo provides the XTEST and Windows pointer backends.
 
 use super::{Control, Device, Event, Result};
+use enigo::{Axis, Button, Direction, Enigo, Mouse, Settings};
 #[cfg(target_os = "linux")]
-use enigo::Keyboard;
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Mouse, Settings};
+use enigo::{Coordinate, Keyboard};
 
 const UNAVAILABLE: &str = "无法访问当前桌面";
 const FAILED: &str = "系统拒绝了输入事件";
@@ -76,7 +76,11 @@ impl Device for Enigo {
                 },
                 direction(down),
             ),
+            #[cfg(target_os = "linux")]
             Event::Motion(x, y) => self.move_mouse(x, y, Coordinate::Abs),
+            // Enigo 0.6.1 maps absolute positions onto the primary monitor only.
+            #[cfg(windows)]
+            Event::Motion(x, y) => return super::windows::motion(x, y),
             Event::Scroll(x, y) => {
                 for (delta, axis) in [(x, Axis::Horizontal), (y, Axis::Vertical)] {
                     if delta != 0 {

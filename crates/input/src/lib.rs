@@ -47,6 +47,7 @@ trait Device {
 pub struct Input {
     device: Box<dyn Device>,
     size: (i32, i32),
+    origin: (i32, i32),
     held: Vec<Control>,
     swap_ctrl: bool,
 }
@@ -65,6 +66,7 @@ impl Input {
         Ok(Self {
             device: Box::new(device),
             size,
+            origin: (0, 0),
             held: Vec::new(),
             swap_ctrl: false,
         })
@@ -110,10 +112,33 @@ impl Input {
         self.send(Event::Text(text))
     }
 
+    /// Bind the normalized pointer to a captured display's desktop rectangle.
+    /// Coordinates come from the local capture backend, never from the peer.
+    /// Release any drag on the old display before changing its coordinate space.
+    pub fn select_display(&mut self, x: i32, y: i32, width: i32, height: i32) -> Result<()> {
+        if width < 2
+            || height < 2
+            || x.checked_add(width - 1).is_none()
+            || y.checked_add(height - 1).is_none()
+        {
+            return Err("显示器坐标无效".into());
+        }
+        self.release_all();
+        if !self.held.is_empty() {
+            return Err("无法释放上一块屏幕的按键".into());
+        }
+        self.origin = (x, y);
+        self.size = (width, height);
+        Ok(())
+    }
+
     /// Both ends of the normalized range map to visible pixels / logical points.
     pub fn motion(&mut self, x: u16, y: u16) -> Result<()> {
         let (w, h) = self.size;
-        self.send(Event::Motion(scale(x, w), scale(y, h)))
+        self.send(Event::Motion(
+            self.origin.0 + scale(x, w),
+            self.origin.1 + scale(y, h),
+        ))
     }
 
     /// 1 left, 2 right, 3 middle. A reliable click carries its own position.
