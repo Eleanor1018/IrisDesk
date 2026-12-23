@@ -89,7 +89,9 @@ void* iris_capture_start_wayland(
 
 /* Serial with stop. Returns 0 if queued; -1 on rejection. Delivery errors
  * invalidate the capture. Uses viewer.h event kinds 2..7, except KEY takes
- * (Linux evdev keycode, down) and TEXT takes a single Unicode scalar in a. */
+ * (Linux evdev keycode, down) and TEXT takes a single Unicode scalar in a.
+ * Private kind -1 discards pending input and waits at most 700 ms for the
+ * portal worker to release held controls before a local consent dialog. */
 int iris_capture_input(void* handle, int kind, int a, int b, int c, int d);
 #endif
 

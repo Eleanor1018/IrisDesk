@@ -236,6 +236,22 @@ impl Capture {
         Ok(capture)
     }
 
+    /// Called after gating remote input and before showing a local dialog.
+    /// A normal Release only enqueues work and cannot authorize a dialog.
+    #[cfg(target_os = "linux")]
+    pub fn pause_portal_input(&self) -> Result<(), String> {
+        const PAUSE_INPUT: i32 = -1;
+        if self.portal_control != Some(true) {
+            return Err("当前共享未授权远程控制".into());
+        }
+        // SAFETY: the session retains the capture handle for this bounded wait.
+        // Only the local consent path can issue this private control operation.
+        if unsafe { iris_capture_input(self.handle.as_ptr(), PAUSE_INPUT, 0, 0, 0, 0) } != 0 {
+            return Err("无法确认系统已暂停远程输入".into());
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     pub fn portal_input(
         &self,
