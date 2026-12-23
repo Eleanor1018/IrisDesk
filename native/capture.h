@@ -1,6 +1,8 @@
 #ifndef IRIS_DESK_CAPTURE_H
 #define IRIS_DESK_CAPTURE_H
 
+#include <stdint.h>
+
 /*
  * IrisDesk native cross-platform host screen capture module (C++17 / C ABI).
  *
@@ -15,7 +17,7 @@
  *     buffer in BT.601 video range (Y plane: width * height bytes, immediately
  *     followed by interleaved UV plane: width * (height / 2) bytes), valid for
  *     the duration of the callback.
- *   - Output dimensions are the physical even-rounded size of the main monitor.
+ *   - Output dimensions are the physical even-rounded size of the selected monitor.
  *   - No audio is captured. No silent recovery is attempted across display
  *     changes, permission loss, or secure desktop transitions; status becomes
  *     -1 so the host can tear down and restart cleanly.
@@ -27,7 +29,7 @@
  *   Windows (C++17, MSVC / clang-cl / MinGW-w64):
  *     d3d11.lib dxgi.lib user32.lib yuv.lib (upstream libyuv 2025.8.14)
  *   Linux (C++17, X11):
- *     -lxcb -lsystemd -lyuv -lpthread (upstream libyuv 2025.8.14)
+ *     -lxcb -lxcb-randr -lsystemd -lyuv -lpthread (upstream libyuv 2025.8.14)
  *
  * Upstream references:
  *   - Apple ScreenCaptureKit (SCStream, SCShareableContent, macOS 14+)
@@ -40,14 +42,37 @@
 extern "C" {
 #endif
 
-void* iris_capture_start(
+#ifndef IRIS_CAPTURE_API
+#define IRIS_CAPTURE_API
+#endif
+
+/* IDs are opaque and local to this desktop. Event bounds are global logical
+ * points on macOS and physical desktop pixels on Windows/X11. */
+typedef struct IrisDisplay {
+    uint64_t id;
+    int x, y, width, height;
+    int pixel_width, pixel_height;
+    int primary;
+} IrisDisplay;
+
+/* Returns the number written, or zero on failure or portal-only desktops. */
+IRIS_CAPTURE_API int iris_capture_displays(IrisDisplay* output, int capacity);
+
+/* Zero selects the default display. A missing explicit ID always fails.
+ * The selected rectangle is taken from the capture actually opened. */
+IRIS_CAPTURE_API void* iris_capture_start_on(
+    int fps,
+    void (*frame)(void* user, const unsigned char* nv12, int width, int height),
+    void* user, uint64_t display, IrisDisplay* selected);
+
+IRIS_CAPTURE_API void* iris_capture_start(
     int fps,
     void (*frame)(void* user, const unsigned char* nv12, int width, int height),
     void* user);
 
-void iris_capture_stop(void* handle);
+IRIS_CAPTURE_API void iris_capture_stop(void* handle);
 
-int iris_capture_status(void* handle); // 0 healthy/starting, -1 error or lost permission/secure desktop.
+IRIS_CAPTURE_API int iris_capture_status(void* handle); // 0 healthy/starting, -1 error or lost permission/secure desktop.
 
 #if defined(__linux__) && !defined(__ANDROID__)
 /* Legacy probe: nonzero means this desktop requires the Wayland portal.
