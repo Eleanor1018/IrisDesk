@@ -104,71 +104,140 @@ struct SessionView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                inputBridge.discard()
-                session.stop()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "xmark").font(.caption.weight(.bold))
-                    Text("断开").font(.subheadline.weight(.semibold))
-                }
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
-                .padding(.horizontal, 12)
-                .frame(minHeight: 34)
-                .background(Color.red.opacity(0.22))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("断开连接")
-
-            TouchModeMenu(canControl: session.canControl, trackpad: $trackpad)
-
-            Spacer(minLength: 4)
-
-            if zoomScale > 1.01 {
-                Button {
-                    zoomResetToken &+= 1
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.right.and.arrow.up.left").font(.caption2.weight(.semibold))
-                        Text(String(format: "%.1f×", zoomScale)).font(.caption.weight(.semibold)).monospacedDigit()
-                    }
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 34)
-                    .background(Color.white.opacity(0.12))
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重置缩放")
-                .accessibilityValue(String(format: "%.1f倍", zoomScale))
-            }
-
-            Button {
-                if showInputBar { inputBridge.discard() }
-                showInputBar.toggle()
-            } label: {
-                Image(systemName: showInputBar ? "keyboard.chevron.compact.down" : "keyboard")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 40, height: 34)
-                    .background(showInputBar && session.canControl ? IrisPalette.accent : Color.white.opacity(0.12))
-                    .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(!session.canControl)
-            .opacity(session.canControl ? 1 : 0.35)
-            .accessibilityLabel(showInputBar ? "隐藏输入栏" : "显示输入栏")
+        ViewThatFits(in: .horizontal) {
+            topBarRow(compact: false)
+            topBarRow(compact: true)
+            stackedTopBar
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 1)
         .background(Color(white: 0.08))
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.white.opacity(0.09)).frame(height: 0.5)
         }
+    }
+
+    private func topBarRow(compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 10) {
+            disconnectButton(compact: compact)
+            TouchModeMenu(canControl: session.canControl, trackpad: $trackpad)
+                .frame(minHeight: 44)
+            Spacer(minLength: compact ? 0 : 4)
+            trailingControls(compact: compact)
+        }
+    }
+
+    private var stackedTopBar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                disconnectButton(compact: true)
+                Spacer(minLength: 4)
+                trailingControls(compact: true)
+            }
+            TouchModeMenu(canControl: session.canControl, trackpad: $trackpad)
+                .frame(minHeight: 44)
+        }
+    }
+
+    @ViewBuilder
+    private func trailingControls(compact: Bool) -> some View {
+        if zoomScale > 1.01 {
+            zoomResetButton(compact: compact)
+        }
+        inputBarButton
+    }
+
+    private func disconnectButton(compact: Bool) -> some View {
+        Button {
+            inputBridge.discard()
+            session.stop()
+        } label: {
+            topBarPill(
+                background: Color.red.opacity(0.22),
+                horizontalPadding: compact ? 8 : 12,
+                minWidth: compact ? 40 : nil
+            ) {
+                HStack(spacing: 5) {
+                    Image(systemName: "xmark")
+                        .font(compact ? .subheadline.weight(.bold) : .caption.weight(.bold))
+                    if !compact {
+                        Text("断开")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("断开连接")
+        .accessibilityHint("结束当前远程会话")
+    }
+
+    private func zoomResetButton(compact: Bool) -> some View {
+        Button {
+            zoomResetToken &+= 1
+        } label: {
+            topBarPill(
+                background: Color.white.opacity(0.12),
+                horizontalPadding: compact ? 8 : 10,
+                minWidth: compact ? 40 : nil
+            ) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(compact ? .caption.weight(.semibold) : .caption2.weight(.semibold))
+                    if !compact {
+                        Text(String(format: "%.1f×", zoomScale))
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                    }
+                }
+                .foregroundStyle(Color.white)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("重置缩放")
+        .accessibilityValue(String(format: "%.1f倍", zoomScale))
+        .accessibilityHint("恢复画面原始大小")
+    }
+
+    private var inputBarButton: some View {
+        Button {
+            if showInputBar { inputBridge.discard() }
+            showInputBar.toggle()
+        } label: {
+            topBarPill(
+                background: showInputBar && session.canControl ? IrisPalette.accent : Color.white.opacity(0.12),
+                horizontalPadding: 8,
+                minWidth: 40
+            ) {
+                Image(systemName: showInputBar ? "keyboard.chevron.compact.down" : "keyboard")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.white)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!session.canControl)
+        .opacity(session.canControl ? 1 : 0.35)
+        .accessibilityLabel(showInputBar ? "隐藏输入栏" : "显示输入栏")
+        .accessibilityHint(session.canControl ? "切换键盘输入栏" : "仅观看模式下不可用")
+    }
+
+    private func topBarPill<Content: View>(
+        background: Color,
+        horizontalPadding: CGFloat,
+        minWidth: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, 6)
+            .frame(minWidth: minWidth, minHeight: 34)
+            .background(background)
+            .clipShape(Capsule())
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
     }
 
     private var inputBar: some View {
