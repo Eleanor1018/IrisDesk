@@ -152,8 +152,13 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
                 self?.cancelActiveInput(notifySession: true)
             }
 
+            surface.onVideoResize = { [weak self] in
+                self?.cancelActiveInput(notifySession: true)
+            }
             cursor.isHidden = true
-            surface.addSubview(cursor)
+            // A sibling of the zoomed layer stays at screen scale and can
+            // flip its arrow at the visible edges of a panned viewport.
+            scrollView.addSubview(cursor)
             single.addTarget(self, action: #selector(handleContact))
             single.delegate = self
             wheel.addTarget(self, action: #selector(handleScroll))
@@ -208,6 +213,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
         func tearDown() {
             NotificationCenter.default.removeObserver(self)
             cancelActiveInput(notifySession: true)
+            surface?.onVideoResize = nil
             scrollView?.onViewportResize = nil
             scrollView?.onDetach = nil
             scrollView?.delegate = nil
@@ -222,9 +228,8 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
                 return
             }
             let rect = surface.contentRect
-            cursor.update(at: CGPoint(x: rect.minX + point.x * rect.width,
-                                      y: rect.minY + point.y * rect.height),
-                          zoom: scrollView.zoomScale)
+            let local = CGPoint(x: rect.minX + point.x * rect.width, y: rect.minY + point.y * rect.height)
+            cursor.update(at: surface.convert(local, to: scrollView), zoom: 1)
             cursor.isHidden = false
         }
 

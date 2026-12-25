@@ -4,7 +4,12 @@ import QuartzCore
 @MainActor final class VideoSurface: UIView {
     override class var layerClass: AnyClass { CAMetalLayer.self }
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
-    var videoSize: CGSize = .zero
+    var onVideoResize: (() -> Void)?
+    var videoSize: CGSize = .zero {
+        didSet {
+            if oldValue != .zero && oldValue != videoSize { onVideoResize?() }
+        }
+    }
 
     var contentRect: CGRect {
         let size = bounds.size

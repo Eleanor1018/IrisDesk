@@ -71,7 +71,8 @@ enum Control {
 // The layer and touch recognizers share one aspect-fitted desktop rectangle.
 enum VideoGeometry {
     static func point(_ location: CGPoint, in rect: CGRect, clamp: Bool) -> CGPoint? {
-        guard rect.width > 1, rect.height > 1, location.x.isFinite, location.y.isFinite else { return nil }
+        guard rect.width > 1, rect.height > 1, rect.width.isFinite, rect.height.isFinite,
+              rect.minX.isFinite, rect.minY.isFinite, location.x.isFinite, location.y.isFinite else { return nil }
         let u = (location.x - rect.minX) / rect.width
         let v = (location.y - rect.minY) / rect.height
         if !clamp && (!(0...1).contains(u) || !(0...1).contains(v)) { return nil }
