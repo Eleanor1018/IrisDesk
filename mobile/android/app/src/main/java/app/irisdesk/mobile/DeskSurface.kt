@@ -19,6 +19,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,6 +42,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -67,8 +70,9 @@ internal class DeskViewportState {
         val oldZoom = zoom
         val newZoom = (oldZoom * zoomFactor).coerceIn(1f, 5f)
         val applied = newZoom / oldZoom
-        val dx = centroid.x - viewW / 2f
-        val dy = centroid.y - viewH / 2f
+        // Zoom around the old centroid, then apply its translation exactly once.
+        val dx = centroid.x - panDelta.x - viewW / 2f
+        val dy = centroid.y - panDelta.y - viewH / 2f
         val nextX = panX * applied + dx * (1f - applied) + panDelta.x
         val nextY = panY * applied + dy * (1f - applied) + panDelta.y
         zoom = newZoom
@@ -100,7 +104,7 @@ internal class DeskViewportState {
     }
 }
 
-private data class VideoGeometry(
+internal data class VideoGeometry(
     val viewW: Float,
     val viewH: Float,
     val baseW: Float,
@@ -109,7 +113,7 @@ private data class VideoGeometry(
     fun toRemote(pos: Offset, viewport: DeskViewportState, clamp: Boolean): Pair<Int, Int>? {
         val scaledW = baseW * viewport.zoom
         val scaledH = baseH * viewport.zoom
-        if (scaledW <= 0f || scaledH <= 0f) return null
+        if (scaledW <= 0f || scaledH <= 0f || !pos.x.isFinite() || !pos.y.isFinite()) return null
         val left = viewW / 2f + viewport.panX - scaledW / 2f
         val top = viewH / 2f + viewport.panY - scaledH / 2f
         val u = (pos.x - left) / scaledW
@@ -168,6 +172,83 @@ private enum class TwoFingerMode {
     REMOTE_WHEEL,
 }
 
+/** Locks one gesture to a local transform or a remote scroll, never both. */
+internal class TwoFingerGesture(
+    private val first: Offset,
+    private val second: Offset,
+    private val geometry: VideoGeometry,
+    private val viewport: DeskViewportState,
+    private val slop: Float,
+    private val scrollStep: Float,
+    canControl: Boolean,
+    private val move: (Int, Int) -> Unit,
+    private val wheel: (Int, Int) -> Unit,
+) {
+    private var centroid = (first + second) / 2f
+    private var span = (first - second).getDistance()
+    private var residual = Offset.Zero
+    private var mode =
+        if (
+            canControl &&
+                viewport.zoom <= 1.01f &&
+                geometry.toRemote(first, viewport, clamp = false) != null &&
+                geometry.toRemote(second, viewport, clamp = false) != null
+        )
+            TwoFingerMode.UNDECIDED
+        else TwoFingerMode.PINCH_PAN
+
+    fun update(a: Offset, b: Offset) {
+        val nextCentroid = (a + b) / 2f
+        val nextSpan = (a - b).getDistance()
+        val pan = nextCentroid - centroid
+        if (mode == TwoFingerMode.UNDECIDED) {
+            val stretch = abs(nextSpan - span)
+            val travel = pan.getDistance()
+            if (stretch < slop * 0.75f && travel < slop) return
+            val d0 = a - first
+            val d1 = b - second
+            val l0 = d0.getDistance()
+            val l1 = d1.getDistance()
+            val parallel =
+                l0 > slop * 0.4f && l1 > slop * 0.4f && d0.x * d1.x + d0.y * d1.y > 0.5f * l0 * l1
+            if (parallel && stretch < travel * 0.45f) {
+                mode = TwoFingerMode.REMOTE_WHEEL
+                geometry.toRemote(centroid, viewport, clamp = false)?.let {
+                    move(it.first, it.second)
+                }
+            } else {
+                mode = TwoFingerMode.PINCH_PAN
+            }
+        }
+
+        if (mode == TwoFingerMode.PINCH_PAN) {
+            val factor = if (span > 1f && nextSpan > 1f) nextSpan / span else 1f
+            viewport.applyTransform(
+                factor,
+                pan,
+                nextCentroid,
+                geometry.viewW,
+                geometry.viewH,
+                geometry.baseW,
+                geometry.baseH,
+            )
+        } else {
+            residual -= pan
+            val x = (residual.x / scrollStep).toInt()
+            val y = (residual.y / scrollStep).toInt()
+            if (x != 0 || y != 0) {
+                residual -= Offset(x * scrollStep, y * scrollStep)
+                wheel(x, y)
+            }
+        }
+        centroid = nextCentroid
+        span = nextSpan
+    }
+}
+
+internal fun DeskState.allowsTouch(windowFocused: Boolean, lifecycle: Lifecycle.State) =
+    phase == Phase.STREAMING && control && windowFocused && lifecycle == Lifecycle.State.RESUMED
+
 @Composable
 internal fun DeskSurface(
     state: DeskState,
@@ -175,15 +256,16 @@ internal fun DeskSurface(
     viewport: DeskViewportState,
     modifier: Modifier = Modifier,
 ) {
-    val canControl = state.phase == Phase.STREAMING && state.control
+    val window = LocalWindowInfo.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val lifecycleState by lifecycle.currentStateAsState()
+    val canControl = state.allowsTouch(window.isWindowFocused, lifecycleState)
     val latestActions by rememberUpdatedState(actions)
     val latestCanControl by rememberUpdatedState(canControl)
     val haptic = LocalHapticFeedback.current
     val scrollStepPx = with(LocalDensity.current) { 24.dp.toPx() }
     val bridge = remember(state.session) { SurfaceBridge(state.session) { latestActions } }
 
-    val windowFocused = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(windowFocused) { if (!windowFocused) latestActions.release() }
     LaunchedEffect(canControl) { if (!canControl) latestActions.release() }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { latestActions.release() }
     DisposableEffect(state.session) {
@@ -212,7 +294,6 @@ internal fun DeskSurface(
             val baseW = if (aspect > viewAspect) viewW else (viewH * aspect).coerceAtLeast(1f)
             val baseH = if (aspect > viewAspect) (viewW / aspect).coerceAtLeast(1f) else viewH
             val geometry = VideoGeometry(viewW, viewH, baseW, baseH)
-            val latestGeo by rememberUpdatedState(geometry)
 
             var initializedOrientation by remember { mutableStateOf(false) }
             val landscape = viewW > viewH
@@ -227,36 +308,41 @@ internal fun DeskSurface(
             val targetW = baseW.roundToInt().coerceAtLeast(1)
             val targetH = baseH.roundToInt().coerceAtLeast(1)
 
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        isOpaque = true
-                        surfaceTextureListener = bridge
-                    }
-                },
-                onRelease = { view ->
-                    view.surfaceTextureListener = null
-                    bridge.detach()
-                },
-                modifier =
-                    Modifier.align(Alignment.Center)
-                        .layout { measurable, _ ->
-                            val p = measurable.measure(Constraints.fixed(targetW, targetH))
-                            layout(p.width, p.height) { p.place(0, 0) }
+            // A reconnect must replace the old TextureView and its presentation callback.
+            key(state.session) {
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            isOpaque = true
+                            surfaceTextureListener = bridge
                         }
-                        .graphicsLayer {
-                            scaleX = viewport.zoom
-                            scaleY = viewport.zoom
-                            translationX = viewport.panX
-                            translationY = viewport.panY
-                        },
-            )
+                    },
+                    onRelease = { view ->
+                        view.surfaceTextureListener = null
+                        bridge.detach()
+                    },
+                    modifier =
+                        Modifier.align(Alignment.Center)
+                            .layout { measurable, _ ->
+                                val p = measurable.measure(Constraints.fixed(targetW, targetH))
+                                layout(p.width, p.height) { p.place(0, 0) }
+                            }
+                            .graphicsLayer {
+                                scaleX = viewport.zoom
+                                scaleY = viewport.zoom
+                                translationX = viewport.panX
+                                translationY = viewport.panY
+                            },
+                )
+            }
 
             Box(
                 modifier =
-                    Modifier.fillMaxSize().pointerInput(state.session) {
+                    // Cancel pending taps, long presses and drags on a new coordinate
+                    // system or permission boundary. Never replay them after focus returns.
+                    Modifier.fillMaxSize().pointerInput(state.session, geometry, canControl) {
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val down = awaitFirstDown()
                             val downPos = down.position
                             val downId = down.id
                             val slop = viewConfiguration.touchSlop
@@ -264,7 +350,7 @@ internal fun DeskSurface(
                             var lastEventTime = down.uptimeMillis
                             val startRemote =
                                 if (latestCanControl)
-                                    latestGeo.toRemote(downPos, viewport, clamp = false)
+                                    geometry.toRemote(downPos, viewport, clamp = false)
                                 else null
 
                             var mode = GestureMode.SINGLE_PENDING
@@ -273,17 +359,9 @@ internal fun DeskSurface(
                             var lastRemote = startRemote
                             var singlePrev = downPos
 
-                            var twoMode = TwoFingerMode.UNDECIDED
+                            var twoFinger: TwoFingerGesture? = null
                             var id0: PointerId? = null
                             var id1: PointerId? = null
-                            var startP0 = Offset.Zero
-                            var startP1 = Offset.Zero
-                            var startSpan = 0f
-                            var startCentroid = Offset.Zero
-                            var prevCentroid = Offset.Zero
-                            var prevSpan = 0f
-                            var scrollAccumX = 0f
-                            var scrollAccumY = 0f
 
                             try {
                                 while (true) {
@@ -301,6 +379,12 @@ internal fun DeskSurface(
                                         } else {
                                             awaitPointerEvent()
                                         }
+                                    // A timeout may race recomposition after pause or focus loss.
+                                    if (
+                                        !window.isWindowFocused ||
+                                            lifecycle.currentState != Lifecycle.State.RESUMED
+                                    )
+                                        break
                                     if (event == null) {
                                         if (latestCanControl && startRemote != null) {
                                             longPressFired = true
@@ -340,7 +424,7 @@ internal fun DeskSurface(
                                                     ?.position
                                             val endRemote =
                                                 upPos?.let {
-                                                    latestGeo.toRemote(it, viewport, clamp = true)
+                                                    geometry.toRemote(it, viewport, clamp = true)
                                                 } ?: lastRemote
                                             if (endRemote != null && latestCanControl) {
                                                 latestActions.button(
@@ -366,7 +450,7 @@ internal fun DeskSurface(
                                                     (up.position - downPos).getDistance() < slop
                                             ) {
                                                 val tap =
-                                                    latestGeo.toRemote(
+                                                    geometry.toRemote(
                                                         up.position,
                                                         viewport,
                                                         clamp = false,
@@ -398,112 +482,28 @@ internal fun DeskSurface(
                                             }
                                             dragging = false
                                         }
-                                        if (mode != GestureMode.TWO_FINGER) {
+                                        val a = pressed.firstOrNull { it.id == id0 }
+                                        val b = pressed.firstOrNull { it.id == id1 }
+                                        if (
+                                            mode != GestureMode.TWO_FINGER || a == null || b == null
+                                        ) {
                                             mode = GestureMode.TWO_FINGER
                                             id0 = pressed[0].id
                                             id1 = pressed[1].id
-                                            startP0 = pressed[0].position
-                                            startP1 = pressed[1].position
-                                            startSpan = (startP0 - startP1).getDistance()
-                                            startCentroid = (startP0 + startP1) / 2f
-                                            prevCentroid = startCentroid
-                                            prevSpan = startSpan
-                                            scrollAccumX = 0f
-                                            scrollAccumY = 0f
-                                            twoMode =
-                                                if (latestCanControl) TwoFingerMode.UNDECIDED
-                                                else TwoFingerMode.PINCH_PAN
+                                            twoFinger =
+                                                TwoFingerGesture(
+                                                    pressed[0].position,
+                                                    pressed[1].position,
+                                                    geometry,
+                                                    viewport,
+                                                    slop,
+                                                    scrollStepPx,
+                                                    latestCanControl,
+                                                    { x, y -> latestActions.move(x, y) },
+                                                    { x, y -> latestActions.wheel(x, y) },
+                                                )
                                         } else {
-                                            val c0 = pressed.firstOrNull { it.id == id0 }
-                                            val c1 = pressed.firstOrNull { it.id == id1 }
-                                            if (c0 == null || c1 == null) {
-                                                id0 = pressed[0].id
-                                                id1 = pressed[1].id
-                                                val p0 = pressed[0].position
-                                                val p1 = pressed[1].position
-                                                prevCentroid = (p0 + p1) / 2f
-                                                prevSpan = (p0 - p1).getDistance()
-                                            } else {
-                                                val p0 = c0.position
-                                                val p1 = c1.position
-                                                val curSpan = (p0 - p1).getDistance()
-                                                val curCentroid = (p0 + p1) / 2f
-                                                val panDelta = curCentroid - prevCentroid
-                                                val zoomFactor =
-                                                    if (prevSpan > 1f && curSpan > 1f)
-                                                        curSpan / prevSpan
-                                                    else 1f
-
-                                                if (twoMode == TwoFingerMode.UNDECIDED) {
-                                                    val d0 = p0 - startP0
-                                                    val d1 = p1 - startP1
-                                                    val spanDelta = abs(curSpan - startSpan)
-                                                    val moveDist =
-                                                        (curCentroid - startCentroid).getDistance()
-                                                    if (
-                                                        spanDelta >= slop * 0.75f ||
-                                                            moveDist >= slop
-                                                    ) {
-                                                        val l0 = d0.getDistance()
-                                                        val l1 = d1.getDistance()
-                                                        val dot = d0.x * d1.x + d0.y * d1.y
-                                                        val parallel =
-                                                            l0 > slop * 0.4f &&
-                                                                l1 > slop * 0.4f &&
-                                                                dot / (l0 * l1) > 0.5f
-                                                        if (
-                                                            latestCanControl &&
-                                                                parallel &&
-                                                                spanDelta < moveDist * 0.45f
-                                                        ) {
-                                                            twoMode = TwoFingerMode.REMOTE_WHEEL
-                                                            latestGeo
-                                                                .toRemote(
-                                                                    curCentroid,
-                                                                    viewport,
-                                                                    clamp = false,
-                                                                )
-                                                                ?.let {
-                                                                    latestActions.move(
-                                                                        it.first,
-                                                                        it.second,
-                                                                    )
-                                                                }
-                                                            prevCentroid = curCentroid
-                                                        } else {
-                                                            twoMode = TwoFingerMode.PINCH_PAN
-                                                        }
-                                                    }
-                                                }
-
-                                                if (twoMode == TwoFingerMode.PINCH_PAN) {
-                                                    val g = latestGeo
-                                                    viewport.applyTransform(
-                                                        zoomFactor,
-                                                        panDelta,
-                                                        curCentroid,
-                                                        g.viewW,
-                                                        g.viewH,
-                                                        g.baseW,
-                                                        g.baseH,
-                                                    )
-                                                } else if (
-                                                    twoMode == TwoFingerMode.REMOTE_WHEEL &&
-                                                        latestCanControl
-                                                ) {
-                                                    scrollAccumX -= panDelta.x
-                                                    scrollAccumY -= panDelta.y
-                                                    val sx = (scrollAccumX / scrollStepPx).toInt()
-                                                    val sy = (scrollAccumY / scrollStepPx).toInt()
-                                                    if (sx != 0 || sy != 0) {
-                                                        scrollAccumX -= sx * scrollStepPx
-                                                        scrollAccumY -= sy * scrollStepPx
-                                                        latestActions.wheel(sx, sy)
-                                                    }
-                                                }
-                                                prevCentroid = curCentroid
-                                                prevSpan = curSpan
-                                            }
+                                            twoFinger?.update(a.position, b.position)
                                         }
                                         pressed.forEach { it.consume() }
                                     } else {
@@ -531,7 +531,7 @@ internal fun DeskSurface(
                                                             true,
                                                         )
                                                         val cur =
-                                                            latestGeo.toRemote(
+                                                            geometry.toRemote(
                                                                 p.position,
                                                                 viewport,
                                                                 clamp = true,
@@ -557,7 +557,7 @@ internal fun DeskSurface(
                                                     mode = GestureMode.SINGLE_DONE
                                                 } else {
                                                     val cur =
-                                                        latestGeo.toRemote(
+                                                        geometry.toRemote(
                                                             p.position,
                                                             viewport,
                                                             clamp = true,
@@ -572,15 +572,14 @@ internal fun DeskSurface(
                                             GestureMode.LOCAL_PAN -> {
                                                 val delta = p.position - singlePrev
                                                 singlePrev = p.position
-                                                val g = latestGeo
                                                 viewport.applyTransform(
                                                     1f,
                                                     delta,
                                                     p.position,
-                                                    g.viewW,
-                                                    g.viewH,
-                                                    g.baseW,
-                                                    g.baseH,
+                                                    geometry.viewW,
+                                                    geometry.viewH,
+                                                    geometry.baseW,
+                                                    geometry.baseH,
                                                 )
                                                 p.consume()
                                             }
