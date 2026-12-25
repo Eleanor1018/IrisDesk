@@ -60,6 +60,17 @@ def build(rtc_only):
     run("xmake", "b", "-j", JOBS, "-y", "minirtc")
     if rtc_only:
         return
+    # Use the same target OpenSSL as MiniRTC for native-tls (presence).
+    # Never pick a host install or silently link a second TLS implementation.
+    candidates = [
+        path.parent for path in (CACHE / "packages/o/openssl3/3.3.2").glob("*/manifest.txt")
+        if 'arch = "arm64-v8a"' in path.read_text()
+        and 'plat = "android"' in path.read_text()
+        and (path.parent / "lib/libssl.a").is_file()
+    ]
+    if len(candidates) != 1:
+        sys.exit("Expected a single Android arm64 OpenSSL package in IRIS_ANDROID_CACHE")
+    env["AARCH64_LINUX_ANDROID_OPENSSL_DIR"] = str(candidates[0])
     run("cargo", "build", "--release", "--locked", "-j", JOBS, "--target", TARGET,
         "-p", "iris-mobile", cwd=ROOT)
     # Cargo writes an external archive. Xmake does not own its dependency graph.
