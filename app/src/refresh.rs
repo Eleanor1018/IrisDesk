@@ -10,7 +10,8 @@ const REFINE_WINDOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct Refresh {
     frame: Frame,
-    captured: Instant,
+    expires: Instant,
+    acknowledged: Option<Instant>,
     sent: Instant,
     best_pixels: i64,
     progress: Instant,
@@ -21,7 +22,8 @@ impl Refresh {
     pub(crate) fn new(frame: Frame, now: Instant) -> Self {
         Self {
             frame,
-            captured: now,
+            expires: now + HARD_LIMIT,
+            acknowledged: None,
             sent: now,
             best_pixels: 0,
             progress: now,
@@ -32,6 +34,9 @@ impl Refresh {
     // A late upgrade just before the normal cut-off needs another measurement
     // window. A stalled route or repeated oscillation must not retain a sample.
     fn schedule(&mut self, now: Instant, decoded: Option<(i32, i32)>) -> (Instant, u64) {
+        // Time spent negotiating the initial IDR should not consume the
+        // measurement window. The absolute expiry still starts at capture.
+        let acknowledged = *self.acknowledged.get_or_insert(now);
         match decoded {
             Some(size) if size == (self.frame.width, self.frame.height) => {
                 // Start the sparse refinements when the decoder reaches source
@@ -40,16 +45,19 @@ impl Refresh {
                 (restored + REFINE_WINDOW, 400)
             }
             Some((w, h)) => {
+                // A display can briefly hit native size, then roll back.
+                // Refine the next successful upgrade, still within the cap.
+                self.native_since = None;
                 let pixels = i64::from(w) * i64::from(h);
                 if pixels > self.best_pixels && w <= self.frame.width && h <= self.frame.height {
                     self.best_pixels = pixels;
                     self.progress = now;
                 }
-                let budget = self.captured + DETAIL_WINDOW;
+                let budget = acknowledged + DETAIL_WINDOW;
                 let end = budget.max(self.progress + PROGRESS_WINDOW);
                 (end, if now < budget { 100 } else { 125 })
             }
-            None => (self.captured + Duration::from_secs(6), 400),
+            None => (acknowledged + Duration::from_secs(6), 400),
         }
     }
 
@@ -60,7 +68,7 @@ impl Refresh {
         decoded: Option<(i32, i32)>,
     ) -> Option<&Frame> {
         let sample = slot.as_mut()?;
-        let limit = sample.captured + HARD_LIMIT;
+        let limit = sample.expires;
         let (end, interval_ms) = if awaiting_ack {
             (limit, 140)
         } else {
@@ -132,6 +140,7 @@ mod tests {
             )
             .is_some()
         };
+        assert!(!due(0, 4));
         assert!(due(500, 4));
         assert!(due(22_000, 8));
         assert!(due(24_000, 8));
@@ -153,6 +162,7 @@ mod tests {
             ([(1, 2), (22, 4), (28, 6), (34, 8)], 36),
         ] {
             let mut sample = Some(source(start));
+            assert!(Refresh::next(&mut sample, start, false, Some((2, 2))).is_none());
             for (seconds, edge) in updates {
                 assert!(Refresh::next(
                     &mut sample,
@@ -174,6 +184,41 @@ mod tests {
     }
 
     #[test]
+    fn slow_first_frame_preserves_detail_time_without_moving_absolute_expiry() {
+        let start = Instant::now();
+        for (ack, end) in [(5, 29), (18, 36)] {
+            let mut sample = Some(source(start));
+            for sec in [1, ack, end - 1, end] {
+                let tick = start + Duration::from_secs(sec);
+                let frame = Refresh::next(&mut sample, tick, sec < ack, Some((8, 8)));
+                assert_eq!(frame.is_some(), sec < end);
+            }
+            assert!(sample.is_none());
+        }
+    }
+
+    #[test]
+    fn rollback_does_not_spend_the_next_native_refinement_window() {
+        let start = Instant::now();
+        let mut sample = Some(source(start));
+        let mut due = |seconds, edge| {
+            Refresh::next(
+                &mut sample,
+                start + Duration::from_secs(seconds),
+                false,
+                Some((edge, edge)),
+            )
+            .is_some()
+        };
+        assert!(!due(0, 16));
+        assert!(due(1, 8));
+        assert!(due(4, 16));
+        assert!(due(5, 16));
+        assert!(!due(6, 16));
+        assert!(sample.is_none());
+    }
+
+    #[test]
     fn still_frame_retries_slow_after_ack_and_release_the_sample() {
         let start = Instant::now();
         let mut sample = Some(source(start));
@@ -190,7 +235,7 @@ mod tests {
         assert!(due(140, true));
         assert!(!due(539, false));
         assert!(due(540, false));
-        assert!(!due(6000, false));
+        assert!(!due(6539, false));
         assert!(sample.is_none());
     }
 }
