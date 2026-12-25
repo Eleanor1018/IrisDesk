@@ -9,6 +9,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.security.InvalidKeyException
+import javax.crypto.AEADBadTagException
 
 class PairingTest {
     private val server = "wss://one.test:443/private"
@@ -110,5 +113,47 @@ class PairingTest {
         assertFalse(restored.acceptsInput(active.session))
         assertFalse(restored.copy(control = false).acceptsInput(restored.session))
         assertFalse(restored.copy(phase = Phase.WAITING).acceptsInput(restored.session))
+    }
+
+    @Test fun temporaryFailuresNeverOfferResetOrDeleteData() {
+        var deleted = false
+        for (error in listOf(IOException(), InvalidKeyException(), IllegalStateException())) {
+            assertFalse(permanentFailure(error))
+            assertThrows(error.javaClass) {
+                loadPairing({ throw error }, { deleted = true }) { true }
+            }
+        }
+        assertFalse(deleted)
+        assertFalse(DeskState(directoryMessage = "暂时无法读取").canResetPairing)
+    }
+
+    @Test fun verifiedDamageStillRequiresFreshConfirmationWhileIdle() {
+        val home = DeskState(pairingDamaged = true)
+        assertTrue(home.canResetPairing)
+        assertFalse(home.copy(computers = listOf(SavedComputer(peer, "电脑"))).canResetPairing)
+        Phase.entries.filterNot { it == Phase.IDLE }.forEach {
+            assertFalse(DeskState(phase = it).withDirectory(home).canResetPairing)
+        }
+        var deleted = false
+        val erase = { deleted = true }
+        val corrupt = { throw AEADBadTagException() }
+        assertThrows(PairingDamaged::class.java) { loadPairing(corrupt, erase) }
+        var visible = true
+        assertThrows(PairingDamaged::class.java) {
+            loadPairing({ visible = false; corrupt() }, erase) { visible && home.canResetPairing }
+        }
+        assertFalse(deleted)
+        assertNull(loadPairing(corrupt, erase) { true })
+        assertTrue(deleted)
+    }
+
+    @Test fun resetRechecksBeforeErasingAndNeverClaimsAFailedDeleteSucceeded() {
+        val restored = Account(seed, server, listOf(SavedComputer(peer, "电脑")))
+        assertEquals(restored, loadPairing({ restored }, { error("must keep recovered profile") }) { true })
+        assertNull(loadPairing({ null }, { error("already removed") }) { true })
+        assertThrows(IOException::class.java) {
+            loadPairing({ throw PairingDamaged() }, { throw IOException() }) { true }
+        }
+        assertTrue(permanentFailure(InvalidKeyException(AEADBadTagException())))
     }
 }

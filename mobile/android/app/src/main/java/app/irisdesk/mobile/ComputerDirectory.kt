@@ -28,7 +28,7 @@ internal class Opened(val handle: Long, val pairing: Pairing? = null)
 internal class ComputerDirectory(
     private val context: Context,
     private val io: ScheduledThreadPoolExecutor,
-    private val publish: (List<SavedComputer>, String) -> Unit,
+    private val onChange: (List<SavedComputer>, String, Boolean) -> Unit,
 ) {
     private val store = DeviceStore(context)
     private val bytes = ByteArray(16_384)
@@ -38,13 +38,28 @@ internal class ComputerDirectory(
     private var loaded = false
     private var warning = ""
 
+    private var damaged = false
+    private fun publish(peers: List<SavedComputer>, message: String) = onChange(peers, message, damaged)
+
     fun start() {
-        if (loaded) return
+        if (!loaded) load()
+    }
+
+    fun resetPairing(confirmed: () -> Boolean) {
+        if (damaged && !loaded && confirmed()) load(confirmed)
+    }
+
+    private fun load(confirmed: (() -> Boolean)? = null) {
+        damaged = false
         try {
-            account = store.read()
+            account = store.read(confirmed)
             loaded = true
+        } catch (_: PairingDamaged) {
+            damaged = true
+            publish(emptyList(), "配对数据损坏或设备密钥已失效")
+            return
         } catch (_: Exception) {
-            publish(emptyList(), "无法读取已配对设备")
+            publish(emptyList(), "暂时无法读取配对信息，请解锁后重新打开应用")
             return
         }
         register()
@@ -97,6 +112,7 @@ internal class ComputerDirectory(
         account?.seed?.fill(0)
         account = null
         loaded = false
+        damaged = false
         warning = ""
         publish(emptyList(), "")
     }

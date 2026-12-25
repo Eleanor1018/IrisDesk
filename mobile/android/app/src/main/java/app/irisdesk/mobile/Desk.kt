@@ -22,7 +22,11 @@ data class DeskState(
     val computers: List<SavedComputer> = emptyList(),
     val hasServer: Boolean = false,
     val directoryMessage: String = "",
+    internal val pairingDamaged: Boolean = false,
 ) {
+    val canResetPairing: Boolean
+        get() = pairingDamaged && phase == Phase.IDLE && session == 0L && computers.isEmpty()
+
     internal fun sameCall(token: Long) = session ushr 32 == token ushr 32
 
     internal fun acceptsInput(token: Long) =
@@ -32,6 +36,7 @@ data class DeskState(
         computers = other.computers,
         hasServer = other.hasServer,
         directoryMessage = other.directoryMessage,
+        pairingDamaged = other.pairingDamaged,
     )
 
     internal fun update(status: JSONObject): DeskState {
@@ -69,6 +74,7 @@ interface DeskActions {
     fun connect(invite: String, server: String, hardware: Boolean, relay: Boolean, name: String = "")
     fun dial(id: String, hardware: Boolean, relay: Boolean)
     fun forget(id: String)
+    fun resetPairing()
     fun disconnect()
     fun dismiss()
     fun attach(session: Long, surface: Surface?)

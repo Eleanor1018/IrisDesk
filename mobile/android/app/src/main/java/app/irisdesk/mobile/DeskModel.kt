@@ -17,16 +17,27 @@ internal class DeskModel(application: Application) : AndroidViewModel(applicatio
     val state = current.asStateFlow()
     private val io = ScheduledThreadPoolExecutor(1) { job -> Thread(job, "IrisDesk session") }
         .apply { removeOnCancelPolicy = true }
-    private val directory = ComputerDirectory(application, io) { peers, message ->
-        current.update { it.copy(computers = peers, hasServer = peers.isNotEmpty(), directoryMessage = message) }
+    private val directory = ComputerDirectory(application, io) { peers, message, damaged ->
+        current.update {
+            it.copy(
+                computers = peers, hasServer = peers.isNotEmpty(),
+                directoryMessage = message, pairingDamaged = damaged,
+            )
+        }
     }
+    @Volatile private var visibility: Any? = null
     private var id = 0L
     private var live: Session? = null
     private var pending: Connection? = null
 
-    fun foreground() = io.execute(directory::start)
+    fun foreground() {
+        visibility = Any()
+        io.execute(directory::start)
+    }
 
     fun background() {
+        visibility = null
+        current.update { it.copy(pairingDamaged = false) }
         disconnect()
         io.execute(directory::stop)
     }
@@ -105,6 +116,12 @@ internal class DeskModel(application: Application) : AndroidViewModel(applicatio
 
         override fun dial(id: String, hardware: Boolean, relay: Boolean) = this@DeskModel.dial(id, hardware, relay)
         override fun forget(id: String) = this@DeskModel.forget(id)
+
+        override fun resetPairing() {
+            val visible = visibility ?: return
+            val allowed = { visibility === visible && current.value.canResetPairing }
+            if (allowed()) io.execute { directory.resetPairing(allowed) }
+        }
 
         override fun disconnect() {
             // Unlike input, cancel applies to this call across rejoin attempts.
