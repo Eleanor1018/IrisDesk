@@ -44,3 +44,40 @@ precondition(VideoGeometry.drawableSize(canvas: canvas, video: fullHD, zoom: 4) 
 let bounded = VideoGeometry.drawableSize(canvas: canvas, video: CGSize(width: 7680, height: 4320), zoom: 4)
 precondition(bounded.width * bounded.height < 8_300_000)
 print("Video geometry checks passed")
+
+#if IRIS_PAIRING_TESTS
+// Pass -D IRIS_PAIRING_TESTS and include IrisDesk/Pairing.swift in the host
+// compile. Profile checks are in memory and never open the user's keychain.
+let server = "wss://example.invalid:443"
+let draft = try PairingProfile.prepare(server: server, existing: nil)
+precondition(!draft.valid && draft.seed.count == 32)
+let id = String(repeating: "a", count: 64)
+let first = try draft.adding(verified: id, name: "我的 Mac")
+let reused = try PairingProfile.prepare(server: server, existing: first)
+precondition(first.valid && first.seed == reused.seed)
+precondition((try? PairingProfile.prepare(server: server + "/other", existing: first)) == nil)
+for invalid in ["", String(id.dropLast()), id.uppercased(), id + ","] {
+    precondition((try? first.adding(verified: invalid, name: "Mac")) == nil)
+}
+for invalid in ["", " ", "Mac\0", "WAN1-abc", "iris-lan-v1.abc", String(repeating: "雁", count: 22)] {
+    precondition((try? first.adding(verified: id, name: invalid)) == nil)
+}
+let data = try JSONEncoder().encode(first)
+let fields = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+precondition(Set(fields.keys) == ["server", "seed", "names"])
+let restoredProfile = try JSONDecoder().decode(PairingProfile.self, from: data)
+precondition(restoredProfile.seed == first.seed && restoredProfile.names == first.names)
+precondition(restoredProfile.computers(online: [id]) == [SavedComputer(id: id, name: "我的 Mac", online: true)])
+precondition(restoredProfile.computers(online: []).allSatisfy { !$0.online })
+precondition(first.removing(id) == nil)
+var many = first
+for i in 1..<128 {
+    many = try many.adding(verified: String(format: "%064x", i), name: "Mac")
+}
+precondition(many.valid && many.names.count == 128)
+precondition((try? many.adding(verified: String(repeating: "b", count: 64), name: "Mac")) == nil)
+let renamed = try many.adding(verified: id, name: "家里")
+precondition(renamed.names.count == 128 && renamed.names[id] == "家里")
+precondition(renamed.removing(id)?.names.count == 127)
+print("Pairing profile checks passed")
+#endif
