@@ -83,6 +83,13 @@ fn main() -> Result<(), String> {
     });
     let static_text = benchmark.is_none()
         && std::env::var("IRIS_FIXTURE_STATIC_TEXT").as_deref() == Ok("1");
+    if static_text {
+        let hw = std::env::var("IRIS_FIXTURE_SOFTWARE_HOST").as_deref() != Ok("1");
+        if !hw {
+            host.state::<Devices>().set_host_media(Quality::Text, false)?;
+        }
+        println!("DETAIL host hardware preference={hw}");
+    }
     detail::ENABLED.store(static_text, SeqCst);
     calls::dial_peer(
         viewer.clone(),
@@ -134,7 +141,12 @@ fn main() -> Result<(), String> {
         }
         if round == 1 {
             if static_text {
+                let mut reported = false;
                 wait("native text detail restored without new captures", &host, &viewer, |h, v| {
+                    if !reported && !h.hardware.is_empty() {
+                        println!("DETAIL host encoder={}", h.hardware);
+                        reported = true;
+                    }
                     assert!(h.phase == Phase::Streaming && v.phase == Phase::Streaming);
                     detail::refined()
                 });

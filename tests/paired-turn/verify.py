@@ -160,8 +160,10 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
-    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation, first_share=False, static_text=False):
+    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation,
+                 first_share=False, static_text=False, software_host=False):
         self.static_text = static_text
+        self.software_host = software_host
         self.profile_path = f"/fixture-{os.urandom(12).hex()}" if first_share else ""
         self.fail_allocation = fail_allocation
         self.rejected = 0
@@ -301,6 +303,7 @@ async def run_client(binary, repo, temp, ca, wss, network):
     env["IRIS_FIXTURE_STOP"] = network.stop or ""
     env["IRIS_FIXTURE_HANDOVER"] = network.handover or ""
     env["IRIS_FIXTURE_PROFILE_PATH"] = network.profile_path
+    env["IRIS_FIXTURE_SOFTWARE_HOST"] = "1" if network.software_host else "0"
     env["IRIS_FIXTURE_STATIC_TEXT"] = "1" if network.static_text else "0"
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
@@ -399,6 +402,8 @@ def main():
                         help="pair and redial via the mobile ABI, then interrupt the relay")
     parser.add_argument("--first-share", action="store_true",
                         help="start from empty profiles, share by code, then call from the directory")
+    parser.add_argument("--software-host", action="store_true",
+                        help="disable hardware encoding on the static-text host only")
     parser.add_argument("--static-text", action="store_true",
                         help="restore one static 1080p desktop over TURN before interrupting the relay")
     parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
@@ -413,6 +418,8 @@ def main():
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
+    if options.software_host and not options.static_text:
+        parser.error("--software-host requires --static-text")
     if options.mobile:
         if any((options.first_share, options.fail_once, options.stop_offline, options.static_text,
                 options.replacement_source, options.slow_turn)) or options.handover not in (None, "drop"):
@@ -452,7 +459,8 @@ def main():
         build(repo, temp, target, options.fail_once, options.slow_turn or allocation or options.static_text or options.mobile,
               mobile=options.mobile)
         network = Network(options.handover, str(source) if source else None,
-                          options.slow_turn, options.stop_offline, allocation, options.first_share, options.static_text)
+                          options.slow_turn, options.stop_offline, allocation, options.first_share,
+                          options.static_text, options.software_host)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():
