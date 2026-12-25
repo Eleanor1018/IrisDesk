@@ -12,7 +12,6 @@ import androidx.compose.material.icons.automirrored.rounded.*
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,9 +59,6 @@ private fun sendChord(actions: DeskActions, hids: IntArray) {
 
 @Composable
 fun IrisDesk(state: DeskState, actions: DeskActions) {
-    var server by rememberSaveable { mutableStateOf("") }
-    var hardware by rememberSaveable { mutableStateOf(true) }
-    var relay by rememberSaveable { mutableStateOf(false) }
     BackHandler(enabled = state.phase != Phase.IDLE) {
         if (state.phase == Phase.ERROR) actions.dismiss() else actions.disconnect()
     }
@@ -80,16 +76,7 @@ fun IrisDesk(state: DeskState, actions: DeskActions) {
             controller.isAppearanceLightNavigationBars = lightBars
         }
         when (state.phase) {
-            Phase.IDLE ->
-                ConnectScreen(
-                    server,
-                    { server = it },
-                    hardware,
-                    { hardware = it },
-                    relay,
-                    { relay = it },
-                    actions::connect,
-                )
+            Phase.IDLE -> ConnectScreen(state, actions)
             Phase.CONNECTING,
             Phase.APPROVAL -> PendingScreen(state, actions)
             Phase.WAITING,
