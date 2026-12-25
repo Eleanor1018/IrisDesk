@@ -219,6 +219,8 @@ internal fun ConnectScreen(state: DeskState, actions: DeskActions) {
             sessionServer = sessionServer,
             onSessionServerChange = { sessionServer = it },
             hasSavedServer = state.hasServer,
+            canResetPairing = state.canResetPairing,
+            onResetPairing = { actions.resetPairing() },
             hardware = hardware,
             onHardwareChange = { hardware = it },
             relay = relay,
@@ -450,6 +452,8 @@ private fun SettingsSheet(
     sessionServer: String,
     onSessionServerChange: (String) -> Unit,
     hasSavedServer: Boolean,
+    canResetPairing: Boolean,
+    onResetPairing: () -> Unit,
     hardware: Boolean,
     onHardwareChange: (Boolean) -> Unit,
     relay: Boolean,
@@ -459,6 +463,7 @@ private fun SettingsSheet(
     onDismiss: () -> Unit,
 ) {
     var revealServer by remember { mutableStateOf(false) }
+    var confirmReset by remember { mutableStateOf(false) }
     val trimmedServer = sessionServer.trim()
     val serverInvalid = trimmedServer.isNotEmpty() && !Connection.validServer(trimmedServer)
     val switchColors = SwitchDefaults.colors(checkedThumbColor = onAccent, checkedTrackColor = accent)
@@ -540,6 +545,30 @@ private fun SettingsSheet(
                 Text("中继模式", style = MaterialTheme.typography.bodyLarge)
                 Switch(checked = relay, onCheckedChange = null, colors = switchColors)
             }
+            if (canResetPairing) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                TextButton(
+                    onClick = { confirmReset = true },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                ) {
+                    Text("重置配对", style = MaterialTheme.typography.bodyMedium)
+                }
+            }
         }
+    }
+    if (confirmReset && canResetPairing) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("重置配对") },
+            text = { Text("清除本机保存的所有配对？") },
+            dismissButton = { TextButton(onClick = { confirmReset = false }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = { confirmReset = false; onResetPairing() }) {
+                    Text("重置配对", color = MaterialTheme.colorScheme.error)
+                }
+            },
+        )
     }
 }

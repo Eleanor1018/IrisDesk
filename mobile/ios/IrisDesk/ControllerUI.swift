@@ -119,7 +119,7 @@ private struct ConnectView: View {
             ConnectSheet(session: session, server: $server)
         }
         .sheet(isPresented: $showSettings) {
-            SettingsSheet(server: $server, hasSavedServer: session.hasServer)
+            SettingsSheet(session: session, server: $server)
         }
         .confirmationDialog(
             forgetTarget.map { "移除“\($0.name)”？" } ?? "",
@@ -354,7 +354,7 @@ private struct ConnectSheet: View {
                 pairName = ""
             }
             .sheet(isPresented: $showSettings) {
-                SettingsSheet(server: $server, hasSavedServer: session.hasServer)
+                SettingsSheet(session: session, server: $server)
             }
         }
         .presentationDetents([.medium, .large])
@@ -374,9 +374,10 @@ private struct ConnectSheet: View {
 }
 
 private struct SettingsSheet: View {
+    @ObservedObject var session: SessionController
     @Binding var server: String
-    let hasSavedServer: Bool
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmReset = false
 
     var body: some View {
         NavigationStack {
@@ -384,7 +385,7 @@ private struct SettingsSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("WSS 服务器").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
                     HStack(spacing: 8) {
-                        SecureField(hasSavedServer ? "已保存，留空沿用" : "wss://", text: $server)
+                        SecureField(session.hasServer ? "已保存，留空沿用" : "wss://", text: $server)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
@@ -400,12 +401,35 @@ private struct SettingsSheet: View {
                     }
                     .padding(12)
                     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(uiColor: .tertiarySystemFill)))
+                    if session.canResetPairing {
+                        Divider().padding(.top, 12)
+                        Button(role: .destructive) {
+                            confirmReset = true
+                        } label: {
+                            Text("重置配对")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.red)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(20)
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .confirmationDialog(
+                "清除本机保存的所有配对？",
+                isPresented: $confirmReset,
+                titleVisibility: .visible
+            ) {
+                Button("取消", role: .cancel) {}
+                Button("重置配对", role: .destructive) {
+                    session.resetPairing()
+                }
+            }
         }
         .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
