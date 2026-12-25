@@ -1,0 +1,90 @@
+import Foundation
+
+@main
+enum PointerTests {
+    static func main() throws {
+        let video = CGRect(x: 0, y: 300, width: 400, height: 200)
+        let viewport = CGRect(x: 0, y: 0, width: 400, height: 800)
+        let start = CGPoint(x: 100, y: 350)
+        let center = CGPoint(x: 0.5, y: 0.5)
+        let next = CGPoint(x: 140, y: 370)
+        let moved = CGPoint(x: 0.6, y: 0.6)
+        var pad = PointerInput(epoch: 7)
+        func begin(_ point: CGPoint, _ time: Double) -> Bool {
+            pad.begin(at: point, time: time, video: video, viewport: viewport, zoom: 1)
+        }
+        func expect(_ actions: [Control], _ expected: [Control], line: UInt = #line) throws {
+            let actual = try actions.map { try $0.encode() }
+            let wanted = try expected.map { try $0.encode() }
+            precondition(actual == wanted, "line \(line): \(actual) != \(wanted)")
+        }
+        precondition(!begin(start, 0))
+        try expect(pad.configure(trackpad: false, canControl: true, epoch: 7), [])
+        precondition(!pad.trackpad)
+        precondition(!begin(CGPoint(x: 100, y: 299), 0))
+        precondition(begin(start, 0))
+        let origin = CGPoint(x: 0.25, y: 0.25)
+        let absolute = CGPoint(x: 0.35, y: 0.35)
+        try expect(pad.move(to: next), [.move(origin), .button(origin, 1, true), .move(absolute)])
+        try expect(pad.configure(trackpad: true, canControl: true, epoch: 7), [.button(absolute, 1, false)])
+        try expect(pad.end(at: start, time: 1), [])
+        precondition(pad.cursor == absolute)
+        pad = PointerInput(epoch: 8)
+        try expect(pad.configure(trackpad: true, canControl: true, epoch: 8), [])
+        precondition(!begin(CGPoint(x: 5, y: 501), 1))
+        precondition(begin(start, 1))
+        try expect(pad.move(to: CGPoint(x: 103, y: 350)), [])
+        try expect(pad.move(to: next), [.move(moved)])
+        try expect(pad.end(at: next, time: 1.1), [])
+        precondition(begin(start, 2))
+        try expect(pad.end(at: start, time: 2.1), [.move(moved), .button(moved, 1, true), .button(moved, 1, false)])
+        precondition(begin(start, 2.25))
+        let drag = CGPoint(x: 0.7, y: 0.7)
+        try expect(pad.move(to: next), [.move(moved), .button(moved, 1, true), .move(drag)])
+        try expect(pad.hold(), [])
+        try expect(pad.end(at: next, time: 3), [.button(drag, 1, false)])
+        try expect(pad.cancel(), [])
+        precondition(begin(start, 4))
+        try expect(pad.hold(), [.move(drag), .button(drag, 2, true), .button(drag, 2, false)])
+        try expect(pad.end(at: start, time: 5), [])
+        precondition(begin(start, 6))
+        try expect(pad.move(to: CGPoint(x: 900, y: -200)), [.move(CGPoint(x: 1, y: 0))])
+        try expect(pad.move(to: CGPoint(x: 899, y: -199)), [.move(CGPoint(x: 0.9975, y: 0.005))])
+        try expect(pad.move(to: CGPoint(x: CGFloat.nan, y: 400)), [])
+        let edge = pad.cursor
+        try expect(pad.beginScroll(at: start, video: video), [.move(edge)])
+        try expect(pad.scroll(by: CGPoint(x: -10, y: 0)), [])
+        try expect(pad.scroll(by: CGPoint(x: -5, y: 28)), [.scroll(1, -2)])
+        try expect(pad.cancel(), [])
+        try expect(pad.scroll(by: CGPoint(x: 0, y: 80)), [])
+        try expect(pad.beginScroll(at: .zero, video: video), [])
+        try expect(pad.scroll(by: CGPoint(x: 0, y: 80)), [])
+        let crop = CGRect(x: 50, y: 350, width: 200, height: 100)
+        precondition(pad.visibleCursor(in: video, viewport: crop) == CGPoint(x: 0.625, y: 0.25))
+
+        // Local zoom, rotation, focus loss and a new grant must cancel the
+        // timer, button and drag latch, even if another touch ends later.
+        precondition(begin(start, 7))
+        _ = pad.end(at: start, time: 7.1)
+        precondition(begin(start, 7.2))
+        try expect(pad.hold(), [.move(edge), .button(edge, 1, true)])
+        try expect(pad.cancel(), [.button(edge, 1, false)])
+        try expect(pad.cancel(), [])
+        precondition(begin(start, 8))
+        _ = pad.end(at: start, time: 8.1)
+        _ = pad.configure(trackpad: true, canControl: false, epoch: 8)
+        precondition(!begin(start, 8.15))
+        _ = pad.configure(trackpad: true, canControl: true, epoch: 8)
+        precondition(begin(start, 8.2))
+        try expect(pad.move(to: next), [.move(CGPoint(x: 1, y: 0.105))])
+        _ = pad.cancel()
+        precondition(begin(start, 9))
+        _ = pad.configure(trackpad: true, canControl: true, epoch: 9)
+        precondition(!begin(start, 10))
+        try expect(pad.hold(), [])
+        try expect(pad.end(at: start, time: 10), [])
+        try expect(pad.beginScroll(at: start, video: video), [])
+        precondition(PointerInput(epoch: 9).cursor == center)
+        print("Pointer input checks passed")
+    }
+}
