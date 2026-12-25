@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 const DETAIL_WINDOW: Duration = Duration::from_secs(24);
 const PROGRESS_WINDOW: Duration = Duration::from_secs(8);
+// Above MiniRTC's 1080p bootstrap size a resize can need a complete
+// bandwidth probe, a three-second confirmation window and a fresh IDR.
+const LARGE_PROGRESS_WINDOW: Duration = Duration::from_secs(15);
 const HARD_LIMIT: Duration = Duration::from_secs(36);
 const REFINE_WINDOW: Duration = Duration::from_secs(2);
 
@@ -54,7 +57,12 @@ impl Refresh {
                     self.progress = now;
                 }
                 let budget = acknowledged + DETAIL_WINDOW;
-                let end = budget.max(self.progress + PROGRESS_WINDOW);
+                let progress_window = if self.best_pixels > 1920 * 1080 {
+                    LARGE_PROGRESS_WINDOW
+                } else {
+                    PROGRESS_WINDOW
+                };
+                let end = budget.max(self.progress + progress_window);
                 (end, if now < budget { 100 } else { 125 })
             }
             None => (acknowledged + Duration::from_secs(6), 400),
@@ -181,6 +189,37 @@ mod tests {
             .is_none());
             assert!(sample.is_none());
         }
+    }
+
+    #[test]
+    fn high_dpi_waits_for_a_late_probe_without_refreshing_a_stalled_deadline() {
+        let start = Instant::now();
+        let size = (2940, 1912);
+        let mut sample = Some(Refresh::new(
+            Frame {
+                width: size.0,
+                height: size.1,
+                bytes: vec![0; Frame::size(size.0, size.1).unwrap()].into(),
+            },
+            start,
+        ));
+        let mut tick = |seconds, decoded| {
+            Refresh::next(
+                &mut sample,
+                start + Duration::from_secs(seconds),
+                false,
+                Some(decoded),
+            )
+            .is_some()
+        };
+        assert!(!tick(0, (420, 274)));
+        assert!(tick(17, (1936, 1260)));
+        // The old window ended at 25s, just before the next probe.
+        assert!(tick(26, (1936, 1260)));
+        assert!(tick(28, (1470, 956)));
+        assert!(tick(31, (1936, 1260)));
+        assert!(!tick(32, (1936, 1260)));
+        assert!(sample.is_none());
     }
 
     #[test]
