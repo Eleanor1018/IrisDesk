@@ -1,13 +1,18 @@
 //! Native mobile controller. One worker owns the transport. The platform
 //! pulls the latest NV12 frame and acknowledges presentation separately.
 #![deny(unsafe_op_in_unsafe_fn)]
+mod directory;
+pub use directory::*;
 mod session;
 use crossbeam_channel::{bounded, Sender};
 use iris_link::{
     model::{Options, Phase, Quality, Role, Shared},
-    native::Latest,
+    native::Frame,
 };
-use iris_protocol::Action;
+use iris_protocol::{Action, EndReason};
+use zeroize::Zeroizing;
+
+type Seed = Zeroizing<[u8; 32]>;
 use serde_json::json;
 use std::{
     ffi::{c_char, c_void, CStr},
@@ -21,42 +26,87 @@ use std::{
 #[derive(Default)]
 struct State {
     status: Shared,
-    frames: Latest,
-    delivered: Mutex<Option<(i32, i32)>>,
-    presented: AtomicBool,
+    display: Mutex<Display>,
+    remote_end: Mutex<Option<EndReason>>,
     stop: AtomicBool,
+}
+
+// Frame handoff and its presentation token change atomically on reconnect.
+// Never hold this mutex through a platform callback or a GPU submission.
+#[derive(Default)]
+struct Display {
+    epoch: u32,
+    pending: Option<Frame>,
+    delivered: Option<(i32, i32)>,
+    presented: bool,
+}
+
+impl State {
+    fn begin(&self, epoch: u32) {
+        let mut status = self.status.lock().unwrap();
+        status.set(
+            Phase::Connecting,
+            if epoch == 1 {
+                "正在连接"
+            } else {
+                "正在重新连接"
+            },
+        );
+        status.peer_id.clear();
+        status.route.clear();
+        status.rtt = 0;
+        *self.display.lock().unwrap() = Display {
+            epoch,
+            ..Display::default()
+        };
+    }
 }
 
 pub struct IrisMobile {
     state: Arc<State>,
-    input: Sender<Action>,
+    input: Sender<(u32, Action)>,
     worker: JoinHandle<()>,
 }
 
-fn open(mut options: Options) -> Result<IrisMobile, String> {
-    options.validate()?;
+fn open(
+    mut options: Options,
+    seed: Option<Seed>,
+    directory: Option<&directory::IrisDirectory>,
+) -> Result<IrisMobile, String> {
     let state = Arc::new(State::default());
-    state
-        .status
-        .lock()
-        .unwrap()
-        .set(Phase::Connecting, "正在连接");
+    let call = if let Some(dir) = directory {
+        Some(dir.call(&options.expected_peer, &state)?)
+    } else {
+        options.validate()?;
+        None
+    };
+    state.begin(1);
     let client = state.clone();
     let (input, rx) = bounded(256);
     let worker = std::thread::Builder::new()
         .name("iris-mobile".into())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                session::run(&client, options, rx)
+                session::run(&client, options, rx, seed, call)
             }))
             .unwrap_or_else(|_| Err("会话异常结束".into()));
             let mut s = client.status.lock().unwrap_or_else(|e| e.into_inner());
-            match result {
-                Err(e) if !client.stop.load(Ordering::Acquire) => s.set(Phase::Error, &e),
-                _ => s.set(Phase::Idle, ""),
+            let reason = *client.remote_end.lock().unwrap_or_else(|e| e.into_inner());
+            match reason {
+                Some(EndReason::Declined) => s.set(Phase::Error, "对方拒绝了连接请求"),
+                Some(EndReason::Stopped) => s.set(Phase::Error, "对方已结束会话"),
+                Some(EndReason::Failed) => s.set(Phase::Error, "对方的会话发生错误"),
+                None => match result {
+                    Err(e) if !client.stop.load(Ordering::Acquire) => s.set(Phase::Error, &e),
+                    _ => s.set(Phase::Idle, ""),
+                },
             }
             client.stop.store(true, Ordering::Release);
-            client.frames.take();
+            client
+                .display
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending = None;
         })
         .map_err(|_| "无法启动会话")?;
     Ok(IrisMobile {
@@ -86,23 +136,46 @@ pub unsafe extern "C" fn iris_mobile_open(
     hardware: i32,
     relay: i32,
 ) -> *mut IrisMobile {
-    let start = || {
-        Some(Options {
-            role: Role::Viewer,
-            identity: false,
-            expected_peer: unsafe { string(expected_peer, 64) }?,
-            invite: unsafe { string(invite, 256) }?,
-            server: unsafe { string(server, 250) }?,
-            quality: Quality::Text,
-            hardware: hardware != 0,
-            relay: relay != 0,
-            pixel_perfect: false,
-            clipboard: false,
-        })
+    let Some(server) = (unsafe { string(server, 250) }) else {
+        return std::ptr::null_mut();
     };
-    start()
-        .and_then(|o| open(o).ok())
-        .map_or(std::ptr::null_mut(), |h| Box::into_raw(Box::new(h)))
+    let Some(invite) = (unsafe { string(invite, 256) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(peer) = (unsafe { string(expected_peer, 64) }) else {
+        return std::ptr::null_mut();
+    };
+    start(viewer(server, invite, peer, hardware, relay), None, None)
+}
+
+fn viewer(
+    server: String,
+    invite: String,
+    expected_peer: String,
+    hardware: i32,
+    relay: i32,
+) -> Options {
+    Options {
+        role: Role::Viewer,
+        identity: false,
+        expected_peer,
+        invite,
+        server,
+        quality: Quality::Text,
+        hardware: hardware != 0,
+        relay: relay != 0,
+        pixel_perfect: false,
+        clipboard: false,
+    }
+}
+
+fn start(
+    mut options: Options,
+    seed: Option<Seed>,
+    dir: Option<&directory::IrisDirectory>,
+) -> *mut IrisMobile {
+    options.identity = seed.is_some();
+    open(options, seed, dir).map_or(std::ptr::null_mut(), |h| Box::into_raw(Box::new(h)))
 }
 
 /// # Safety
@@ -123,9 +196,19 @@ pub unsafe extern "C" fn iris_mobile_status(
         Phase::Approval => "granted",
         _ => "connecting",
     };
-    let text = json!({"phase":phase,"message":s.message,"control":s.control_granted,
+    let epoch = h
+        .state
+        .display
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .epoch;
+    let text = json!({"epoch":epoch,"phase":phase,"message":s.message,"control":s.control_granted,
         "checkCode":s.check_code,"route":s.route,"peerId":s.peer_id,"rtt":s.rtt})
     .to_string();
+    unsafe { write_out(out, capacity, &text) }
+}
+
+unsafe fn write_out(out: *mut c_char, capacity: usize, text: &str) -> i32 {
     if out.is_null() || capacity <= text.len() {
         return -1;
     }
@@ -145,32 +228,52 @@ pub unsafe extern "C" fn iris_mobile_frame(
     callback: Option<FrameCallback>,
     context: *mut c_void,
 ) -> i32 {
+    unsafe { iris_mobile_frame_at(handle, 1, callback, context) }
+}
+
+/// # Safety
+/// Same obligations as iris_mobile_frame. The callback belongs to epoch.
+#[no_mangle]
+pub unsafe extern "C" fn iris_mobile_frame_at(
+    handle: Option<&IrisMobile>,
+    epoch: u32,
+    callback: Option<FrameCallback>,
+    context: *mut c_void,
+) -> i32 {
     let (Some(h), Some(cb)) = (handle, callback) else {
         return -1;
     };
-    let Some(f) = h.state.frames.take() else {
-        return 0;
-    };
-    if h.state.stop.load(Ordering::Acquire) {
-        return 0;
-    }
-    let Ok(mut delivered) = h.state.delivered.lock() else {
+    let Ok(mut d) = h.state.display.lock() else {
         return -1;
     };
-    *delivered = Some((f.width, f.height));
-    drop(delivered);
+    if d.epoch != epoch || h.state.stop.load(Ordering::Acquire) {
+        return 0;
+    }
+    let Some(f) = d.pending.take() else { return 0 };
+    d.delivered = Some((f.width, f.height));
+    drop(d);
     unsafe { cb(context, f.bytes.as_ptr(), f.width, f.height) };
     1
 }
 
 #[no_mangle]
 pub extern "C" fn iris_mobile_presented(handle: Option<&IrisMobile>) -> i32 {
+    iris_mobile_presented_at(handle, 1)
+}
+
+#[no_mangle]
+pub extern "C" fn iris_mobile_presented_at(handle: Option<&IrisMobile>, epoch: u32) -> i32 {
     let Some(h) = handle else { return -1 };
-    if h.state.stop.load(Ordering::Acquire) || !h.state.delivered.lock().is_ok_and(|d| d.is_some())
-    {
+    let Ok(mut d) = h.state.display.lock() else {
+        return -1;
+    };
+    if d.epoch != epoch {
+        return -2;
+    }
+    if h.state.stop.load(Ordering::Acquire) || d.delivered.is_none() {
         return -1;
     }
-    h.state.presented.store(true, Ordering::Release);
+    d.presented = true;
     0
 }
 
@@ -189,16 +292,31 @@ pub unsafe extern "C" fn iris_mobile_input(
     handle: Option<&IrisMobile>,
     action: *const c_char,
 ) -> i32 {
+    unsafe { iris_mobile_input_at(handle, 1, action) }
+}
+
+/// # Safety
+/// Same obligations as iris_mobile_input. Do not relabel queued input on retries.
+#[no_mangle]
+pub unsafe extern "C" fn iris_mobile_input_at(
+    handle: Option<&IrisMobile>,
+    epoch: u32,
+    action: *const c_char,
+) -> i32 {
     let Some(h) = handle else { return -1 };
+    let Ok(status) = h.state.status.lock() else {
+        return -1;
+    };
+    if !h.state.display.lock().is_ok_and(|d| d.epoch == epoch) {
+        return -2;
+    }
     if h.state.stop.load(Ordering::Acquire)
-        || !h
-            .state
-            .status
-            .lock()
-            .is_ok_and(|s| s.phase == Phase::Streaming && s.control_granted)
+        || status.phase != Phase::Streaming
+        || !status.control_granted
     {
         return -1;
     }
+    drop(status);
     let Some(a) = unsafe { string(action, 2048) }
         .and_then(|s| serde_json::from_str(&s).ok())
         .filter(allowed)
@@ -206,7 +324,7 @@ pub unsafe extern "C" fn iris_mobile_input(
         return -1;
     };
     let motion = matches!(a, Action::Move(..));
-    if h.input.try_send(a).is_err() {
+    if h.input.try_send((epoch, a)).is_err() {
         // Never lose a key-up and keep injecting with an unknown modifier state.
         if !motion {
             h.state.stop.store(true, Ordering::Release);
@@ -244,5 +362,47 @@ mod tests {
         assert!(!allowed(&Action::Text("line\nfeed".into())));
         assert!(!allowed(&Action::Text("tab\t".into())));
         assert!(!allowed(&Action::Button(100, 500, 0, true)));
+    }
+}
+
+#[cfg(test)]
+mod epochs {
+    use super::*;
+
+    #[test]
+    fn stale_ack_and_actions_cannot_escape_a_replaced_transport() {
+        let state = Arc::new(State::default());
+        let (input, rx) = bounded(4);
+        let handle = IrisMobile {
+            state,
+            input,
+            worker: std::thread::spawn(|| {}),
+        };
+        let h = Some(&handle);
+        handle.state.begin(1);
+        let command = c"\"Release\"".as_ptr();
+        assert_eq!(iris_mobile_presented_at(h, 1), -1);
+        assert_eq!(unsafe { iris_mobile_input_at(h, 1, command) }, -1);
+        handle.state.display.lock().unwrap().delivered = Some((2, 2));
+        assert_eq!(iris_mobile_presented_at(h, 1), 0);
+        handle.state.begin(2);
+        assert_eq!(iris_mobile_presented_at(h, 1), -2);
+        assert_eq!(iris_mobile_presented_at(h, 2), -1);
+        {
+            let mut d = handle.state.display.lock().unwrap();
+            assert!(!d.presented && d.delivered.is_none());
+            d.delivered = Some((4, 4));
+        }
+        assert_eq!(iris_mobile_presented_at(h, 2), 0);
+        {
+            let mut s = handle.state.status.lock().unwrap();
+            s.set(Phase::Streaming, "");
+            s.control_granted = true;
+        }
+        assert_eq!(unsafe { iris_mobile_input_at(h, 1, command) }, -2);
+        assert_eq!(unsafe { iris_mobile_input_at(h, 2, command) }, 0);
+        assert_eq!(rx.try_recv(), Ok((2, Action::Release)));
+        assert!(rx.is_empty());
+        handle.worker.join().unwrap();
     }
 }

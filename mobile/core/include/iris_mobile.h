@@ -10,7 +10,22 @@ typedef struct IrisMobile IrisMobile;
  * Compile native/rtc.cpp alongside libiris_mobile.a, and link MiniRTC. */
 IrisMobile *iris_mobile_open(const char *server, const char *invite,
                             const char *expected_peer, int hardware, int relay);
-/* Poll into >=2048 bytes. JSON object {phase,checkCode,message,control,route,peerId,rtt}.
+/* Named pairing is opt-in. seed is exactly 32 secure random bytes.
+ * Persist a verified peerId only after phase == streaming. Server URLs
+ * are private. peers is a comma-separated list of saved public keys.
+ * Snapshot and endpoint return UTF-8 length before NUL, or -1 on failure. */
+typedef struct IrisDirectory IrisDirectory;
+int iris_mobile_endpoint(const char *server, char *out, size_t capacity);
+IrisDirectory *iris_mobile_directory(const uint8_t *seed, const char *server,
+                                     const char *peers);
+/* >=16384 bytes. JSON {connected:bool,online:[id,...]} */
+int iris_mobile_snapshot(const IrisDirectory *, char *out, size_t capacity);
+void iris_mobile_sign_out(IrisDirectory *);
+IrisMobile *iris_mobile_pair(const uint8_t *seed, const char *server,
+                             const char *invite, int hardware, int relay);
+IrisMobile *iris_mobile_dial(const IrisDirectory *, const char *peer,
+                             int hardware, int relay);
+/* Poll into >=2048 bytes. JSON object {phase,checkCode,message,control,route,peerId,rtt,epoch}.
  * phase is connecting, waiting (show 6-digit checkCode), granted, streaming, ended, error.
  * Returns byte count excluding NUL, or -1. */
 int iris_mobile_status(const IrisMobile *, char *json, size_t capacity);
@@ -25,6 +40,12 @@ int iris_mobile_presented(const IrisMobile *);
  * {"Wheel":[0,1]}, {"Key":[4,true]}, {"Text":"你好"}, or "Release".
  * 0 = queued, -1 = invalid, full, or not authorized. */
 int iris_mobile_input(const IrisMobile *, const char *action_json);
+/* Epoch is 1 for initial transport and changes before every rejoin.
+ * Reject stale frames with 0, stale input/presentation with -2.
+ * The legacy functions above are pinned to epoch 1. */
+int iris_mobile_frame_at(const IrisMobile *, uint32_t epoch, IrisMobileFrame, void *);
+int iris_mobile_presented_at(const IrisMobile *, uint32_t epoch);
+int iris_mobile_input_at(const IrisMobile *, uint32_t epoch, const char *action_json);
 /* Stop may race polling. Close once off main thread after all users have stopped. */
 void iris_mobile_stop(const IrisMobile *);
 void iris_mobile_close(IrisMobile *);
