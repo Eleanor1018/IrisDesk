@@ -55,6 +55,7 @@ final class SurfaceScrollView: UIScrollView {
         setZoomScale(1.0, animated: animated)
         if !animated {
             contentOffset = .zero
+            surface.updateResolution()
             panGestureRecognizer.isEnabled = false
         }
     }
@@ -62,6 +63,17 @@ final class SurfaceScrollView: UIScrollView {
     override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
         if newWindow == nil { onDetach?() }
+    }
+}
+
+extension VideoSurface {
+    func updateResolution() {
+        guard let scroll = superview as? SurfaceScrollView, !scroll.isZooming else { return }
+        let scale = metalLayer.contentsScale
+        let canvas = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+        guard canvas.width > 0, canvas.height > 0 else { return }
+        let size = VideoGeometry.drawableSize(canvas: canvas, video: videoSize, zoom: scroll.zoomScale)
+        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
     }
 }
 
@@ -175,9 +187,9 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
         }
 
         func updateCanControl(_ value: Bool) {
-            let previous = canControl
+            guard canControl != value else { return }
             canControl = value
-            if previous && !value { cancelActiveInput(notifySession: false) }
+            cancelActiveInput(notifySession: false)
         }
 
         func cancelActiveInput(notifySession: Bool) {
@@ -188,10 +200,10 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             scrollAccumX = 0
             scrollAccumY = 0
             for gesture in [tapGesture, longPressGesture, dragGesture, scrollGesture].compactMap({ $0 }) {
-                if gesture.state == .began || gesture.state == .changed {
-                    gesture.isEnabled = false
-                    gesture.isEnabled = true
-                }
+                // A pending long press or tap is still .possible. It must
+                // not carry across rotation, a system prompt or a new grant.
+                gesture.isEnabled = false
+                gesture.isEnabled = true
             }
             if notifySession { session.suspendInput() }
         }
@@ -215,12 +227,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
 
         private func normalizedPoint(at location: CGPoint, clamp: Bool) -> CGPoint? {
             guard let surface else { return nil }
-            let rect = surface.contentRect
-            guard rect.width > 1, rect.height > 1 else { return nil }
-            if !clamp && !rect.contains(location) { return nil }
-            let nx = (location.x - rect.minX) / rect.width
-            let ny = (location.y - rect.minY) / rect.height
-            return CGPoint(x: min(max(nx, 0), 1), y: min(max(ny, 0), 1))
+            return VideoGeometry.point(location, in: surface.contentRect, clamp: clamp)
         }
 
         private func panOrigin(for pan: UIPanGestureRecognizer) -> CGPoint? {
@@ -290,6 +297,10 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             case .began:
                 scrollAccumX = 0
                 scrollAccumY = 0
+                if canControl, let origin = panOrigin(for: recognizer),
+                   let point = normalizedPoint(at: origin, clamp: false) {
+                    session.move(point)
+                }
                 emitScroll(from: recognizer)
             case .changed:
                 emitScroll(from: recognizer)
@@ -337,6 +348,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
 
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
             scrollView.panGestureRecognizer.isEnabled = scale > 1.01
+            surface?.updateResolution()
             reportZoomScale(scale)
         }
 

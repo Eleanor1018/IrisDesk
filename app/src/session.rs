@@ -7,12 +7,14 @@ use crate::{
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, Feedback, Frame, View},
     protocol::{Action, EndReason, Message},
+    refresh::Refresh,
     tools::{Bus, Command, Tools},
     transport::{Transport, ViewerLogin},
     Controller,
 };
 use crossbeam_channel::Receiver;
 use iris_input::Input;
+use iris_session::{Health, Step, HEARTBEAT};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -24,78 +26,6 @@ use tauri::Manager;
 
 const UNEXPECTED: &str = "会话消息与当前授权状态不符";
 const LOST: &str = "连接已中断，按键和权限已释放。请重新邀请";
-const HEARTBEAT: Duration = Duration::from_secs(1);
-const GRACE: Duration = Duration::from_secs(8);
-
-// A desktop can stop issuing damage notifications immediately. Give the
-// encoder a few more chances to restore detail after a small keyframe.
-struct Refresh {
-    frame: Frame,
-    captured: Instant,
-    sent: Instant,
-}
-
-impl Refresh {
-    fn next(
-        slot: &mut Option<Self>,
-        now: Instant,
-        awaiting_ack: bool,
-        decoded: Option<(i32, i32)>,
-    ) -> Option<&Frame> {
-        let sample = slot.as_ref()?;
-        // Give a native-size frame a few refinement passes. A downscaled
-        // decoder may still be waiting for MiniRTC's next upgrade window.
-        let (seconds, interval_ms) = match decoded {
-            Some(size) if size == (sample.frame.width, sample.frame.height) => (2, 400),
-            // MiniRTC needs several samples per upgrade. Stop as soon as
-            // detail returns, even if the retry budget has not expired.
-            Some(_) => (24, 100),
-            None => (6, 400),
-        };
-        if !awaiting_ack && now.duration_since(sample.captured) >= Duration::from_secs(seconds) {
-            *slot = None;
-            return None;
-        }
-        let interval = Duration::from_millis(if awaiting_ack { 140 } else { interval_ms });
-        let sample = slot.as_mut()?;
-        if now.duration_since(sample.sent) < interval {
-            return None;
-        }
-        sample.sent = now;
-        Some(&sample.frame)
-    }
-}
-
-#[derive(PartialEq, Debug)]
-enum Step {
-    Connecting,
-    Requested,
-    Approving,
-    Starting,
-    Granted,
-    Active,
-}
-
-impl Step {
-    fn expired(&self, silent: Duration, directory_lost: impl FnOnce() -> bool) -> bool {
-        silent > GRACE || (*self == Self::Active && silent >= HEARTBEAT * 3 && directory_lost())
-    }
-
-    // Approval and OS permission prompts belong to one attempt only. A
-    // queued approval must never be consumed by a replacement transport.
-    fn can_start_retry(&self, negotiating: bool) -> bool {
-        *self == Self::Active || (*self == Self::Connecting && negotiating)
-    }
-
-    fn can_resume(&self, recovering: bool, automatic_capture: bool) -> bool {
-        match self {
-            Self::Active => true,
-            Self::Approving => false,
-            Self::Starting => recovering && automatic_capture,
-            Self::Connecting | Self::Requested | Self::Granted => recovering,
-        }
-    }
-}
 
 #[derive(PartialEq)]
 pub enum Exit {
@@ -112,6 +42,7 @@ struct Session<'a> {
     bus: Bus,
     tools_enabled: bool,
     tools: Option<Tools>,
+    holding_video: bool,
     switching: Option<(Capture, u8, Instant)>,
     first_frame: Option<Frame>,
     awaiting_screen: Option<Instant>,
@@ -131,7 +62,6 @@ struct Session<'a> {
     remote_mac: bool,
     share_clipboard: bool,
     clipboard_warning: &'static str,
-    last_seen: Instant,
     deadline: Instant,
     refresh: Option<Refresh>,
     frames: u32,
@@ -176,6 +106,7 @@ pub fn run(
         bus: app.state::<Controller>().tools.clone(),
         tools_enabled: false,
         tools: None,
+        holding_video: false,
         switching: None,
         first_frame: None,
         awaiting_screen: None,
@@ -195,7 +126,6 @@ pub fn run(
         remote_mac: false,
         share_clipboard: false,
         clipboard_warning,
-        last_seen: now,
         deadline: now,
         refresh: None,
         frames: 0,
@@ -349,11 +279,10 @@ impl Session<'_> {
         let mut sharing = None;
         let mut clipboard_at = Instant::now();
         let mut stats_at = Instant::now();
-        let mut heartbeat = Instant::now();
+        let mut health = Health::new(Instant::now());
         let mut check_at = Instant::now();
         let mut pending = Vec::new();
         let mut started = false;
-        let mut probing = false;
         let mut last_tick = SystemTime::now();
         while !stop.load(Ordering::Acquire) {
             // On macOS Instant can pause during sleep. Check elapsed wall time
@@ -373,7 +302,9 @@ impl Session<'_> {
             pending.extend(messages);
             if let Some(call) = self.call.as_mut() {
                 if !self.transport.ready() {
-                    call.check_deadline(Instant::now())?;
+                    call.check_deadline(Instant::now()).map_err(|context| {
+                        format!("{context}（{}）", self.transport.timeout_reason())
+                    })?;
                 }
                 call.publish(self.transport.take_private_invite(), self.transport.ready());
             }
@@ -405,27 +336,16 @@ impl Session<'_> {
                 let now = Instant::now();
                 if !started {
                     started = true;
-                    self.last_seen = now;
+                    health.received(now);
                     self.deadline = now + Duration::from_secs(120);
                     if !self.options.host() {
-                        let check = rand::random_range(0..1_000_000u32);
-                        self.status.lock().unwrap().show_check(check)?;
-                        let mut request = Message::request(
+                        let (check, request) = self.step.request(
                             cfg!(target_os = "macos"),
                             self.options.clipboard,
-                            check,
-                        );
-                        if let Message::Request {
-                            report_end,
-                            desktop_tools,
-                            ..
-                        } = &mut request
-                        {
-                            *desktop_tools = true;
-                            *report_end = true;
-                        }
+                            true,
+                        )?;
+                        self.status.lock().unwrap().show_check(check)?;
                         self.transport.send(request)?;
-                        self.step = Step::Requested;
                     }
                 }
                 if self.step != Step::Active && now > self.deadline {
@@ -439,29 +359,15 @@ impl Session<'_> {
                     }
                 }
                 // Never execute stale input after liveness expires.
-                let silent = now.saturating_duration_since(self.last_seen);
-                if self.step.expired(silent, || {
-                    self.call
-                        .as_ref()
-                        .is_some_and(|call| call.directory_lost_since(self.last_seen))
-                }) {
+                if !health.alive(self.step, now, self.call.as_deref()) {
                     self.network_lost = true;
                     return Err(LOST.into());
-                }
-                // Revalidate a possibly stale presence socket while media still
-                // has time to recover. This check alone never restarts a call.
-                if self.step == Step::Active && silent >= HEARTBEAT * 2 && !probing {
-                    if let Some(call) = &self.call {
-                        call.recheck_directory();
-                        probing = true;
-                    }
                 }
                 for msg in pending.drain(..) {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    self.last_seen = now;
-                    probing = false;
+                    health.received(now);
                     let before = self.capture.is_some();
                     self.receive(msg, &app)?;
                     // An unattended Request can synchronously initialize the
@@ -473,7 +379,7 @@ impl Session<'_> {
                 }
                 if let Ok(approval) = commands.try_recv() {
                     if let Some(call) = &self.call {
-                        call.check_access(&app)?;
+                        crate::calls::check_access(call, &app)?;
                     }
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
@@ -491,7 +397,7 @@ impl Session<'_> {
                         Ok(true) => {
                             self.permission = None;
                             if let Some(call) = &self.call {
-                                call.check_access(&app)?;
+                                crate::calls::check_access(call, &app)?;
                             }
                             if stop.load(Ordering::Acquire) {
                                 return Ok(());
@@ -512,7 +418,7 @@ impl Session<'_> {
                 if self.options.host() {
                     if self.step == Step::Starting && self.capture.is_some() {
                         if let Some(call) = &self.call {
-                            call.check_access(&app)?;
+                            crate::calls::check_access(call, &app)?;
                         }
                     }
                     if stop.load(Ordering::Acquire) {
@@ -523,9 +429,11 @@ impl Session<'_> {
                     if self.capture.is_some() && sharing.is_none() {
                         sharing = Some(crate::native::sharing(&app, self.control));
                     }
-                    if self.bus.paused() {
-                        // Do not transmit a host's file picker or reuse its
-                        // pending still image once the modal closes.
+                    if self.holding_video {
+                        // Drain once more after the guard drops. A frame queued
+                        // just before the dialog closed may contain the picker.
+                        self.holding_video = self.bus.paused();
+                        self.first_frame = None;
                         if let Some(capture) = &self.capture {
                             capture.take();
                         }
@@ -538,9 +446,8 @@ impl Session<'_> {
                 }
                 // The host waits for the authenticated request. Sending Alive
                 // first can race the viewer's connected callback on slow routes.
-                if self.step != Step::Connecting && now >= heartbeat {
+                if health.heartbeat_due(self.step, now) {
                     self.transport.send(Message::Alive)?;
-                    heartbeat = now + HEARTBEAT;
                 }
                 if self.step == Step::Active && !self.bus.paused() && now >= clipboard_at {
                     self.poll_clipboard()?;
@@ -696,7 +603,7 @@ impl Session<'_> {
                     if id.is_empty() || id != self.options.expected_peer || check >= 1_000_000 {
                         return Err(UNEXPECTED.into());
                     }
-                    call.check_access(app)?;
+                    crate::calls::check_access(call, app)?;
                     self.share_clipboard &= call.accepts_clipboard();
                     if let Some(approval) = automatic_approval(call.access, self.portal) {
                         return self.approve(approval);
@@ -709,35 +616,28 @@ impl Session<'_> {
                 }
                 crate::native::request_attention(app);
             }
-            Message::Grant {
-                control,
-                clipboard,
-                screen,
-                report_size,
-                desktop_tools,
-                ..
-            } if !host && self.step == Step::Requested => {
-                if clipboard && !self.options.clipboard {
-                    return Err(UNEXPECTED.into());
-                }
+            grant @ Message::Grant { .. } if !host => {
                 let peer = self.transport.wire.verified_peer().unwrap_or_default();
-                if !self.options.expected_peer.is_empty() && peer != self.options.expected_peer {
-                    return Err("设备身份不匹配".into());
-                }
+                let grant = self.step.grant(
+                    grant,
+                    &self.options.expected_peer,
+                    peer,
+                    self.options.clipboard,
+                    true,
+                )?;
                 self.status.lock().unwrap().peer_id = peer.to_owned();
-                self.screen = screen;
-                self.tools_enabled = desktop_tools;
-                self.decoded = report_size.then_some((0, 0));
-                self.control = control;
-                self.share_clipboard = clipboard;
-                if clipboard {
+                self.screen = grant.screen;
+                self.tools_enabled = grant.desktop_tools;
+                self.decoded = grant.report_size.then_some((0, 0));
+                self.control = grant.control;
+                self.share_clipboard = grant.clipboard;
+                if grant.clipboard {
                     self.open_clipboard();
                 } else if self.options.clipboard {
                     self.clipboard_warning = "对方未开启本次剪贴板同步";
                 }
                 self.view = Some(View::new(app.clone(), self.options.pixel_perfect));
                 self.transport.peer.accept_frames(&self.transport.remote);
-                self.step = Step::Granted;
                 self.deadline = Instant::now() + Duration::from_secs(20);
                 self.phase(Phase::Connecting, "对方已批准，正在等待首帧");
             }
@@ -857,8 +757,21 @@ impl Session<'_> {
             Action::Text(text) => input.text(&text),
         }
     }
+    fn prepare_dialog(&mut self) -> Result<(), String> {
+        if !self.options.host() {
+            return Ok(());
+        }
+        // A switch owns the first image through presentation. A pending
+        // dialog request alone must not discard that image or block retries.
+        if self.switching.is_some() || self.awaiting_screen.is_some() {
+            return Err("正在切换屏幕，请稍后重试".into());
+        }
+        self.pause_input()?;
+        self.holding_video = true;
+        Ok(())
+    }
     fn pause_input(&mut self) -> Result<(), String> {
-        if !self.control || !self.options.host() {
+        if !self.control {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -887,7 +800,7 @@ impl Session<'_> {
         let mut tools = self.tools.take().ok_or(UNEXPECTED)?;
         while let Ok(cmd) = tools.messages().try_recv() {
             if let Command::Pause(ack) = cmd {
-                let _ = ack.try_send(self.pause_input());
+                let _ = ack.try_send(self.prepare_dialog());
                 continue;
             }
             if matches!(cmd, Command::AllowSwitch(false)) {
@@ -899,7 +812,11 @@ impl Session<'_> {
                 Err(e) => tools.warn(e),
             }
         }
-        if self.awaiting_screen.is_none() && self.switching.is_none() && !self.bus.paused() {
+        if self.awaiting_screen.is_none()
+            && self.switching.is_none()
+            && !self.holding_video
+            && !self.bus.paused()
+        {
             if let Some((index, id)) = tools.take_switch() {
                 if self.capture.as_ref().is_some_and(|c| c.display_id() != id) {
                     started_capture = true;
@@ -975,11 +892,7 @@ impl Session<'_> {
                 return Ok(());
             }
             self.transport.peer.frame(&self.transport.remote, &frame)?;
-            self.refresh = Some(Refresh {
-                frame,
-                captured: now,
-                sent: now,
-            });
+            self.refresh = Some(Refresh::new(frame, now));
             self.frames += 1;
         } else if let Some(frame) = Refresh::next(
             &mut self.refresh,
@@ -1046,42 +959,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn early_recovery_requires_both_media_silence_and_directory_loss() {
-        assert!(!Step::Active.expired(HEARTBEAT * 2, || true));
-        assert!(!Step::Active.expired(HEARTBEAT * 3, || false));
-        assert!(Step::Active.expired(HEARTBEAT * 3, || true));
-        assert!(!Step::Approving.expired(HEARTBEAT * 4, || true));
-        assert!(Step::Active.expired(GRACE + Duration::from_millis(1), || false));
-    }
-
-    #[test]
-    fn retry_requires_unopened_ice_or_streaming_and_never_carries_approval() {
-        assert!(Step::Connecting.can_start_retry(true));
-        assert!(!Step::Connecting.can_start_retry(false));
-        for step in [
-            Step::Requested,
-            Step::Approving,
-            Step::Starting,
-            Step::Granted,
-        ] {
-            assert!(!step.can_start_retry(true));
-            assert!(!step.can_start_retry(false));
-        }
-        assert!(Step::Active.can_start_retry(false));
-        for step in [Step::Connecting, Step::Requested, Step::Granted] {
-            assert!(!step.can_resume(false, false));
-            assert!(step.can_resume(true, false));
-        }
-        for recovering in [false, true] {
-            assert!(Step::Active.can_resume(recovering, false));
-            assert!(!Step::Approving.can_resume(recovering, true));
-            assert!(!Step::Starting.can_resume(recovering, false));
-        }
-        assert!(Step::Starting.can_resume(true, true));
-        assert!(!Step::Starting.can_resume(false, true));
-    }
-
-    #[test]
     fn portal_control_always_requires_this_attempts_local_confirmation() {
         assert!(automatic_approval(Access::Ask, true).is_none());
         assert!(automatic_approval(Access::Control, true).is_none());
@@ -1091,67 +968,5 @@ mod tests {
         }
         let direct = automatic_approval(Access::Control, false).unwrap();
         assert!(direct.control && !direct.clipboard);
-    }
-
-    #[test]
-    fn decoder_feedback_shortens_or_extends_the_bounded_retry_window() {
-        let start = Instant::now();
-        for (size, limit) in [((4, 4), 2), ((2, 2), 24)] {
-            let mut sample = Some(Refresh {
-                frame: Frame {
-                    width: 4,
-                    height: 4,
-                    bytes: vec![128; 24].into(),
-                },
-                captured: start,
-                sent: start,
-            });
-            let delay = if size == (4, 4) { 400 } else { 100 };
-            let first = start + Duration::from_millis(delay);
-            assert!(Refresh::next(
-                &mut sample,
-                first - Duration::from_millis(1),
-                false,
-                Some(size)
-            )
-            .is_none());
-            assert!(Refresh::next(&mut sample, first, false, Some(size)).is_some());
-            let end = start + Duration::from_secs(limit);
-            assert!(
-                Refresh::next(&mut sample, end - Duration::from_secs(1), false, Some(size))
-                    .is_some()
-            );
-            assert!(Refresh::next(&mut sample, end, false, Some(size)).is_none());
-            assert!(sample.is_none());
-        }
-    }
-
-    #[test]
-    fn still_frame_retries_slow_after_ack_and_release_the_sample() {
-        let start = Instant::now();
-        let mut sample = Some(Refresh {
-            frame: Frame {
-                width: 2,
-                height: 2,
-                bytes: vec![128; 6].into(),
-            },
-            captured: start,
-            sent: start,
-        });
-        let mut due = |ms, pending| {
-            Refresh::next(
-                &mut sample,
-                start + Duration::from_millis(ms),
-                pending,
-                None,
-            )
-            .is_some()
-        };
-        assert!(!due(139, true));
-        assert!(due(140, true));
-        assert!(!due(539, false));
-        assert!(due(540, false));
-        assert!(!due(6000, false));
-        assert!(sample.is_none());
     }
 }

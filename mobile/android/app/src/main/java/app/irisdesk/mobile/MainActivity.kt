@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.remember
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
@@ -17,13 +18,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val actions = object : DeskActions by model {
-            override fun connect(invite: String, server: String, hardware: Boolean, relay: Boolean) {
-                model.connect(invite, server, hardware, relay)
-                if (model.needsPermission) permission.launch(LAN_PERMISSION)
+        setContent {
+            val state = model.state.collectAsStateWithLifecycle().value
+            val actions = remember(state.session) {
+                model.actions(state.session) { permission.launch(LAN_PERMISSION) }
             }
+            IrisDesk(state, actions)
         }
-        setContent { IrisDesk(model.state.collectAsStateWithLifecycle().value, actions) }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        model.foreground()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -32,7 +38,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        if (isChangingConfigurations) model.release() else model.disconnect()
+        if (isChangingConfigurations) model.release() else model.background()
         super.onStop()
     }
 }

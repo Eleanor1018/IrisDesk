@@ -9,6 +9,8 @@ private struct Status: Decodable {
     let checkCode: String
     let message: String
     let control: Bool
+    let epoch: UInt32
+    let peerId: String
 
     static func read(_ handle: OpaquePointer) throws -> Status {
         var buffer = [CChar](repeating: 0, count: 2048)
@@ -55,6 +57,22 @@ final class SessionController: ObservableObject {
     @Published private(set) var checkCode = ""
     @Published private(set) var errorMessage = ""
     @Published private(set) var canControl = false
+    @Published private(set) var epoch: UInt32 = 1
+
+    @Published private(set) var computers: [SavedComputer] = []
+    @Published private(set) var directoryMessage = ""
+    @Published private var damagedPairing: DamagedPairing?
+    var canResetPairing: Bool { active && phase == .idle && damagedPairing != nil }
+    var hasServer: Bool { profile != nil }
+
+    private var active = false
+    private var storageReady = false
+    private var generation = 0
+    private var profile: PairingProfile?
+    private var pairing: (profile: PairingProfile, name: String)?
+    private var directory: ComputerDirectory?
+    private var presence: Task<Void, Never>?
+    private var lastOnline: Set<String>?
 
     private var peer: Peer?
     private var renderer: VideoRenderer?
@@ -63,15 +81,143 @@ final class SessionController: ObservableObject {
     private var nextPoll: CFTimeInterval = 0
     private var acknowledged = false
 
-    func start(invite: String, server: String) {
-        guard phase == .idle else { return }
-        let code = invite.trimmingCharacters(in: .whitespacesAndNewlines)
-        let url = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !code.isEmpty, !code.utf8.contains(0), !url.utf8.contains(0),
-              let handle = iris_mobile_open(url, code, "", 1, 0) else {
-            errorMessage = "请检查邀请码和信令服务器地址。"
+    func foreground(_ value: Bool) {
+        guard active != value else { return }
+        active = value
+        if active {
+            store(.load)
+        } else {
+            stop()
+            generation &+= 1
+            storageReady = false
+            damagedPairing = nil
+            install(nil)
+        }
+    }
+
+    // Only the destructive confirmation action calls this method.
+    func resetPairing() {
+        guard canResetPairing, let damagedPairing,
+              UIApplication.shared.applicationState == .active else { return }
+        errorMessage = ""
+        store(.reset(damagedPairing))
+    }
+
+    private func store(_ operation: PairingStore) {
+        generation &+= 1
+        storageReady = false
+        damagedPairing = nil
+        operation.run { [weak self, generation] result in
+            guard let self, self.active, self.generation == generation else { return }
+            switch result {
+            case .success(let next):
+                self.storageReady = true
+                self.install(next)
+            case .failure(let error):
+                // A failed read must never be treated as an empty keychain.
+                if case .save = operation { self.storageReady = true }
+                self.damagedPairing = error as? DamagedPairing
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func install(_ next: PairingProfile?) {
+        presence?.cancel()
+        presence = nil
+        directory = nil
+        profile = next
+        lastOnline = nil
+        computers = next?.computers(online: []) ?? []
+        directoryMessage = ""
+        guard let next else { return }
+        directory = ComputerDirectory(next)
+        guard directory != nil else {
+            directoryMessage = "无法连接设备目录。"
             return
         }
+        presence = Task { [weak self] in
+            while !Task.isCancelled {
+                guard self != nil else { return }
+                self?.pollDirectory()
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func pollDirectory() {
+        // The directory socket stays live during streaming, but the roster
+        // is visible only on the home screen. Keep it out of the frame loop.
+        guard phase == .idle, let profile, let directory else { return }
+        let online = directory.online()
+        if lastOnline != online {
+            lastOnline = online
+            computers = profile.computers(online: online ?? [])
+        }
+        let message = online == nil ? "正在连接设备目录…" : ""
+        if directoryMessage != message { directoryMessage = message }
+    }
+
+    func forget(_ id: String) {
+        guard active, phase == .idle, storageReady, let profile, profile.names[id] != nil else { return }
+        errorMessage = ""
+        store(.save(profile.removing(id)))
+    }
+
+    func dial(_ id: String) {
+        guard active, phase == .idle, storageReady, profile?.names[id] != nil else { return }
+        guard let handle = directory?.dial(id) else {
+            pollDirectory()
+            errorMessage = "电脑已离线或正在连接，请稍后重试。"
+            return
+        }
+        begin(handle)
+    }
+
+    func start(invite: String, server: String, name: String = "") {
+        guard active, phase == .idle else { return }
+        let code = invite.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alias = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wan = code.hasPrefix("WAN1-")
+        guard !code.isEmpty, !code.utf8.contains(0) else {
+            errorMessage = "请检查共享码。"
+            return
+        }
+        var url = ""
+        if wan {
+            let requested = address.isEmpty ? profile?.server ?? "" : address
+            guard let endpoint = ComputerDirectory.endpoint(requested) else {
+                errorMessage = "请先在设置中填写有效的服务器地址。"
+                return
+            }
+            url = endpoint
+        }
+        let opened: OpaquePointer?
+        if wan && !alias.isEmpty {
+            guard storageReady else { errorMessage = "配对信息暂不可用，请稍后再试。"; return }
+            guard PairingProfile.validName(alias) else { errorMessage = "请检查电脑名称。"; return }
+            do {
+                let identity = try PairingProfile.prepare(server: url, existing: profile)
+                opened = identity.seed.withUnsafeBytes {
+                    iris_mobile_pair($0.bindMemory(to: UInt8.self).baseAddress, url, code, 1, 0)
+                }
+                if opened != nil { pairing = (identity, alias) }
+            } catch {
+                errorMessage = error.localizedDescription
+                return
+            }
+        } else {
+            opened = iris_mobile_open(url, code, "", 1, 0)
+        }
+        guard let handle = opened else {
+            errorMessage = "请检查共享码和服务器地址。"
+            return
+        }
+        begin(handle)
+    }
+
+    private func begin(_ handle: OpaquePointer) {
         errorMessage = ""
         peer = Peer(handle)
         phase = .connecting
@@ -94,12 +240,22 @@ final class SessionController: ObservableObject {
         link?.invalidate()
         link = nil
         peer = nil
-        renderer = nil
+        pairing = nil
+        resetMedia()
+        epoch = 1
+        phase = .idle
+        if active { pollDirectory() }
+    }
+
+    private func resetMedia() {
+        // The new epoch creates a new SwiftUI surface. Even when a poll
+        // skips directly to its grant, never draw on the previous layer.
         surface = nil
+        renderer = nil
         canControl = false
         acknowledged = false
         checkCode = ""
-        phase = .idle
+        nextPoll = 0
     }
 
     private func fail(_ reason: String) {
@@ -108,6 +264,11 @@ final class SessionController: ObservableObject {
     }
 
     private func update(_ status: Status) throws {
+        if status.epoch != epoch {
+            resetMedia()
+            epoch = status.epoch
+            phase = .connecting
+        }
         if checkCode != status.checkCode { checkCode = status.checkCode }
         switch status.phase {
         case .connecting, .waiting:
@@ -120,6 +281,15 @@ final class SessionController: ObservableObject {
             }
         case .streaming:
             guard acknowledged else { return fail("首帧未确认，已停止连接。") }
+            if let request = pairing {
+                pairing = nil
+                do {
+                    let next = try request.profile.adding(verified: status.peerId, name: request.name)
+                    store(.save(next))
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
             if phase != .streaming { phase = .streaming }
             if canControl != status.control { canControl = status.control }
         case .error:
@@ -141,15 +311,14 @@ final class SessionController: ObservableObject {
         }
         guard let renderer, let surface, UIApplication.shared.applicationState == .active else { return }
         do {
-            try renderer.draw(peer.handle, on: surface, awaitingFirst: !acknowledged) {
-                [weak self, weak peer, weak surface] in
+            try renderer.draw(peer.handle, epoch: epoch, on: surface, awaitingFirst: !acknowledged) {
+                [weak self, weak peer, weak surface, epoch] in
                 guard let self, let peer, let surface, self.peer === peer, self.surface === surface,
-                      surface.window != nil, UIApplication.shared.applicationState == .active,
+                      self.epoch == epoch, surface.window != nil,
+                      UIApplication.shared.applicationState == .active,
                       self.phase == .presenting, !self.acknowledged else { return }
-                if iris_mobile_presented(peer.handle) == 0 {
-                    self.acknowledged = true
-                    self.nextPoll = 0
-                }
+                self.nextPoll = 0
+                if iris_mobile_presented_at(peer.handle, epoch) == 0 { self.acknowledged = true }
             }
         } catch {
             fail("无法显示远程画面。")
@@ -162,9 +331,17 @@ final class SessionController: ObservableObject {
             // A scene interruption must still be able to release modifiers.
             guard case .release = action else { return }
         }
-        guard let json = try? action.encode(), iris_mobile_input(peer.handle, json) == 0 else {
+        guard let json = try? action.encode() else { return fail("无法编码远程操作。") }
+        switch iris_mobile_input_at(peer.handle, epoch, json) {
+        case 0: break
+        case -2:
+            // The transport advanced between polls. Drop the rest of this
+            // gesture or chord and wait for a fresh grant and displayed frame.
+            resetMedia()
+            phase = .connecting
+        default:
             if case .move = action { return }
-            return fail("远程输入中断，已停止连接。")
+            fail("远程输入中断，已停止连接。")
         }
     }
 

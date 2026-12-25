@@ -1,0 +1,667 @@
+//! A paired call outlives any single transport. Only the viewer may start
+//! the next round. An authenticated directory offer never grants control.
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use iris_directory::{Directory, Hints, Letter, Note};
+use iris_link::{
+    model::{Access, Options, Phase, Shared},
+    transport::ViewerLogin,
+};
+use iris_protocol::EndReason;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
+
+/// One random identifier per outgoing call. All its transports share the ID.
+pub fn random_id() -> String {
+    format!(
+        "{:032x}{:032x}",
+        rand::random::<u128>(),
+        rand::random::<u128>()
+    )
+}
+
+pub struct Route {
+    pub server: String,
+    endpoint: String,
+    local: String,
+    pub peer: String,
+    pub sender: iris_directory::Sender,
+    generation: Arc<()>,
+}
+
+impl Route {
+    /// Bind a call to a live registration. The display name may be an opaque
+    /// alias for the private signaling URL. Keep a new generation per login.
+    pub fn online(
+        directory: &Directory,
+        server: &str,
+        peer: &str,
+        generation: Arc<()>,
+    ) -> Result<Self, String> {
+        if !directory.sender.snapshot().online.contains(peer) {
+            return Err("该设备已离线".into());
+        }
+        Ok(Self {
+            server: server.into(),
+            endpoint: directory.endpoint.clone(),
+            local: directory.id.clone(),
+            peer: peer.into(),
+            sender: directory.sender.clone(),
+            generation,
+        })
+    }
+
+    pub fn current(&self, generation: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.generation, generation)
+    }
+}
+
+pub struct Inbox {
+    pub peer: String,
+    id: String,
+    tx: Sender<Letter>,
+    sender: iris_directory::Sender,
+    generation: Arc<()>,
+}
+
+impl Inbox {
+    /// Consume letters for this exact registration, contact and call. Return
+    /// anything unrelated to the caller (e.g. an incoming call while busy).
+    /// End is call-wide and bypasses both the round check and the bounded
+    /// queue, so a full inbox cannot postpone cancellation.
+    pub fn deliver(
+        &self,
+        source: &Arc<()>,
+        peer: &str,
+        letter: Letter,
+        stop: &AtomicBool,
+        remote_end: &Mutex<Option<EndReason>>,
+    ) -> Option<Letter> {
+        if !Arc::ptr_eq(source, &self.generation)
+            || self.peer != peer
+            || self.id != letter.call
+            || matches!(letter.note, Note::Wake(_) | Note::WakeResult(_))
+        {
+            return Some(letter);
+        }
+        if letter.note == Note::End {
+            let mut remote = remote_end.lock().unwrap();
+            if !stop.swap(true, Ordering::AcqRel) {
+                *remote = Some(letter.hints.ended.unwrap_or(EndReason::Stopped));
+            }
+        } else {
+            let _ = self.tx.try_send(letter);
+        }
+        None
+    }
+
+    // End is call-wide. Enqueue it before removing mutual visibility,
+    // without waiting for the media thread to finish teardown.
+    pub fn end(&self) {
+        self.sender.send(
+            &self.peer,
+            Letter {
+                hints: Hints::default(),
+                call: self.id.clone(),
+                round: 0,
+                note: Note::End,
+            },
+        );
+    }
+}
+
+// The round is monotonic for the whole call. Only a confirmed presentation
+// replenishes the retry budget. A fresh invitation alone is not a recovery.
+#[derive(Default)]
+struct Recovery {
+    round: u32,
+    attempts: u8,
+    deadline: Option<Instant>,
+    first_dial: Option<Instant>,
+}
+
+const RECOVERY_LIMIT: &str = "多次重连未成功，请检查网络后重新连接";
+const FIRST_DIAL_WINDOW: Duration = Duration::from_secs(35);
+
+impl Recovery {
+    fn dialing(now: Instant) -> Self {
+        Self {
+            first_dial: Some(now),
+            ..Self::default()
+        }
+    }
+
+    fn retry_open(&self, now: Instant) -> bool {
+        self.first_dial
+            .is_none_or(|start| self.attempts == 0 && now < start + FIRST_DIAL_WINDOW)
+    }
+
+    fn advance(&mut self, now: Instant) -> Result<(), String> {
+        // An ICE failure before either side can ask for permission gets
+        // one fresh offer within the original dial window.
+        if !self.retry_open(now) {
+            return Err("首次连接未成功，请重新连接".into());
+        }
+        let until = self
+            .first_dial
+            .map_or(now + Duration::from_secs(60), |start| {
+                start + FIRST_DIAL_WINDOW
+            });
+        if self.attempts >= 3 || now >= *self.deadline.get_or_insert(until) {
+            return Err(RECOVERY_LIMIT.into());
+        }
+        self.round = self.round.checked_add(1).ok_or(RECOVERY_LIMIT)?;
+        self.attempts += 1;
+        Ok(())
+    }
+
+    fn backoff(&self) -> Duration {
+        Duration::from_millis(match self.attempts {
+            0 | 1 => 0,
+            2 => 750,
+            _ => 1500,
+        })
+    }
+
+    fn requested(&self, msg: &Letter, can_start: bool) -> bool {
+        (can_start || self.attempts != 0)
+            && self.round.checked_add(1) == Some(msg.round)
+            && msg.note == Note::Dial
+    }
+
+    fn presented(&mut self) {
+        self.first_dial = None;
+        self.attempts = 0;
+        self.deadline = None;
+    }
+}
+
+pub struct Call {
+    pub end_reason: Option<EndReason>,
+    route: Route,
+    id: String,
+    recovery: Recovery,
+    rx: Receiver<Letter>,
+    pending_dial: Option<Letter>,
+    pub access: Access,
+    pub peer_accepts_clipboard: bool,
+    offer: Option<String>,
+    next: Instant,
+}
+
+impl Call {
+    pub fn new(route: Route, id: String, access: Access) -> (Inbox, Self) {
+        let (tx, rx) = bounded(16);
+        let inbox = Inbox {
+            peer: route.peer.clone(),
+            id: id.clone(),
+            tx,
+            sender: route.sender.clone(),
+            generation: route.generation.clone(),
+        };
+        (
+            inbox,
+            Self {
+                end_reason: None,
+                route,
+                id,
+                recovery: Recovery::dialing(Instant::now()),
+                rx,
+                pending_dial: None,
+                access,
+                peer_accepts_clipboard: false,
+                offer: None,
+                next: Instant::now(),
+            },
+        )
+    }
+
+    // Resume can re-establish a screen, but clipboard consent belongs to
+    // the first connection only. Never extend unattended access to copies.
+    pub fn accepts_clipboard(&self) -> bool {
+        self.access == Access::Ask && self.recovery.first_dial.is_some()
+    }
+
+    fn send(&self, note: Note, hints: Hints) -> bool {
+        self.route.sender.send(
+            &self.route.peer,
+            Letter {
+                call: self.id.clone(),
+                round: self.recovery.round,
+                hints,
+                note,
+            },
+        )
+    }
+
+    pub fn check_key(&self, key: Option<&iris_protocol::DeviceKey>) -> Result<(), String> {
+        if key.is_none_or(|key| key.id() != self.route.local) {
+            return Err("本机身份已更换".into());
+        }
+        Ok(())
+    }
+
+    pub fn route(&self) -> &Route {
+        &self.route
+    }
+
+    pub fn publish(&mut self, offer: Option<String>, ready: bool) {
+        if ready {
+            self.offer = None;
+            return;
+        }
+        if offer.is_some() {
+            self.offer = offer;
+            self.next = Instant::now();
+        }
+        if let Some(invite) = self.offer.as_ref().filter(|_| Instant::now() >= self.next) {
+            self.send(
+                Note::Offer(invite.clone()),
+                Hints {
+                    supports_clipboard: self.accepts_clipboard(),
+                    ..Hints::default()
+                },
+            );
+            self.next = Instant::now() + Duration::from_secs(2);
+        }
+    }
+
+    pub fn prepare(
+        &mut self,
+        options: &mut Options,
+        status: &Shared,
+        stop: &AtomicBool,
+    ) -> Result<Option<ViewerLogin>, String> {
+        // A signed offer cannot authorize switching identities, contacts or
+        // endpoints. Only the newly matched offer may set a private invite.
+        options.invite.clear();
+        self.peer_accepts_clipboard = false;
+        if !options.identity
+            || options.expected_peer != self.route.peer
+            || options.server != self.route.endpoint
+        {
+            return Err("呼叫目标或连接设置已变更".into());
+        }
+        if self.recovery.round == 0 && options.host() {
+            return Ok(None);
+        }
+        let reconnecting = self.recovering();
+        {
+            let mut s = status.lock().unwrap();
+            s.set(
+                Phase::Connecting,
+                if reconnecting {
+                    "正在重新连接"
+                } else {
+                    "正在联系设备"
+                },
+            );
+            s.reconnecting = reconnecting;
+        }
+        let now = Instant::now();
+        let mut end = self
+            .recovery
+            .first_dial
+            .map_or(now + Duration::from_secs(45), |start| {
+                start + FIRST_DIAL_WINDOW
+            });
+        if let Some(limit) = self.recovery.deadline {
+            end = end.min(limit);
+        }
+        // Back off the viewer's actual dial, never the host's notification:
+        // the viewer may already be joining an obsolete invitation.
+        let mut dial = if options.host() {
+            now
+        } else {
+            now + self.recovery.backoff()
+        };
+        let mut login: Option<ViewerLogin> = None;
+        let mut dialed = false;
+        while !stop.load(Ordering::Acquire) && Instant::now() < end {
+            if let Some(viewer) = &mut login {
+                viewer.poll()?;
+            }
+            // Either side may notice the old route is gone first. A host's
+            // hint cannot start a call or take the place of a viewer's Dial.
+            if self.pending_dial.is_none() && Instant::now() >= dial {
+                // While offline nothing is queued. Notice mutual presence
+                // without spending a full redial interval.
+                dial = Instant::now()
+                    + if self.send(
+                        Note::Dial,
+                        Hints {
+                            smooth: !options.text(),
+                            ..Hints::default()
+                        },
+                    ) {
+                        // Keep the login on this session thread. Only a matching
+                        // authenticated Offer below may transfer it to media.
+                        if !options.host() && !dialed {
+                            // A synchronous MiniRtcInit failure can fall back
+                            // to a normal login after the offer. TLS/login
+                            // results arrive asynchronously and stay fatal.
+                            dialed = true;
+                            login = ViewerLogin::start(options).ok();
+                        }
+                        Duration::from_secs(2)
+                    } else {
+                        // recv_timeout below already paces offline polls.
+                        Duration::ZERO
+                    };
+            }
+            let msg = if let Some(dial) = self.pending_dial.take() {
+                dial
+            } else {
+                let wake = (Instant::now() + Duration::from_millis(100)).min(end);
+                match self.rx.recv_deadline(wake) {
+                    Ok(msg) => msg,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return Err("设备呼叫已结束".into()),
+                }
+            };
+            if stop.load(Ordering::Acquire) || Instant::now() >= end {
+                break;
+            }
+            if msg.call != self.id {
+                continue;
+            }
+            // A host can fail before it has published any offer. The viewer
+            // still owns the next Dial and must never reuse the old invite.
+            if !options.host() && self.recovery.requested(&msg, false) {
+                login = None;
+                dialed = false;
+                self.advance()?;
+                dial = Instant::now() + self.recovery.backoff();
+                continue;
+            }
+            if msg.round != self.recovery.round {
+                continue;
+            }
+            match msg.note {
+                Note::Busy => return Err("设备忙，请稍后再试".into()),
+                Note::Dial if options.host() => return Ok(None),
+                Note::Offer(invite) if !options.host() => {
+                    // Pre-capability hosts reject the entire call if the media
+                    // request contains clipboard=true, even for a known peer.
+                    self.peer_accepts_clipboard =
+                        msg.hints.supports_clipboard && self.recovery.first_dial.is_some();
+                    options.invite = invite;
+                    options.validate()?;
+                    return Ok(login);
+                }
+                _ => {}
+            }
+        }
+        Err("设备未响应，请检查网络后重新连接".into())
+    }
+
+    pub fn advance(&mut self) -> Result<(), String> {
+        self.offer = None;
+        self.recovery.advance(Instant::now())?;
+        Ok(())
+    }
+
+    pub fn recovering(&self) -> bool {
+        self.recovery.attempts != 0
+    }
+
+    pub fn retry_open(&self) -> bool {
+        self.recovery.retry_open(Instant::now())
+    }
+
+    pub fn has_pending_dial(&self) -> bool {
+        self.pending_dial.is_some()
+    }
+
+    pub fn check_deadline(&self, now: Instant) -> Result<(), String> {
+        if self.recovery.deadline.is_some_and(|end| now >= end) {
+            if self.recovery.first_dial.is_some() {
+                return Err("首次连接超时，请重新连接".into());
+            }
+            return Err(RECOVERY_LIMIT.into());
+        }
+        Ok(())
+    }
+
+    pub fn recheck_directory(&self) {
+        self.route.sender.recheck();
+    }
+
+    pub fn directory_lost_since(&self, last_seen: Instant) -> bool {
+        self.route.sender.disconnected_since(last_seen)
+    }
+
+    pub fn presented(&mut self) {
+        self.recovery.presented();
+    }
+
+    pub fn retry_requested(&mut self, can_start: bool, gathering_stalled: bool) -> bool {
+        if !self.retry_open() {
+            return false;
+        }
+        if can_start && gathering_stalled && self.recovery.round == 0 {
+            return true;
+        }
+        if !can_start && !self.recovering() {
+            return false;
+        }
+        // Keep a matching Dial for prepare() instead of waiting for a resend.
+        self.pending_dial = self
+            .rx
+            .try_iter()
+            .take(16)
+            .find(|msg| msg.call == self.id && self.recovery.requested(msg, can_start));
+        self.pending_dial.is_some()
+    }
+}
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.send(
+            Note::End,
+            Hints {
+                ended: self.end_reason,
+                ..Hints::default()
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use iris_link::model::{Quality, Role};
+    use iris_protocol::DeviceKey;
+
+    // Reserve a loopback port so the directory cannot reach any real
+    // signaling service. Keep only the offline sender, never a live login.
+    fn offline_call() -> (Inbox, Call, Options) {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("wss://{}", socket.local_addr().unwrap());
+        let directory =
+            Directory::connect(&endpoint, DeviceKey::from_seed(&[1; 32]), vec![], |_, _| {})
+                .unwrap();
+        let peer = DeviceKey::from_seed(&[2; 32]).id();
+        let route = Route {
+            local: directory.id.clone(),
+            peer: peer.clone(),
+            sender: directory.sender.clone(),
+            endpoint: endpoint.clone(),
+            server: "opaque-alias".into(),
+            generation: Arc::new(()),
+        };
+        let (inbox, call) = Call::new(route, random_id(), Access::Ask);
+        let options = Options {
+            identity: true,
+            role: Role::Viewer,
+            expected_peer: peer,
+            server: endpoint,
+            invite: String::new(),
+            quality: Quality::Text,
+            hardware: false,
+            relay: false,
+            pixel_perfect: false,
+            clipboard: true,
+        };
+        (inbox, call, options)
+    }
+
+    #[test]
+    fn only_a_matching_registration_contact_and_call_can_cancel_even_when_full() {
+        let (inbox, _call, _) = offline_call();
+        let stop = AtomicBool::new(false);
+        let remote = Mutex::default();
+        let mut end = Letter {
+            call: inbox.id.clone(),
+            round: 0,
+            note: Note::End,
+            hints: Hints {
+                ended: Some(EndReason::Declined),
+                ..Default::default()
+            },
+        };
+        let send =
+            |source: &Arc<()>, peer: &str, msg| inbox.deliver(source, peer, msg, &stop, &remote);
+        let generation = &inbox.generation;
+        assert!(send(&Arc::new(()), &inbox.peer, end.clone()).is_some());
+        assert!(send(generation, "other", end.clone()).is_some());
+        let mut other = end.clone();
+        other.call = random_id();
+        assert!(send(generation, &inbox.peer, other).is_some());
+        assert!(!stop.load(Ordering::Acquire));
+        for _ in 0..16 {
+            assert!(send(
+                generation,
+                &inbox.peer,
+                Letter {
+                    note: Note::Dial,
+                    ..end.clone()
+                }
+            )
+            .is_none());
+        }
+        assert!(inbox.tx.is_full());
+        assert!(send(generation, &inbox.peer, end.clone()).is_none());
+        assert!(stop.load(Ordering::Acquire));
+        end.hints.ended = None;
+        assert!(send(generation, &inbox.peer, end).is_none());
+        assert_eq!(*remote.lock().unwrap(), Some(EndReason::Declined));
+    }
+
+    #[test]
+    fn retries_ignore_stale_or_future_offers_and_do_not_inherit_clipboard() {
+        let (inbox, mut call, mut options) = offline_call();
+        let stop = AtomicBool::new(false);
+        let status = Shared::default();
+        let offer = |round, token: &str| {
+            inbox
+                .tx
+                .try_send(Letter {
+                    call: inbox.id.clone(),
+                    round,
+                    note: Note::Offer(token.into()),
+                    hints: Hints {
+                        supports_clipboard: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap()
+        };
+        offer(0, "first");
+        call.prepare(&mut options, &status, &stop).unwrap();
+        assert!(call.peer_accepts_clipboard);
+        call.presented();
+        call.advance().unwrap();
+        offer(0, "stale");
+        offer(2, "future");
+        offer(1, "current");
+        call.prepare(&mut options, &status, &stop).unwrap();
+        assert_eq!(options.invite, "current");
+        assert!(!call.peer_accepts_clipboard);
+        assert!(!call.accepts_clipboard());
+    }
+
+    #[test]
+    fn changed_destination_or_closed_inbox_cannot_reuse_an_invite() {
+        let (inbox, mut call, mut options) = offline_call();
+        let stop = AtomicBool::new(false);
+        let status = Shared::default();
+        let mut wrong = options.clone();
+        wrong.server = "wss://other.test:443".into();
+        wrong.invite = "old".into();
+        assert!(call.prepare(&mut wrong, &status, &stop).is_err());
+        assert!(wrong.invite.is_empty());
+        assert!(call.check_key(None).is_err());
+        assert!(call
+            .check_key(Some(&DeviceKey::from_seed(&[2; 32])))
+            .is_err());
+        drop(inbox);
+        assert!(matches!(call.prepare(&mut options, &status, &stop),
+            Err(reason) if reason == "设备呼叫已结束"));
+    }
+
+    #[test]
+    fn initial_ice_retry_shares_the_dial_window_and_cannot_repeat() {
+        let start = Instant::now();
+        let mut recovery = Recovery::dialing(start);
+        let end = start + Duration::from_secs(35);
+        assert!(!recovery.retry_open(end));
+        assert!(recovery.retry_open(start));
+        assert!(Recovery::dialing(start).advance(end).is_err());
+        recovery.advance(start + Duration::from_secs(6)).unwrap();
+        assert!(!recovery.retry_open(start + Duration::from_secs(7)));
+        assert_eq!(recovery.deadline, Some(end));
+        assert!(recovery.advance(start + Duration::from_secs(7)).is_err());
+        recovery.presented();
+        recovery.advance(end).unwrap();
+        assert_eq!(recovery.deadline, Some(end + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn recovery_budget_resets_only_after_presentation_without_reusing_rounds() {
+        let start = Instant::now();
+        let mut recovery = Recovery::default();
+        for delay in [0, 750, 1500] {
+            recovery.advance(start).unwrap();
+            assert_eq!(recovery.backoff(), Duration::from_millis(delay));
+        }
+        assert!(recovery.advance(start).is_err());
+        recovery.presented();
+        let later = start + Duration::from_secs(120);
+        recovery.advance(later).unwrap();
+        assert_eq!(recovery.round, 4);
+        assert!(recovery.advance(later + Duration::from_secs(60)).is_err());
+    }
+
+    #[test]
+    fn only_the_immediately_following_dial_can_advance_a_pending_recovery() {
+        let mut recovery = Recovery::default();
+        let mut msg = Letter {
+            hints: Hints::default(),
+            call: "same".into(),
+            round: 1,
+            note: Note::Dial,
+        };
+        assert!(!recovery.requested(&msg, false));
+        assert!(recovery.requested(&msg, true));
+        recovery.advance(Instant::now()).unwrap();
+        for round in [0, 1, 3, u32::MAX] {
+            msg.round = round;
+            assert!(!recovery.requested(&msg, false));
+            assert!(!recovery.requested(&msg, true));
+        }
+        msg.round = 2;
+        for note in [Note::End, Note::Busy, Note::Offer(String::new())] {
+            msg.note = note;
+            assert!(!recovery.requested(&msg, false));
+            assert!(!recovery.requested(&msg, true));
+        }
+        msg.note = Note::Dial;
+        assert!(recovery.requested(&msg, false));
+        recovery.presented();
+        assert!(!recovery.requested(&msg, false));
+        assert!(recovery.requested(&msg, true));
+    }
+}

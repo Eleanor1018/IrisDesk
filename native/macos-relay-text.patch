@@ -1,0 +1,107 @@
+--- a/src/media/media_codec.h
++++ b/src/media/media_codec.h
+@@ -102,4 +102,5 @@
+
+   bool desktop_realtime_rate_control = true;
++  bool relay_path = false;
+   bool audio_fec_enabled = false;
+   ScalabilityMode scalability_mode = ScalabilityMode::kL1T1;
+@@ -204,4 +205,5 @@
+
+   virtual bool SupportsDynamicEncodingSpeedPriority() const { return false; }
++  virtual bool SupportsLargeRelayKeyframes() const { return false; }
+
+   virtual bool SupportsNativeFrameInput(
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -973,5 +973,5 @@
+          context.resolution_upgrade_probe_failure_count == 0 &&
+          now_ms - context.last_resolution_change_ms >= Window::kWindowMs &&
+-         HasFullDesktopRate(context, now_ms);
++         HasFullDesktopRate(context, now_ms, /*idr_budget=*/true);
+ }
+
+@@ -986,5 +986,6 @@
+   if (path != 0 &&
+       (path != 1 || !idr_budget || video_codec_type_ != VideoCodecType::H264 ||
+-       !bootstrap || context.resolution_upgrade_probe_failure_count != 0))
++       context.resolution_upgrade_probe_failure_count != 0 ||
++       (!bootstrap && (!context.codec || !context.codec->SupportsLargeRelayKeyframes()))))
+     return false;
+   if (!resolution_adapter_ ||
+@@ -4535,4 +4536,5 @@
+       if (!context || context->type != StreamType::kVideo) continue;
+       auto config = current_config;
++      config.relay_path = self->relay_path_state_.load() == 1;
+       config.max_frame_rate = frame_rate;
+       config.video_degradation_preference = preference;
+@@ -4761,4 +4763,5 @@
+       std::shared_lock lock(stream_senders_mutex_);
+       config = media_config_;
++      config.relay_path = relay_path_state_.load() == 1;
+       if (context->desired_target_bitrate.value_or(0) > 0) {
+         config.init_bitrate = *context->desired_target_bitrate;
+--- a/src/media/video/encode/video_toolbox/video_toolbox_encoder.h
++++ b/src/media/video/encode/video_toolbox/video_toolbox_encoder.h
+@@ -47,4 +47,5 @@
+
+   bool SupportsDynamicEncodingSpeedPriority() const override;
++  bool SupportsLargeRelayKeyframes() const override;
+
+   bool SupportsNativeFrameInput(
+--- a/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
++++ b/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
+@@ -47,5 +47,8 @@
+   int SetPrioritizeEncodingSpeedOverQuality(bool prioritize_speed);
+   int GetResolution(int* width, int* height);
++  bool SupportsLargeRelayKeyframes() const { return relay_hardware_active_.load(); }
++
+   std::string GetEncoderName() const {
++    if (SupportsLargeRelayKeyframes()) return "VideoToolbox (H.264 HW)";
+     if (temporal_layers_active_.load())
+       return hevc_ ? "VideoToolbox (H.265 L1T2)" : "VideoToolbox (H.264 L1T2)";
+@@ -102,4 +105,6 @@
+   bool prioritize_encoding_speed_ = false;
+   bool low_latency_active_ = false;
++  bool prefer_relay_hardware_ = false;
++  std::atomic<bool> relay_hardware_active_{false};
+   bool request_temporal_layers_ = false;
+   std::atomic<bool> temporal_layers_active_{false};
+@@ -207,4 +212,8 @@
+   desktop_realtime_rate_control_ = config.UseDesktopRealtimeRateControl();
+ #endif
++  // IrisDesk uses 30 fps for text and 60 fps for motion. Use the
++  // selected ICE route, including automatic fallback to a relay.
++  prefer_relay_hardware_ = config.relay_path && !hevc_ &&
++      config.UseDesktopRealtimeRateControl() && config.max_frame_rate == 30;
+   max_fps_ = config.max_frame_rate;
+   expected_fps_ = max_fps_;
+@@ -270,4 +279,19 @@
+   }
+ #else
++  // Low-latency rate control can spend too much on a resized IDR for
++  // the TURN pacer. Try the standard hardware controller first, retaining
++  // real-time scheduling, the pacer budget and no frame reordering.
++  relay_hardware_active_.store(false);
++  if (prefer_relay_hardware_) {
++    const auto require_hw = kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder;
++    CFDictionarySetValue(encoder_spec, require_hw, kCFBooleanTrue);
++    if (TryCompressionSession(width, height, encoder_spec, false, try_realtime_options,
++                              session_out) == 0) {
++      relay_hardware_active_.store(true);
++      CFRelease(encoder_spec);
++      return 0;
++    }
++    CFDictionaryRemoveValue(encoder_spec, require_hw);
++  }
+   CFDictionarySetValue(
+       encoder_spec, hevc_ ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+@@ -1282,4 +1306,8 @@
+ }
+
++bool VideoToolboxEncoder::SupportsLargeRelayKeyframes() const {
++  return impl_->SupportsLargeRelayKeyframes();
++}
++
+ std::string VideoToolboxEncoder::GetEncoderName() const { return impl_->GetEncoderName(); }
+ }  // namespace minirtc

@@ -23,12 +23,23 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target, fail_once, force_both, *, live=False):
+def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
     if live:
-        manifest = replace_once(manifest, 'path = "directory"', 'path = ' + crates + 'directory"')
+        for name in ("directory", "session"):
+            manifest = replace_once(manifest, f'path = "{name}"', 'path = ' + crates + name + '"')
+    if mobile:
+        # The mobile ABI and desktop must share the fixture-only directory CA.
+        library = repo / "mobile/core"
+        copy = temp / "mobile"
+        shutil.copytree(library / "src", copy / "src")
+        deps = (library / "Cargo.toml").read_text()
+        for name in ("directory", "session"):
+            deps = replace_once(deps, f'"../../crates/{name}"', f'"../{name}"')
+        (copy / "Cargo.toml").write_text(deps.replace('"../../crates/', crates))
+        manifest += '\niris-mobile = {path = "mobile"}\nserde_json = "1"\n'
     (temp / "Cargo.toml").write_text(manifest)
     shutil.copy(repo / "Cargo.lock", temp / "Cargo.lock")
     src = temp / "src"
@@ -46,10 +57,18 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 """
     main = replace_once(main, "use tauri::{Manager, State};", "")
     main = head + main.replace("#[tauri::command]", "") + (HERE / "scenario.rs").read_text()
+    if mobile:
+        shutil.copy(HERE / "mobile.rs", src)
+        main = replace_once(
+            main, "mod first_share;", "mod first_share;\nmod mobile;")
+        main = replace_once(main, "fn main() -> Result<(), String> {",
+                            "fn desktop() -> Result<(), String> {")
+        main += "\nfn main() -> Result<(), String> { mobile::run() }\n"
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
     shutil.copy(HERE / "first_share.rs", src)
-    for name in ("service.rs", "tools.rs", "transfer.rs"):
+    shutil.copy(HERE / "detail.rs", src)
+    for name in ("refresh.rs", "service.rs", "tools.rs", "transfer.rs"):
         shutil.copy(app / name, src)
     wake = (app / "wake.rs").read_text().replace("#[tauri::command]", "")
     # Even a regression in relay authorization cannot send a LAN broadcast.
@@ -62,15 +81,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
             body = replace_once(body, "relay: false,", "relay: true,")
         if file != "devices.rs":
             body = replace_once(body, "crate::vault::local_key(", "crate::vault::local_key(&app, ")
-        if fail_once == "allocation" and file == "calls.rs":
-            # Observe the real retry without injecting an error into Rust.
-            anchor = "self.recovery.advance(Instant::now())?;"
-            body = replace_once(body, anchor, anchor + """
-                if self.recovery.round == 1 {
-                    std::fs::write("failed-once", b"").unwrap();
-                }
-            """)
-        elif file == "session.rs" and fail_once and fail_once != "allocation":
+        if file == "session.rs" and fail_once and fail_once != "allocation":
             # Inject one failure in the temporary session copy only. The last
             # case lets a now-obsolete invitation race the next round's Dial.
             if fail_once == "host-after-offer":
@@ -105,6 +116,25 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
         subprocess.run(cargo, check=True, cwd=temp, env=env)
         return
 
+    # Both the app and shared call state must use the same fixture directory
+    # client. Keep every other library linked to its real checkout.
+    shared = repo / "crates/session"
+    copy = temp / "session"
+    shutil.copytree(shared / "src", copy / "src")
+    manifest = (shared / "Cargo.toml").read_text()
+    manifest = manifest.replace('path = "../', 'path = ' + crates)
+    manifest = replace_once(manifest, 'path = ' + crates + 'directory"', 'path = "../directory"')
+    (copy / "Cargo.toml").write_text(manifest)
+    if fail_once == "allocation":
+        # Observe the real retry without injecting an error into Rust.
+        source = copy / "src/call.rs"
+        anchor = "self.recovery.advance(Instant::now())?;"
+        source.write_text(replace_once(source.read_text(), anchor, anchor + """
+            if self.recovery.round == 1 {
+                std::fs::write("failed-once", b"").unwrap();
+            }
+        """))
+
     # Apple native-tls doesn't consult SSL_CERT_FILE. Trust only the fixture's
     # additional CA in the generated directory client, with hostname checks on.
     directory = repo / "crates/directory"
@@ -130,7 +160,10 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
-    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation, first_share=False):
+    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation,
+                 first_share=False, static_text=None, software_host=False):
+        self.static_text = static_text
+        self.software_host = software_host
         self.profile_path = f"/fixture-{os.urandom(12).hex()}" if first_share else ""
         self.fail_allocation = fail_allocation
         self.rejected = 0
@@ -270,6 +303,8 @@ async def run_client(binary, repo, temp, ca, wss, network):
     env["IRIS_FIXTURE_STOP"] = network.stop or ""
     env["IRIS_FIXTURE_HANDOVER"] = network.handover or ""
     env["IRIS_FIXTURE_PROFILE_PATH"] = network.profile_path
+    env["IRIS_FIXTURE_SOFTWARE_HOST"] = "1" if network.software_host else "0"
+    env["IRIS_FIXTURE_STATIC_TEXT"] = network.static_text or ""
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
@@ -363,8 +398,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="IrisDesk checkout")
     parser.add_argument("--target-dir", type=Path, help="optional, reusable Cargo build directory")
+    parser.add_argument("--mobile", action="store_true",
+                        help="pair and redial via the mobile ABI, then interrupt the relay")
     parser.add_argument("--first-share", action="store_true",
                         help="start from empty profiles, share by code, then call from the directory")
+    parser.add_argument("--software-host", action="store_true",
+                        help="disable hardware encoding on the static-text host only")
+    parser.add_argument("--static-text", nargs="?", const="1920x1080",
+                        choices=["1920x1080", "2560x1600", "2940x1912"],
+                        help="restore a static desktop over TURN (default 1080p) before interrupting the relay")
     parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
                                                 "initial-host", "initial-viewer", "allocation"],
                         help="simulate one failure during initial ICE or recovery")
@@ -377,6 +419,16 @@ def main():
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
+    if options.software_host and not options.static_text:
+        parser.error("--software-host requires --static-text")
+    if options.mobile:
+        if any((options.first_share, options.fail_once, options.stop_offline, options.static_text,
+                options.replacement_source, options.slow_turn)) or options.handover not in (None, "drop"):
+            parser.error("--mobile runs its own drop handover")
+        options.handover = "drop"
+    if options.static_text and any((options.first_share, options.handover, options.fail_once,
+                                    options.slow_turn)):
+        parser.error("--static-text uses a healthy relay without additional fault injection")
     if options.first_share and any((options.handover, options.fail_once, options.stop_offline,
                                     options.replacement_source, options.slow_turn)):
         parser.error("--first-share is independent of fault and delay scenarios")
@@ -405,9 +457,11 @@ def main():
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
         allocation = options.fail_once == "allocation"
-        build(repo, temp, target, options.fail_once, options.slow_turn or allocation)
+        build(repo, temp, target, options.fail_once, options.slow_turn or allocation or options.static_text or options.mobile,
+              mobile=options.mobile)
         network = Network(options.handover, str(source) if source else None,
-                          options.slow_turn, options.stop_offline, allocation, options.first_share)
+                          options.slow_turn, options.stop_offline, allocation, options.first_share,
+                          options.static_text, options.software_host)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():

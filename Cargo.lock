@@ -2375,11 +2375,14 @@ name = "iris-mobile"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "iris-directory",
  "iris-link",
  "iris-protocol",
+ "iris-session",
  "libc",
  "rand 0.9.5",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -2399,6 +2402,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "iris-session"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "iris-directory",
+ "iris-link",
+ "iris-protocol",
+ "rand 0.9.5",
+]
+
+[[package]]
 name = "iris-wan"
 version = "0.1.0"
 dependencies = [
@@ -2412,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "irisdesk"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2422,6 +2436,7 @@ dependencies = [
  "iris-input",
  "iris-link",
  "iris-protocol",
+ "iris-session",
  "iris-wan",
  "keepawake",
  "keyring",

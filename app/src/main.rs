@@ -14,6 +14,7 @@ mod wake;
 use iris_link::{model, transport};
 mod native;
 mod origin;
+mod refresh;
 mod service;
 use iris_protocol as protocol;
 mod session;
@@ -217,7 +218,7 @@ fn launch(
                     loop {
                         let login = if let Some(call) = paired.as_mut() {
                             let login = call.prepare(&mut options, &status, &stop)?;
-                            call.check_access(&app)?;
+                            crate::calls::check_access(call, &app)?;
                             login
                         } else {
                             None

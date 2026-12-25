@@ -1,6 +1,6 @@
 [package]
 name = "irisdesk"
-version = "0.3.8"
+version = "0.3.9"
 edition = "2021"
 publish = false
 
@@ -8,6 +8,7 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+iris-session = { path = "../crates/session" }
 iris-input = { path = "../crates/input" }
 iris-wan = { path = "../crates/wan" }
 iris-link = { path = "../crates/link" }

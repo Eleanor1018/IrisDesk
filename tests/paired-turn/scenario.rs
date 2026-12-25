@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod first_share;
+mod detail;
 
 fn wait(
     name: &str,
@@ -80,6 +81,16 @@ fn main() -> Result<(), String> {
     wait("mutual presence", &host, &viewer, |h, v| {
         h.peers[0].online && v.peers[0].online
     });
+    let static_text = benchmark.is_none()
+        && std::env::var("IRIS_FIXTURE_STATIC_TEXT").is_ok_and(|s| !s.is_empty());
+    let hw = std::env::var("IRIS_FIXTURE_SOFTWARE_HOST").as_deref() != Ok("1");
+    if static_text {
+        if !hw {
+            host.state::<Devices>().set_host_media(Quality::Text, false)?;
+        }
+        println!("DETAIL host hardware preference={hw}");
+    }
+    detail::ENABLED.store(static_text, SeqCst);
     calls::dial_peer(
         viewer.clone(),
         hid.clone(),
@@ -129,6 +140,23 @@ fn main() -> Result<(), String> {
             break;
         }
         if round == 1 {
+            if static_text {
+                let mut reported = false;
+                wait("native text detail restored without new captures", &host, &viewer, |h, v| {
+                    if !h.hardware.is_empty() {
+                        if !reported {
+                            println!("DETAIL host encoder={}", h.hardware);
+                            reported = true;
+                        }
+                        if cfg!(target_os = "macos") {
+                            let expected = if hw { "VideoToolbox (H.264 HW)" } else { "OpenH264" };
+                            assert!(h.hardware.contains(expected), "expected {expected} encoder");
+                        }
+                    }
+                    assert!(h.phase == Phase::Streaming && v.phase == Phase::Streaming);
+                    reported && detail::refined()
+                });
+            }
             interrupted = Some(Instant::now());
             std::fs::write("cut-turn", b"").unwrap();
             let fault = std::env::var("IRIS_FIXTURE_HANDOVER").unwrap_or_default();

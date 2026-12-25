@@ -11,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TIMEOUT: &str = "连接超时，请检查网络和防火墙后重新邀请";
 const OFFLINE: &str = "网络连接中断，已撤销授权。请重新生成一次性邀请";
 
 enum Deadline {
@@ -24,10 +23,10 @@ impl Deadline {
         Self::Connection(Instant::now() + Duration::from_secs(seconds))
     }
 
-    fn error(&self, now: Instant) -> Option<&'static str> {
+    fn error(&self, now: Instant, connection: &'static str) -> Option<&'static str> {
         match *self {
             Self::Invitation(at) if now >= at => Some(iris_wan::EXPIRED),
-            Self::Connection(at) if now >= at => Some(TIMEOUT),
+            Self::Connection(at) if now >= at => Some(connection),
             _ => None,
         }
     }
@@ -88,6 +87,16 @@ enum Ice {
 }
 
 impl Ice {
+    fn timeout_reason(self, relay_only: bool) -> &'static str {
+        match (self, relay_only) {
+            (Self::Waiting | Self::Starting, _) => "等待对方协商连接超时",
+            (Self::Gathering(_), true) => "申请 TURN 中继地址超时",
+            (Self::Gathering(_), false) => "获取可用网络地址超时",
+            (Self::Checking, true) => "验证 TURN 中继线路超时",
+            (Self::Checking, false) => "验证网络线路超时",
+        }
+    }
+
     // MiniRTC can emit Connecting twice, once when setting up the peer
     // and again when libnice starts checking the gathered candidates.
     fn progress(self, gathering: bool, now: Instant) -> Self {
@@ -292,6 +301,22 @@ impl Transport {
         }
         Ok(transport)
     }
+
+    /// Both the per-transport deadline and the shorter paired-call deadline
+    /// can expire. Describe the last observed phase, never a guessed cause,
+    /// remote ID, private server URL or one-time invitation.
+    pub fn timeout_reason(&self) -> &'static str {
+        if self.connected {
+            "确认媒体加密状态超时"
+        } else if self.link.is_some() {
+            "局域网连接协商超时"
+        } else if self.login_id.is_none() {
+            "登录信令服务器超时"
+        } else {
+            self.ice.timeout_reason(self.require_relay)
+        }
+    }
+
     /// A network interruption is distinct from authentication, peer rejection,
     /// a deliberate close, or a protocol error. The call owns the retry policy.
     pub fn interrupted(&self) -> bool {
@@ -433,7 +458,7 @@ impl Transport {
             return Err("原生事件队列溢出，已断开".into());
         }
         if !self.ready() {
-            if let Some(reason) = self.deadline.error(Instant::now()) {
+            if let Some(reason) = self.deadline.error(Instant::now(), self.timeout_reason()) {
                 self.interrupted = matches!(self.deadline, Deadline::Connection(_))
                     && self.login_id.is_some()
                     && !self.connected;
@@ -583,9 +608,16 @@ mod tests {
     fn unused_code_expiry_is_not_a_network_timeout() {
         let expires = Instant::now() + Duration::from_secs(600);
         let waiting = Deadline::Invitation(expires);
-        assert_eq!(waiting.error(expires - Duration::from_secs(300)), None);
-        assert_eq!(waiting.error(expires), Some(iris_wan::EXPIRED));
-        assert_eq!(Deadline::Connection(expires).error(expires), Some(TIMEOUT));
+        let detail = Ice::Checking.timeout_reason(true);
+        assert_eq!(
+            waiting.error(expires - Duration::from_secs(300), detail),
+            None
+        );
+        assert_eq!(waiting.error(expires, detail), Some(iris_wan::EXPIRED));
+        assert_eq!(
+            Deadline::Connection(expires).error(expires, detail),
+            Some(detail)
+        );
     }
 
     #[test]
@@ -860,6 +892,20 @@ mod tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::{interrupted, Duration, Ice, Instant};
+
+    #[test]
+    fn timeout_distinguishes_address_gathering_from_pair_checks() {
+        let now = Instant::now();
+        let gathering = Ice::Waiting.progress(true, now);
+        let checking = gathering.progress(false, now);
+        for relay_only in [true, false] {
+            let first = gathering.timeout_reason(relay_only);
+            let second = checking.timeout_reason(relay_only);
+            assert_ne!(first, second);
+            assert_eq!(first.contains("TURN"), relay_only);
+            assert_eq!(second.contains("TURN"), relay_only);
+        }
+    }
 
     #[test]
     fn repeated_gathering_neither_resets_the_timer_nor_reopens_the_checklist() {

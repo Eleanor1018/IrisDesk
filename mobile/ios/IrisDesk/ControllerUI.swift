@@ -54,6 +54,7 @@ struct IrisDeskApp: App {
                     ConnectingView(session: session)
                 case .presenting, .streaming:
                     SessionView(session: session)
+                        .id(session.epoch)
                 }
                 if scenePhase != .active {
                     Color(uiColor: .systemBackground)
@@ -62,11 +63,19 @@ struct IrisDeskApp: App {
             }
             .tint(IrisPalette.accent)
             .preferredColorScheme(session.phase == .presenting || session.phase == .streaming ? .dark : nil)
+            .onAppear {
+                session.foreground(true)
+            }
             .onChange(of: scenePhase) { newPhase in
-                if newPhase == .inactive {
+                switch newPhase {
+                case .active:
+                    session.foreground(true)
+                case .inactive:
                     session.suspendInput()
-                } else if newPhase == .background {
-                    session.stop()
+                case .background:
+                    session.foreground(false)
+                @unknown default:
+                    break
                 }
             }
         }
@@ -75,134 +84,355 @@ struct IrisDeskApp: App {
 
 private struct ConnectView: View {
     @ObservedObject var session: SessionController
-    @State private var invite = ""
+    @Environment(\.colorScheme) private var colorScheme
     @State private var server = ""
-    @FocusState private var focusedField: Field?
-
-    private enum Field: Hashable { case invite, server }
-
-    private var trimmedInvite: String {
-        invite.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    @State private var showConnect = false
+    @State private var showSettings = false
+    @State private var forgetTarget: SavedComputer?
 
     var body: some View {
-        GeometryReader { proxy in
+        ZStack(alignment: .top) {
+            Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
+            LinearGradient(
+                colors: [IrisPalette.accent.opacity(colorScheme == .dark ? 0.16 : 0.09), .clear],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 220)
+            .ignoresSafeArea(edges: .top)
+
             ScrollView {
-                VStack(spacing: 24) {
-                    Spacer(minLength: 12)
-                    VStack(spacing: 12) {
-                        IrisMark(size: 56)
-                        Text("IrisDesk")
-                            .font(.title2.weight(.semibold))
-                            .accessibilityAddTraits(.isHeader)
-                    }
-
-                    VStack(spacing: 0) {
-                        HStack(spacing: 12) {
-                            Image(systemName: "key.fill")
-                                .foregroundStyle(IrisPalette.accent)
-                                .frame(width: 22)
-                                .accessibilityHidden(true)
-                            SecureField("一次性邀请码", text: $invite)
-                                .focused($focusedField, equals: .invite)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled(true)
-                                .submitLabel(.go)
-                                .onSubmit(connect)
-                                .accessibilityLabel("一次性邀请码")
-                            pasteButton(label: "粘贴邀请码") { invite = $0 }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-
-                        Divider().padding(.leading, 48)
-
-                        HStack(spacing: 12) {
-                            Image(systemName: "network")
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22)
-                                .accessibilityHidden(true)
-                            TextField("信令服务器（可选）", text: $server)
-                                .focused($focusedField, equals: .server)
-                                .keyboardType(.URL)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled(true)
-                                .submitLabel(.go)
-                                .onSubmit(connect)
-                                .accessibilityLabel("信令服务器地址")
-                                .accessibilityHint("可选，留空表示局域网连接")
-                            pasteButton(label: "粘贴服务器地址") { server = $0 }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                    }
-                    .background(Color(uiColor: .secondarySystemGroupedBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color(uiColor: .separator).opacity(0.35), lineWidth: 0.5)
-                    )
-
-                    if !session.errorMessage.isEmpty {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "exclamationmark.circle.fill")
-                                .foregroundStyle(Color.red)
-                                .accessibilityHidden(true)
-                            Text(session.errorMessage)
-                                .font(.footnote)
-                                .foregroundStyle(Color.red)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(12)
-                        .background(Color.red.opacity(0.10))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .accessibilityElement(children: .combine)
-                    }
-
-                    Button(action: connect) {
-                        Text("连接")
-                            .font(.body.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .buttonBorderShape(.roundedRectangle(radius: 14))
-                    .disabled(trimmedInvite.isEmpty)
-
-                    Spacer(minLength: 16)
+                VStack(alignment: .leading, spacing: 20) {
+                    header
+                    connectAction
+                    notices
+                    computersSection
                 }
-                .frame(maxWidth: 420)
                 .padding(.horizontal, 20)
-                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                .padding(.top, 16)
+                .padding(.bottom, 32)
+                .frame(maxWidth: 540)
+                .frame(maxWidth: .infinity)
             }
-            .scrollDismissesKeyboard(.interactively)
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        .sheet(isPresented: $showConnect) {
+            ConnectSheet(session: session, server: $server)
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(session: session, server: $server)
+        }
+        .confirmationDialog(
+            forgetTarget.map { "移除“\($0.name)”？" } ?? "",
+            isPresented: Binding(get: { forgetTarget != nil }, set: { if !$0 { forgetTarget = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("移除", role: .destructive) {
+                if let target = forgetTarget { session.forget(target.id) }
+                forgetTarget = nil
+            }
+            Button("取消", role: .cancel) { forgetTarget = nil }
+        }
     }
 
-    private func pasteButton(label: String, assign: @escaping (String) -> Void) -> some View {
-        Button {
-            if let text = UIPasteboard.general.string {
-                assign(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    private var header: some View {
+        HStack(spacing: 12) {
+            IrisMark(size: 48)
+            Text("IrisDesk")
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(.primary)
+            Spacer()
+            Button { showSettings = true } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 40, height: 40)
+                    .background(Circle().fill(Color(uiColor: .secondarySystemGroupedBackground)))
+                    .overlay(Circle().stroke(IrisPalette.accent.opacity(colorScheme == .dark ? 0.22 : 0.14), lineWidth: 1))
             }
-        } label: {
-            Image(systemName: "doc.on.clipboard")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .frame(width: 34, height: 34)
-                .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel("设置")
+        }
+    }
+
+    private var connectAction: some View {
+        Button { showConnect = true } label: {
+            Label("共享码连接", systemImage: "link")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 52)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(IrisPalette.accent))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
     }
 
-    private func connect() {
+    @ViewBuilder
+    private var notices: some View {
+        if !session.errorMessage.isEmpty {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red).accessibilityHidden(true)
+                Text(session.errorMessage).font(.footnote).foregroundStyle(.primary)
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.red.opacity(colorScheme == .dark ? 0.16 : 0.1)))
+        }
+        if !session.directoryMessage.isEmpty {
+            HStack(spacing: 10) {
+                Image(systemName: "info.circle").foregroundStyle(IrisPalette.accent).accessibilityHidden(true)
+                Text(session.directoryMessage).font(.footnote).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(12)
+            .background(cardBackground(radius: 12))
+        }
+    }
+
+    private var computersSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("已保存的电脑")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+
+            if session.computers.isEmpty {
+                Text("暂无已保存的电脑")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                    .background(cardBackground(radius: 16))
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(session.computers.enumerated()), id: \.element.id) { index, computer in
+                        computerRow(computer)
+                        if index < session.computers.count - 1 {
+                            Divider().padding(.leading, 38)
+                        }
+                    }
+                }
+                .background(cardBackground(radius: 16))
+            }
+        }
+    }
+
+    private func computerRow(_ computer: SavedComputer) -> some View {
+        let content = HStack(spacing: 12) {
+            Circle()
+                .fill(computer.online ? Color.green : Color(uiColor: .tertiaryLabel))
+                .frame(width: 9, height: 9)
+                .accessibilityHidden(true)
+            Text(computer.name)
+                .font(.body.weight(.medium))
+                .foregroundStyle(computer.online ? .primary : .secondary)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Text(computer.online ? "在线" : "离线")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(computer.online ? Color.green : .secondary)
+            if computer.online {
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .contentShape(Rectangle())
+
+        return Group {
+            if computer.online {
+                Button { session.dial(computer.id) } label: { content }.buttonStyle(.plain)
+            } else {
+                content
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(computer.name)
+        .accessibilityValue(computer.online ? "在线" : "离线")
+        .accessibilityAction(named: "移除") { forgetTarget = computer }
+        .contextMenu {
+            Button(role: .destructive) { forgetTarget = computer } label: { Label("移除", systemImage: "trash") }
+        }
+    }
+
+    private func cardBackground(radius: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+            .fill(Color(uiColor: .secondarySystemGroupedBackground))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .stroke(IrisPalette.accent.opacity(colorScheme == .dark ? 0.18 : 0.1), lineWidth: 1)
+            )
+    }
+}
+
+private struct ConnectSheet: View {
+    @ObservedObject var session: SessionController
+    @Binding var server: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var invite = ""
+    @State private var pairName = ""
+    @State private var showSettings = false
+
+    private var trimmedInvite: String { invite.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedServer: String { server.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isWAN: Bool { trimmedInvite.hasPrefix("WAN1-") }
+    private var needsServer: Bool { isWAN && trimmedServer.isEmpty && !session.hasServer }
+    private var canConnect: Bool { !trimmedInvite.isEmpty && !needsServer }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("共享码").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            SecureField("输入共享码", text: $invite)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .submitLabel(.go)
+                                .onSubmit { submit() }
+                            Button {
+                                if let text = UIPasteboard.general.string {
+                                    invite = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                                }
+                            } label: {
+                                Label("粘贴", systemImage: "doc.on.clipboard")
+                                    .font(.footnote.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(IrisPalette.accent.opacity(0.14)))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(IrisPalette.accent)
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(uiColor: .tertiarySystemFill)))
+                    }
+
+                    if isWAN {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("记住为（选填）").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                            TextField("电脑名称", text: $pairName)
+                                .autocorrectionDisabled()
+                                .submitLabel(.go)
+                                .onSubmit { submit() }
+                                .padding(12)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(uiColor: .tertiarySystemFill)))
+                        }
+                    }
+
+                    if needsServer {
+                        HStack {
+                            Text("未配置服务器").font(.footnote).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("前往设置") { showSettings = true }.font(.footnote.weight(.semibold))
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(IrisPalette.accent.opacity(0.12)))
+                    }
+
+                    Button { submit() } label: {
+                        Text("连接")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 48)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(IrisPalette.accent.opacity(canConnect ? 1 : 0.4)))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canConnect)
+                }
+                .padding(20)
+            }
+            .navigationTitle("共享码连接")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
+            .onDisappear {
+                invite = ""
+                pairName = ""
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsSheet(session: session, server: $server)
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func submit() {
+        guard canConnect else { return }
         let code = trimmedInvite
-        guard !code.isEmpty else { return }
-        let target = server.trimmingCharacters(in: .whitespacesAndNewlines)
-        focusedField = nil
-        session.start(invite: code, server: target)
+        let name = isWAN ? pairName.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        let srv = trimmedServer
         invite = ""
+        pairName = ""
+        dismiss()
+        session.start(invite: code, server: srv, name: name)
+    }
+}
+
+private struct SettingsSheet: View {
+    @ObservedObject var session: SessionController
+    @Binding var server: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmReset = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("WSS 服务器").font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        SecureField(session.hasServer ? "已保存，留空沿用" : "wss://", text: $server)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .submitLabel(.done)
+                            .onSubmit { dismiss() }
+                        if !server.isEmpty {
+                            Button { server = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("清除服务器")
+                        }
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(uiColor: .tertiarySystemFill)))
+                    if session.canResetPairing {
+                        Divider().padding(.top, 12)
+                        Button(role: .destructive) {
+                            confirmReset = true
+                        } label: {
+                            Text("重置配对")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.red)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(20)
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+            .confirmationDialog(
+                "清除本机保存的所有配对？",
+                isPresented: $confirmReset,
+                titleVisibility: .visible
+            ) {
+                Button("取消", role: .cancel) {}
+                Button("重置配对", role: .destructive) {
+                    session.resetPairing()
+                }
+            }
+        }
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
     }
 }
 
