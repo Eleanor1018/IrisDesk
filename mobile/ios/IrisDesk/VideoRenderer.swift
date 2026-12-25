@@ -66,7 +66,7 @@ final class VideoRenderer {
         drawnSize = .zero
     }
 
-    func draw(_ peer: OpaquePointer, on surface: VideoSurface,
+    func draw(_ peer: OpaquePointer, epoch: UInt32, on surface: VideoSurface,
               awaitingFirst: Bool, presented: @escaping @MainActor () -> Void) throws {
         let layer = surface.metalLayer
         guard surface.window?.isHidden == false, !surface.bounds.isEmpty else { return }
@@ -84,7 +84,7 @@ final class VideoRenderer {
 #endif
         guard let slot = slots.firstIndex(where: { !$0.busy }) else { return }
 
-        let received = iris_mobile_frame(peer, { context, pixels, width, height in
+        let received = iris_mobile_frame_at(peer, epoch, { context, pixels, width, height in
             guard let context, let pixels else { return }
             let planes = Unmanaged<Planes>.fromOpaque(context).takeUnretainedValue()
             planes.upload(pixels, width: Int(width), height: Int(height))

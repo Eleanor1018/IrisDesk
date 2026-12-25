@@ -9,6 +9,8 @@ private struct Status: Decodable {
     let checkCode: String
     let message: String
     let control: Bool
+    let epoch: UInt32
+    let peerId: String
 
     static func read(_ handle: OpaquePointer) throws -> Status {
         var buffer = [CChar](repeating: 0, count: 2048)
@@ -55,6 +57,7 @@ final class SessionController: ObservableObject {
     @Published private(set) var checkCode = ""
     @Published private(set) var errorMessage = ""
     @Published private(set) var canControl = false
+    @Published private(set) var epoch: UInt32 = 1
 
     private var peer: Peer?
     private var renderer: VideoRenderer?
@@ -94,12 +97,18 @@ final class SessionController: ObservableObject {
         link?.invalidate()
         link = nil
         peer = nil
-        renderer = nil
         surface = nil
+        resetMedia()
+        epoch = 1
+        phase = .idle
+    }
+
+    private func resetMedia() {
+        renderer = nil
         canControl = false
         acknowledged = false
         checkCode = ""
-        phase = .idle
+        nextPoll = 0
     }
 
     private func fail(_ reason: String) {
@@ -108,6 +117,11 @@ final class SessionController: ObservableObject {
     }
 
     private func update(_ status: Status) throws {
+        if status.epoch != epoch {
+            resetMedia()
+            epoch = status.epoch
+            phase = .connecting
+        }
         if checkCode != status.checkCode { checkCode = status.checkCode }
         switch status.phase {
         case .connecting, .waiting:
@@ -141,15 +155,14 @@ final class SessionController: ObservableObject {
         }
         guard let renderer, let surface, UIApplication.shared.applicationState == .active else { return }
         do {
-            try renderer.draw(peer.handle, on: surface, awaitingFirst: !acknowledged) {
-                [weak self, weak peer, weak surface] in
+            try renderer.draw(peer.handle, epoch: epoch, on: surface, awaitingFirst: !acknowledged) {
+                [weak self, weak peer, weak surface, epoch] in
                 guard let self, let peer, let surface, self.peer === peer, self.surface === surface,
-                      surface.window != nil, UIApplication.shared.applicationState == .active,
+                      self.epoch == epoch, surface.window != nil,
+                      UIApplication.shared.applicationState == .active,
                       self.phase == .presenting, !self.acknowledged else { return }
-                if iris_mobile_presented(peer.handle) == 0 {
-                    self.acknowledged = true
-                    self.nextPoll = 0
-                }
+                self.nextPoll = 0
+                if iris_mobile_presented_at(peer.handle, epoch) == 0 { self.acknowledged = true }
             }
         } catch {
             fail("无法显示远程画面。")
@@ -162,9 +175,17 @@ final class SessionController: ObservableObject {
             // A scene interruption must still be able to release modifiers.
             guard case .release = action else { return }
         }
-        guard let json = try? action.encode(), iris_mobile_input(peer.handle, json) == 0 else {
+        guard let json = try? action.encode() else { return fail("无法编码远程操作。") }
+        switch iris_mobile_input_at(peer.handle, epoch, json) {
+        case 0: break
+        case -2:
+            // The transport advanced between polls. Drop the rest of this
+            // gesture or chord and wait for a fresh grant and displayed frame.
+            resetMedia()
+            phase = .connecting
+        default:
             if case .move = action { return }
-            return fail("远程输入中断，已停止连接。")
+            fail("远程输入中断，已停止连接。")
         }
     }
 
