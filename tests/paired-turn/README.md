@@ -98,7 +98,7 @@ python3 tests/paired-turn/verify.py --handover jitter
 
 ## 范围
 
-`verify.py` 在临时目录生成独立 Rust 包，读取仓库中的 `app/src/main.rs` 启动逻辑、`calls.rs`、`session.rs`、`devices.rs` 和 `crates/directory`。它剥离 Tauri 命令标记与窗口入口，给密钥接口传入各自的模拟应用对象，并为目录客户端显式添加临时 CA，保留主机名验证。媒体、协议及服务器直接使用仓库实现。源码接口变化时需同步检查替换锚点。
+`verify.py` 在临时目录生成独立 Rust 包，读取仓库中的 `app/src/main.rs` 启动逻辑、`calls.rs`、`session.rs`、`devices.rs`、`crates/session` 和 `crates/directory`。它剥离 Tauri 命令标记与窗口入口，给密钥接口传入各自的模拟应用对象，让应用和共享会话共用添加了临时 CA 的目录客户端，保留主机名验证。媒体、协议及服务器直接使用仓库实现。源码接口变化时需同步检查替换锚点。
 
 该验证覆盖回环环境中已配对的会话和真实中继断开。原生窗口呈现、系统采集与注入、不同物理设备、弱网、NAT 及公网路由需要单独验收。
 

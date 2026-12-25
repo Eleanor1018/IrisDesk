@@ -28,7 +28,8 @@ def build(repo, temp, target, fail_once, force_both, *, live=False):
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
     if live:
-        manifest = replace_once(manifest, 'path = "directory"', 'path = ' + crates + 'directory"')
+        for name in ("directory", "session"):
+            manifest = replace_once(manifest, f'path = "{name}"', 'path = ' + crates + name + '"')
     (temp / "Cargo.toml").write_text(manifest)
     shutil.copy(repo / "Cargo.lock", temp / "Cargo.lock")
     src = temp / "src"
@@ -62,15 +63,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
             body = replace_once(body, "relay: false,", "relay: true,")
         if file != "devices.rs":
             body = replace_once(body, "crate::vault::local_key(", "crate::vault::local_key(&app, ")
-        if fail_once == "allocation" and file == "calls.rs":
-            # Observe the real retry without injecting an error into Rust.
-            anchor = "self.recovery.advance(Instant::now())?;"
-            body = replace_once(body, anchor, anchor + """
-                if self.recovery.round == 1 {
-                    std::fs::write("failed-once", b"").unwrap();
-                }
-            """)
-        elif file == "session.rs" and fail_once and fail_once != "allocation":
+        if file == "session.rs" and fail_once and fail_once != "allocation":
             # Inject one failure in the temporary session copy only. The last
             # case lets a now-obsolete invitation race the next round's Dial.
             if fail_once == "host-after-offer":
@@ -104,6 +97,25 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
         # Use the unmodified directory client and the platform trust store.
         subprocess.run(cargo, check=True, cwd=temp, env=env)
         return
+
+    # Both the app and shared call state must use the same fixture directory
+    # client. Keep every other library linked to its real checkout.
+    shared = repo / "crates/session"
+    copy = temp / "session"
+    shutil.copytree(shared / "src", copy / "src")
+    manifest = (shared / "Cargo.toml").read_text()
+    manifest = manifest.replace('path = "../', 'path = ' + crates)
+    manifest = replace_once(manifest, 'path = ' + crates + 'directory"', 'path = "../directory"')
+    (copy / "Cargo.toml").write_text(manifest)
+    if fail_once == "allocation":
+        # Observe the real retry without injecting an error into Rust.
+        source = copy / "src/call.rs"
+        anchor = "self.recovery.advance(Instant::now())?;"
+        source.write_text(replace_once(source.read_text(), anchor, anchor + """
+            if self.recovery.round == 1 {
+                std::fs::write("failed-once", b"").unwrap();
+            }
+        """))
 
     # Apple native-tls doesn't consult SSL_CERT_FILE. Trust only the fixture's
     # additional CA in the generated directory client, with hostname checks on.

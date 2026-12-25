@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 iris-directory = { path = "directory" }
+iris-session = { path = "session" }
 iris-link = { path = "iris/crates/link" }
 iris-protocol = { path = "iris/crates/protocol", features = ["directory"] }
 iris-wan = { path = "iris/crates/wan" }
