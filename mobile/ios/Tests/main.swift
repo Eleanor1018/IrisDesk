@@ -46,6 +46,7 @@ precondition(bounded.width * bounded.height < 8_300_000)
 print("Video geometry checks passed")
 
 #if IRIS_PAIRING_TESTS
+import Security
 // Pass -D IRIS_PAIRING_TESTS and include IrisDesk/Pairing.swift in the host
 // compile. Profile checks are in memory and never open the user's keychain.
 let server = "wss://example.invalid:443"
@@ -80,4 +81,39 @@ let renamed = try many.adding(verified: id, name: "家里")
 precondition(renamed.names.count == 128 && renamed.names[id] == "家里")
 precondition(renamed.removing(id)?.names.count == 127)
 print("Pairing profile checks passed")
+
+func damage(_ bytes: Data) -> DamagedPairing {
+    do {
+        _ = try PairingStore.decode(status: errSecSuccess, data: bytes)
+    } catch let error as DamagedPairing {
+        return error
+    } catch {}
+    fatalError("A successfully read but invalid item should be recoverable")
+}
+let invalid = damage(Data("invalid".utf8))
+let emptyProfile = damage(try JSONEncoder().encode(draft))
+precondition(invalid != emptyProfile)
+let absent = try PairingStore.decode(status: errSecItemNotFound, data: nil)
+precondition(absent == nil)
+var deletes = 0
+func remove() { deletes += 1 }
+for status in [errSecInteractionNotAllowed, errSecMissingEntitlement, errSecNotAvailable, errSecDecode, errSecSuccess] {
+    do {
+        _ = try invalid.reset(read: {
+            try PairingStore.decode(status: status, data: status == errSecSuccess ? nil : Data())
+        }, remove: remove)
+        fatalError("Unexpected keychain success")
+    } catch is PairingError {}
+}
+let replacement = try invalid.reset(read: { try PairingStore.decode(status: errSecSuccess, data: data) },
+                                    remove: remove)
+precondition(replacement?.names == first.names)
+do {
+    _ = try invalid.reset(read: { throw emptyProfile }, remove: remove)
+    fatalError("Reset approval cannot cover a different item")
+} catch let current as DamagedPairing { precondition(current == emptyProfile) }
+precondition(deletes == 0)
+let cleared = try invalid.reset(read: { throw damage(Data("invalid".utf8)) }, remove: remove)
+precondition(cleared == nil && deletes == 1)
+print("Pairing recovery checks passed")
 #endif

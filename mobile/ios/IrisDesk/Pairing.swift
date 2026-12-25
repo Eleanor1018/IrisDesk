@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -72,11 +73,29 @@ struct PairingProfile: Codable {
     }
 }
 
+// A reset prompt is tied to the exact unreadable item, never to an error
+// returned by Security. Keep only a fingerprint while awaiting confirmation.
+struct DamagedPairing: LocalizedError, Equatable {
+    private let fingerprint: SHA256.Digest
+    fileprivate init(_ data: Data) { fingerprint = SHA256.hash(data: data) }
+    var errorDescription: String? { "本机配对信息损坏，无法读取已保存的电脑。" }
+
+    func reset(read: () throws -> PairingProfile?, remove: () throws -> Void) throws -> PairingProfile? {
+        do {
+            return try read()
+        } catch let current as DamagedPairing where current == self {
+            try remove()
+            return nil
+        }
+    }
+}
+
 // Serialized away from the display loop. A foreground reload cannot overtake
 // an earlier confirmed update, even when the app backgrounds during the write.
 enum PairingStore {
     case load
     case save(PairingProfile?)
+    case reset(DamagedPairing)
 
     private static let queue = DispatchQueue(label: "app.irisdesk.pairing")
     private static let item: [String: Any] = [
@@ -93,30 +112,47 @@ enum PairingStore {
         }
     }
 
+    static func decode(status: OSStatus, data: Data?) throws -> PairingProfile? {
+        if status == errSecItemNotFound { return nil }
+        if status == errSecMissingEntitlement {
+            throw PairingError("当前应用无法使用钥匙串，请检查应用签名。")
+        }
+        guard status == errSecSuccess, let data else {
+            throw PairingError("无法读取配对信息，请解锁后重新打开应用。")
+        }
+        guard let profile = try? JSONDecoder().decode(PairingProfile.self, from: data),
+              profile.valid else { throw DamagedPairing(data) }
+#if os(iOS)
+        guard ComputerDirectory.endpoint(profile.server) == profile.server else {
+            throw DamagedPairing(data)
+        }
+#endif
+        return profile
+    }
+
+    private static func read() throws -> PairingProfile? {
+        var request = item
+        request[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        return try decode(status: status, data: result as? Data)
+    }
+
+    private static func remove() throws {
+        let status = SecItemDelete(item as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw PairingError("无法移除配对信息。")
+        }
+    }
+
     private func perform() throws -> PairingProfile? {
-        let query = Self.item as CFDictionary
         switch self {
         case .load:
-            var request = Self.item
-            request[kSecReturnData as String] = true
-            var result: CFTypeRef?
-            let status = SecItemCopyMatching(request as CFDictionary, &result)
-            if status == errSecItemNotFound { return nil }
-            if status == errSecMissingEntitlement {
-                throw PairingError("当前应用无法使用钥匙串，请检查应用签名。")
-            }
-            guard status == errSecSuccess else {
-                throw PairingError("无法读取配对信息，请解锁后重新打开应用。")
-            }
-            guard let data = result as? Data,
-                  let profile = try? JSONDecoder().decode(PairingProfile.self, from: data),
-                  profile.valid else { throw PairingError("本机配对信息无效。") }
-            return profile
+            return try Self.read()
+        case .reset(let damaged):
+            return try damaged.reset(read: Self.read, remove: Self.remove)
         case .save(nil):
-            let status = SecItemDelete(query)
-            guard status == errSecSuccess || status == errSecItemNotFound else {
-                throw PairingError("无法移除配对信息。")
-            }
+            try Self.remove()
             return nil
         case .save(let profile?):
             guard profile.valid else { throw PairingError("无法保存配对信息。") }
@@ -124,7 +160,7 @@ enum PairingStore {
                 kSecValueData as String: try JSONEncoder().encode(profile),
                 kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             ]
-            var status = SecItemUpdate(query, values as CFDictionary)
+            var status = SecItemUpdate(Self.item as CFDictionary, values as CFDictionary)
             if status == errSecItemNotFound {
                 status = SecItemAdd(Self.item.merging(values) { _, value in value } as CFDictionary, nil)
             }
@@ -144,7 +180,7 @@ final class ComputerDirectory {
     private let handle: OpaquePointer
     private var buffer = [CChar](repeating: 0, count: 16_384)
 
-    static func endpoint(_ raw: String) -> String? {
+    nonisolated static func endpoint(_ raw: String) -> String? {
         var output = [CChar](repeating: 0, count: 256)
         guard !raw.utf8.contains(0), !raw.contains("WAN1-"), !raw.contains("iris-lan-v1."),
               iris_mobile_endpoint(raw, &output, output.count) > 0 else { return nil }

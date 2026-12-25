@@ -61,6 +61,8 @@ final class SessionController: ObservableObject {
 
     @Published private(set) var computers: [SavedComputer] = []
     @Published private(set) var directoryMessage = ""
+    @Published private var damagedPairing: DamagedPairing?
+    var canResetPairing: Bool { active && phase == .idle && damagedPairing != nil }
     var hasServer: Bool { profile != nil }
 
     private var active = false
@@ -88,26 +90,33 @@ final class SessionController: ObservableObject {
             stop()
             generation &+= 1
             storageReady = false
+            damagedPairing = nil
             install(nil)
         }
+    }
+
+    // Only the destructive confirmation action calls this method.
+    func resetPairing() {
+        guard canResetPairing, let damagedPairing,
+              UIApplication.shared.applicationState == .active else { return }
+        errorMessage = ""
+        store(.reset(damagedPairing))
     }
 
     private func store(_ operation: PairingStore) {
         generation &+= 1
         storageReady = false
+        damagedPairing = nil
         operation.run { [weak self, generation] result in
             guard let self, self.active, self.generation == generation else { return }
             switch result {
             case .success(let next):
-                if let next, ComputerDirectory.endpoint(next.server) != next.server {
-                    self.errorMessage = "保存的服务器地址无效。"
-                    return
-                }
                 self.storageReady = true
                 self.install(next)
             case .failure(let error):
                 // A failed read must never be treated as an empty keychain.
                 if case .save = operation { self.storageReady = true }
+                self.damagedPairing = error as? DamagedPairing
                 self.errorMessage = error.localizedDescription
             }
         }
