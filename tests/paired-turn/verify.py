@@ -50,6 +50,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
     shutil.copy(HERE / "first_share.rs", src)
+    shutil.copy(HERE / "detail.rs", src)
     for name in ("refresh.rs", "service.rs", "tools.rs", "transfer.rs"):
         shutil.copy(app / name, src)
     wake = (app / "wake.rs").read_text().replace("#[tauri::command]", "")
@@ -142,7 +143,8 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
-    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation, first_share=False):
+    def __init__(self, handover, replacement, slow_turn, stop, fail_allocation, first_share=False, static_text=False):
+        self.static_text = static_text
         self.profile_path = f"/fixture-{os.urandom(12).hex()}" if first_share else ""
         self.fail_allocation = fail_allocation
         self.rejected = 0
@@ -282,6 +284,7 @@ async def run_client(binary, repo, temp, ca, wss, network):
     env["IRIS_FIXTURE_STOP"] = network.stop or ""
     env["IRIS_FIXTURE_HANDOVER"] = network.handover or ""
     env["IRIS_FIXTURE_PROFILE_PATH"] = network.profile_path
+    env["IRIS_FIXTURE_STATIC_TEXT"] = "1" if network.static_text else "0"
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
@@ -377,6 +380,8 @@ def main():
     parser.add_argument("--target-dir", type=Path, help="optional, reusable Cargo build directory")
     parser.add_argument("--first-share", action="store_true",
                         help="start from empty profiles, share by code, then call from the directory")
+    parser.add_argument("--static-text", action="store_true",
+                        help="restore one static 1080p desktop over TURN before interrupting the relay")
     parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
                                                 "initial-host", "initial-viewer", "allocation"],
                         help="simulate one failure during initial ICE or recovery")
@@ -389,6 +394,9 @@ def main():
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
+    if options.static_text and any((options.first_share, options.handover, options.fail_once,
+                                    options.slow_turn)):
+        parser.error("--static-text uses a healthy relay without additional fault injection")
     if options.first_share and any((options.handover, options.fail_once, options.stop_offline,
                                     options.replacement_source, options.slow_turn)):
         parser.error("--first-share is independent of fault and delay scenarios")
@@ -417,9 +425,9 @@ def main():
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
         allocation = options.fail_once == "allocation"
-        build(repo, temp, target, options.fail_once, options.slow_turn or allocation)
+        build(repo, temp, target, options.fail_once, options.slow_turn or allocation or options.static_text)
         network = Network(options.handover, str(source) if source else None,
-                          options.slow_turn, options.stop_offline, allocation, options.first_share)
+                          options.slow_turn, options.stop_offline, allocation, options.first_share, options.static_text)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():

@@ -286,6 +286,9 @@ pub mod native {
             Ok(())
         }
         pub fn take(&self) -> Option<Frame> {
+            if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
+                return self.1.replace(Some(0)).is_none().then(crate::detail::source);
+            }
             let tick = (self.0.elapsed().as_millis() / 33) as u64;
             if self.1.replace(Some(tick)) == Some(tick) {
                 return None;
@@ -339,6 +342,9 @@ pub mod native {
             if HOLD_PRESENTATION.load(SeqCst) {
                 HELD_FRAMES.fetch_add(1, SeqCst);
                 return Ok(());
+            }
+            if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
+                crate::detail::observe(&frame);
             }
             if frame.width * 3 == frame.height * 4 {
                 SECOND.store(true, SeqCst);
