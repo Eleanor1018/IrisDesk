@@ -82,9 +82,9 @@ fn main() -> Result<(), String> {
         h.peers[0].online && v.peers[0].online
     });
     let static_text = benchmark.is_none()
-        && std::env::var("IRIS_FIXTURE_STATIC_TEXT").as_deref() == Ok("1");
+        && std::env::var("IRIS_FIXTURE_STATIC_TEXT").is_ok_and(|s| !s.is_empty());
+    let hw = std::env::var("IRIS_FIXTURE_SOFTWARE_HOST").as_deref() != Ok("1");
     if static_text {
-        let hw = std::env::var("IRIS_FIXTURE_SOFTWARE_HOST").as_deref() != Ok("1");
         if !hw {
             host.state::<Devices>().set_host_media(Quality::Text, false)?;
         }
@@ -143,12 +143,18 @@ fn main() -> Result<(), String> {
             if static_text {
                 let mut reported = false;
                 wait("native text detail restored without new captures", &host, &viewer, |h, v| {
-                    if !reported && !h.hardware.is_empty() {
-                        println!("DETAIL host encoder={}", h.hardware);
-                        reported = true;
+                    if !h.hardware.is_empty() {
+                        if !reported {
+                            println!("DETAIL host encoder={}", h.hardware);
+                            reported = true;
+                        }
+                        if cfg!(target_os = "macos") {
+                            let expected = if hw { "VideoToolbox (H.264 HW)" } else { "OpenH264" };
+                            assert!(h.hardware.contains(expected), "expected {expected} encoder");
+                        }
                     }
                     assert!(h.phase == Phase::Streaming && v.phase == Phase::Streaming);
-                    detail::refined()
+                    reported && detail::refined()
                 });
             }
             interrupted = Some(Instant::now());
