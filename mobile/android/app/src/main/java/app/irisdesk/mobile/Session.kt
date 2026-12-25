@@ -1,6 +1,5 @@
 package app.irisdesk.mobile
 
-import android.content.Context
 import android.os.SystemClock
 import android.view.Surface
 import org.json.JSONObject
@@ -15,18 +14,21 @@ import java.util.concurrent.atomic.AtomicReference
 /** One ordered worker owns the native handle, outstanding windows and close. */
 internal class Session(
     private val io: ScheduledThreadPoolExecutor,
+    private val directory: ComputerDirectory,
     initial: DeskState,
     private val emit: (DeskState) -> Unit,
 ) {
     private val stopped = AtomicBoolean()
-    private val acknowledged = AtomicBoolean()
+    private val acknowledgedEpoch = AtomicInteger()
     private val generation = AtomicLong()
     private val queued = AtomicInteger()
-    private val motion = AtomicReference<String?>()
+    private class Motion(val epoch: Int, val command: String)
+    private val motion = AtomicReference<Motion?>()
 
     // Everything below is confined to io.
     private var snapshot = initial
     private var handle = 0L
+    private var pairing: Pairing? = null
     private var target = 0L
     private var targetGeneration = 0L
     private var posted = false
@@ -34,35 +36,35 @@ internal class Session(
     private val statusBytes = ByteArray(4096)
     private var task: ScheduledFuture<*>? = null
 
-    fun open(context: Context, request: Connection) = io.execute {
+    fun open(start: () -> Opened) = io.execute {
         if (stopped.get()) return@execute
-        val roots = try {
-            exportSystemRoots(context)
-        } catch (_: Exception) {
-            fail("无法读取系统信任证书")
-            return@execute
-        }
-        if (stopped.get()) return@execute
-        val token = request.invite.encodeToByteArray()
         try {
-            handle = Native.open(
-                roots,
-                (if (request.lan) "" else request.server).encodeToByteArray(),
-                token, request.hardware, request.relay && !request.lan,
-            )
+            val opened = start()
+            handle = opened.handle
+            pairing = opened.pairing
+            if (handle == 0L) {
+                fail("无法启动连接，请检查共享码和服务器地址")
+                return@execute
+            }
+            if (!stopped.get()) {
+                task = io.scheduleWithFixedDelay(::tick, 0, 8, TimeUnit.MILLISECONDS)
+            }
+        } catch (error: ConnectionFailure) {
+            fail(error.message ?: "无法启动连接")
+        } catch (_: Exception) {
+            fail("无法读取系统信任证书或启动连接")
         } catch (_: LinkageError) {
             fail("无法加载媒体组件")
-            return@execute
-        } finally {
-            token.fill(0)
         }
-        if (handle == 0L) {
-            fail("无法启动连接，请检查邀请和服务器地址")
-            return@execute
-        }
-        if (!stopped.get()) {
-            task = io.scheduleWithFixedDelay(::tick, 0, 8, TimeUnit.MILLISECONDS)
-        }
+    }
+
+    private fun detach() {
+        acknowledgedEpoch.set(0)
+        motion.set(null)
+        generation.incrementAndGet()
+        if (target != 0L) Native.release(target)
+        target = 0L
+        posted = false
     }
 
     private fun tick() {
@@ -76,19 +78,19 @@ internal class Session(
                 val status = JSONObject(statusBytes.decodeToString(0, n))
                 val next = snapshot.update(status)
                 if (next.phase == Phase.ERROR || next.phase == Phase.IDLE) return finish(next)
+                if (next.epoch != snapshot.epoch) detach()
+                if (next.phase == Phase.STREAMING && !stopped.get()) {
+                    pairing?.let { directory.remember(it, status) }
+                    pairing = null
+                }
                 if (next != snapshot) {
                     snapshot = next
                     emit(next)
                 }
             }
-            motion.getAndSet(null)?.let { command ->
-                // Motion is replaceable. A full cursor lane drops this sample.
-                if (snapshot.control && !stopped.get()) {
-                    Native.input(handle, command.encodeToByteArray())
-                }
-            }
+            motion.getAndSet(null)?.let(::sendMotion)
             if (target == 0L || targetGeneration != generation.get()) return
-            val size = Native.render(handle, target)
+            val size = Native.render(handle, target, snapshot.epoch)
             if (size == 0L || targetGeneration != generation.get()) return
             if (size < 0L) return fail("显示画面失败，请重新连接")
             posted = true
@@ -103,13 +105,13 @@ internal class Session(
         }
     }
 
-    fun attach(surface: Surface?) {
+    fun attach(session: Long, surface: Surface?) {
         if (stopped.get()) return
         val sequence = generation.incrementAndGet()
         // Acquire synchronously. The caller can now release its Java reference.
         val next = if (surface == null) 0L else Native.acquire(surface)
         io.execute {
-            if (stopped.get() || generation.get() != sequence) {
+            if (stopped.get() || generation.get() != sequence || snapshot.session != session) {
                 if (next != 0L) Native.release(next)
                 return@execute
             }
@@ -121,42 +123,52 @@ internal class Session(
         }
     }
 
-    fun presented() {
-        if (acknowledged.get() || stopped.get()) return
+    fun presented(session: Long) {
+        if (acknowledgedEpoch.get() != 0 || stopped.get()) return
         val sequence = generation.get()
         io.execute {
-            if (stopped.get() || !posted || acknowledged.get() || target == 0L ||
+            if (stopped.get() || !posted || acknowledgedEpoch.get() != 0 || target == 0L ||
+                snapshot.session != session ||
                 sequence != generation.get() || targetGeneration != sequence
             ) return@execute
-            if (Native.presented(handle)) acknowledged.set(true)
+            if (Native.presented(handle, snapshot.epoch)) acknowledgedEpoch.set(snapshot.epoch)
             else fail("无法确认首帧")
         }
     }
 
     fun move(command: String) {
-        if (!stopped.get() && acknowledged.get()) motion.set(command)
+        val epoch = acknowledgedEpoch.get()
+        if (!stopped.get() && epoch != 0) motion.set(Motion(epoch, command))
+    }
+
+    private fun sendMotion(sample: Motion) {
+        if (sample.epoch == snapshot.epoch && snapshot.control && !stopped.get()) {
+            Native.input(handle, sample.command.encodeToByteArray(), sample.epoch)
+        }
     }
 
     fun input(commands: List<String>) {
-        if (stopped.get() || !acknowledged.get() || commands.isEmpty()) return
-        motion.set(null)
+        val epoch = acknowledgedEpoch.get()
+        if (stopped.get() || epoch == 0 || commands.isEmpty()) return
+        val before = motion.getAndSet(null)
         if (queued.addAndGet(commands.size) > 192) {
             stop(DeskState(Phase.ERROR, "控制通道拥堵，已断开连接"))
             return
         }
         io.execute {
             try {
-                if (!snapshot.control || stopped.get()) return@execute
-                for (command in commands) if (!sendReliable(command)) break
+                if (!snapshot.control || stopped.get() || epoch != snapshot.epoch) return@execute
+                before?.let(::sendMotion)
+                for (command in commands) if (!sendReliable(command, epoch)) break
             } finally {
                 queued.addAndGet(-commands.size)
             }
         }
     }
 
-    private fun sendReliable(command: String): Boolean {
+    private fun sendReliable(command: String, epoch: Int): Boolean {
         if (stopped.get()) return false
-        if (Native.input(handle, command.encodeToByteArray())) return true
+        if (Native.input(handle, command.encodeToByteArray(), epoch)) return true
         fail("远程操作已中止")
         return false
     }
@@ -179,10 +191,10 @@ internal class Session(
 
     private fun close() {
         task?.cancel(false)
-        motion.set(null)
-        if (target != 0L) Native.release(target)
+        detach()
+        pairing?.seed?.fill(0)
+        pairing = null
         if (handle != 0L) Native.close(handle)
-        target = 0L
         handle = 0L
     }
 }

@@ -6,6 +6,8 @@ import java.net.URI
 
 enum class Phase { IDLE, CONNECTING, APPROVAL, WAITING, STREAMING, ERROR }
 
+data class SavedComputer(val id: String, val name: String, val online: Boolean = false)
+
 data class DeskState(
     val phase: Phase = Phase.IDLE,
     val message: String = "",
@@ -16,7 +18,22 @@ data class DeskState(
     val route: String = "",
     val rtt: Int = -1,
     val session: Long = 0,
+    val epoch: Int = 1,
+    val computers: List<SavedComputer> = emptyList(),
+    val hasServer: Boolean = false,
+    val directoryMessage: String = "",
 ) {
+    internal fun sameCall(token: Long) = session ushr 32 == token ushr 32
+
+    internal fun acceptsInput(token: Long) =
+        session == token && phase == Phase.STREAMING && control
+
+    internal fun withDirectory(other: DeskState) = copy(
+        computers = other.computers,
+        hasServer = other.hasServer,
+        directoryMessage = other.directoryMessage,
+    )
+
     internal fun update(status: JSONObject): DeskState {
         val next = when (status.getString("phase")) {
             "connecting" -> Phase.CONNECTING
@@ -29,7 +46,15 @@ data class DeskState(
         if (next == Phase.IDLE) return DeskState()
         val message = status.optString("message")
         if (next == Phase.ERROR) return DeskState(next, message.ifEmpty { "连接中断" })
+        val round = if (status.has("epoch")) status.getInt("epoch") else epoch
+        require(round >= epoch)
+        val changed = round != epoch
         return copy(
+            // One UI surface per transport. High bits keep the parent call ID.
+            session = if (changed) (session and (-1L shl 32)) or round.toLong() else session,
+            epoch = round,
+            width = if (changed) 0 else width,
+            height = if (changed) 0 else height,
             phase = next,
             message = message,
             check = if (next == Phase.APPROVAL) status.optString("checkCode") else "",
@@ -41,7 +66,9 @@ data class DeskState(
 }
 
 interface DeskActions {
-    fun connect(invite: String, server: String, hardware: Boolean, relay: Boolean)
+    fun connect(invite: String, server: String, hardware: Boolean, relay: Boolean, name: String = "")
+    fun dial(id: String, hardware: Boolean, relay: Boolean)
+    fun forget(id: String)
     fun disconnect()
     fun dismiss()
     fun attach(session: Long, surface: Surface?)
@@ -60,12 +87,15 @@ internal class Connection(
     val server: String,
     val hardware: Boolean,
     val relay: Boolean,
+    val name: String = "",
 ) {
     val lan = invite.startsWith("iris-lan-v1.")
 
     // The Rust core checks the encoded key, endpoint and invitation again.
-    fun error(): String? = inviteError(invite) ?: when {
-        !lan && !validServer(server) -> "请填写电脑当前使用的 WSS 服务器地址"
+    fun error(hasServer: Boolean = false): String? = inviteError(invite) ?: when {
+        lan && name.isNotEmpty() -> "局域网共享码仅支持单次连接"
+        name.isNotEmpty() && !validName(name) -> "请填写有效的设备名称"
+        !lan && !(hasServer && server.isEmpty()) && !validServer(server) -> "请填写电脑当前使用的 WSS 服务器地址"
         else -> null
     }
 
@@ -80,8 +110,15 @@ internal class Connection(
             else -> "请粘贴完整邀请，仅输入 IP 或短码无效"
         }
 
+        fun validName(raw: String): Boolean =
+            raw.length in 1..64 && raw == raw.trim() &&
+                raw.encodeToByteArray().size <= 64 && Charsets.UTF_8.newEncoder().canEncode(raw) &&
+                raw.none(Char::isISOControl) && !containsInvite(raw)
+
+        private fun containsInvite(raw: String) = "WAN1-" in raw || "iris-lan-v1." in raw
+
         fun validServer(raw: String): Boolean {
-            if (raw.length !in 7..250) return false
+            if (raw.length !in 7..250 || containsInvite(raw)) return false
             val uri = runCatching { URI(raw) }.getOrNull() ?: return false
             return uri.scheme.equals("wss", ignoreCase = true) && !uri.rawAuthority.isNullOrEmpty() &&
                 uri.rawAuthority.none { it in "%@" } && !uri.rawAuthority.endsWith(':') &&
