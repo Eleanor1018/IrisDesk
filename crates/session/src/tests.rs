@@ -1,0 +1,86 @@
+use super::*;
+#[test]
+fn early_recovery_requires_both_media_silence_and_directory_loss() {
+    assert!(!Step::Active.expired(HEARTBEAT * 2, || true));
+    assert!(!Step::Active.expired(HEARTBEAT * 3, || false));
+    assert!(Step::Active.expired(HEARTBEAT * 3, || true));
+    assert!(!Step::Approving.expired(HEARTBEAT * 4, || true));
+    assert!(Step::Active.expired(GRACE + Duration::from_millis(1), || false));
+}
+
+#[test]
+fn retry_requires_unopened_ice_or_streaming_and_never_carries_approval() {
+    assert!(Step::Connecting.can_start_retry(true));
+    assert!(!Step::Connecting.can_start_retry(false));
+    for step in [
+        Step::Requested,
+        Step::Approving,
+        Step::Starting,
+        Step::Granted,
+    ] {
+        assert!(!step.can_start_retry(true));
+        assert!(!step.can_start_retry(false));
+    }
+    assert!(Step::Active.can_start_retry(false));
+    for step in [Step::Connecting, Step::Requested, Step::Granted] {
+        assert!(!step.can_resume(false, false));
+        assert!(step.can_resume(true, false));
+    }
+    for recovering in [false, true] {
+        assert!(Step::Active.can_resume(recovering, false));
+        assert!(!Step::Approving.can_resume(recovering, true));
+        assert!(!Step::Starting.can_resume(recovering, false));
+    }
+    assert!(Step::Starting.can_resume(true, true));
+    assert!(!Step::Starting.can_resume(false, true));
+}
+
+#[test]
+fn viewer_rejects_escalation_identity_change_and_replayed_grant() {
+    let mut step = Step::Connecting;
+    let grant = || Message::grant(true, false, 42);
+    assert!(step.grant(grant(), "", "", false, false).is_err());
+    let (code, request) = step.request(false, false, false).unwrap();
+    assert!(code < 1_000_000);
+    assert!(matches!(
+        request,
+        Message::Request {
+            report_end: true,
+            desktop_tools: false,
+            ..
+        }
+    ));
+    assert!(step.request(false, true, false).is_err());
+    assert!(step
+        .grant(grant(), "saved", "different", false, false)
+        .is_err());
+    assert!(step
+        .grant(Message::grant(true, true, 42), "", "", false, false)
+        .is_err());
+    let mut elevated = grant();
+    if let Message::Grant { desktop_tools, .. } = &mut elevated {
+        *desktop_tools = true;
+    }
+    assert!(step.grant(elevated, "", "", false, false).is_err());
+    assert_eq!(
+        step.grant(grant(), "saved", "saved", false, false)
+            .unwrap()
+            .screen,
+        42
+    );
+    assert_eq!(step, Step::Granted);
+    assert!(step.grant(grant(), "saved", "saved", false, false).is_err());
+}
+
+#[test]
+fn heartbeats_wait_for_handshake_and_do_not_extend_receive_deadline() {
+    let now = Instant::now();
+    let mut clock = Health::new(now);
+    assert!(!clock.heartbeat_due(Step::Connecting, now));
+    assert!(clock.heartbeat_due(Step::Requested, now));
+    assert!(!clock.heartbeat_due(Step::Active, now));
+    assert!(clock.heartbeat_due(Step::Active, now + GRACE));
+    assert!(!clock.alive(Step::Active, now + GRACE + HEARTBEAT, None));
+    clock.received(now + GRACE);
+    assert!(clock.alive(Step::Active, now + GRACE + HEARTBEAT, None));
+}

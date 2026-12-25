@@ -2375,11 +2375,14 @@ name = "iris-mobile"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "iris-directory",
  "iris-link",
  "iris-protocol",
+ "iris-session",
  "libc",
  "rand 0.9.5",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -2396,6 +2399,17 @@ dependencies = [
  "sha2 0.10.9",
  "snow",
  "zeroize",
+]
+
+[[package]]
+name = "iris-session"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "iris-directory",
+ "iris-link",
+ "iris-protocol",
+ "rand 0.9.5",
 ]
 
 [[package]]
@@ -2422,6 +2436,7 @@ dependencies = [
  "iris-input",
  "iris-link",
  "iris-protocol",
+ "iris-session",
  "iris-wan",
  "keepawake",
  "keyring",

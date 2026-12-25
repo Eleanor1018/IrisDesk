@@ -217,7 +217,7 @@ fn launch(
                     loop {
                         let login = if let Some(call) = paired.as_mut() {
                             let login = call.prepare(&mut options, &status, &stop)?;
-                            call.check_access(&app)?;
+                            crate::calls::check_access(call, &app)?;
                             login
                         } else {
                             None

@@ -1,0 +1,13 @@
+[package]
+name = "iris-session"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Platform-independent IrisDesk handshakes, liveness and paired calls"
+
+[dependencies]
+iris-directory = { path = "../directory" }
+iris-link = { path = "../link" }
+iris-protocol = { path = "../protocol" }
+crossbeam-channel = "0.5"
+rand = "0.9"
