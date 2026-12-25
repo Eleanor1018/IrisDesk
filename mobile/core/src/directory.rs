@@ -37,7 +37,7 @@ impl IrisDirectory {
             DeviceKey::from_seed(&seed),
             peers.split(',').map(str::to_owned).collect(),
             move |from, mut letter| {
-                let guard = sink.lock().unwrap();
+                let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(active) = guard.as_ref() {
                     if let Some(state) = active.state.upgrade() {
                         let Some(unmatched) = active.inbox.deliver(
@@ -74,7 +74,13 @@ impl IrisDirectory {
     }
 
     pub(super) fn call(&self, peer: &str, state: &Arc<State>) -> Result<Call, String> {
-        let mut slot = self.active.lock().unwrap();
+        let route = Route::online(
+            &self.directory,
+            &self.directory.endpoint,
+            peer,
+            self.generation.clone(),
+        )?;
+        let mut slot = self.active.lock().map_err(|_| "设备目录不可用")?;
         if slot
             .as_ref()
             .and_then(|a| a.state.upgrade())
@@ -82,12 +88,6 @@ impl IrisDirectory {
         {
             return Err("请先结束当前会话".into());
         }
-        let route = Route::online(
-            &self.directory,
-            &self.directory.endpoint,
-            peer,
-            self.generation.clone(),
-        )?;
         let (inbox, call) = Call::new(route, random_id(), Access::Ask);
         *slot = Some(Active {
             inbox,
@@ -102,7 +102,7 @@ impl Drop for IrisDirectory {
         if let Some(s) = self
             .active
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take()
             .and_then(|a| a.state.upgrade())
         {

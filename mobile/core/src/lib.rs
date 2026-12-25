@@ -442,7 +442,16 @@ mod epochs {
         assert_eq!(unsafe { iris_mobile_input_at(h, 1, command) }, -1);
         handle.state.display.lock().unwrap().delivered = Some((2, 2));
         assert_eq!(iris_mobile_presented_at(h, 1), 0);
+        {
+            let mut s = handle.state.status.lock().unwrap();
+            s.show_check(123456).unwrap();
+            s.control_granted = true;
+        }
         handle.state.begin(2);
+        {
+            let s = handle.state.status.lock().unwrap();
+            assert!(s.check_code.is_empty() && !s.control_granted);
+        }
         assert_eq!(iris_mobile_presented_at(h, 1), -2);
         assert_eq!(iris_mobile_presented_at(h, 2), -1);
         {

@@ -29,7 +29,7 @@ internal object Native {
     external fun acquire(surface: Surface): Long
     external fun release(window: Long)
     external fun render(handle: Long, window: Long, epoch: Int): Long
-    external fun presented(handle: Long, epoch: Int): Boolean
-    external fun input(handle: Long, action: ByteArray, epoch: Int): Boolean
+    external fun presented(handle: Long, epoch: Int): Int
+    external fun input(handle: Long, action: ByteArray, epoch: Int): Int
     external fun close(handle: Long)
 }

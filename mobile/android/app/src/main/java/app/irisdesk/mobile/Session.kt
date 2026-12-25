@@ -131,8 +131,9 @@ internal class Session(
                 snapshot.session != session ||
                 sequence != generation.get() || targetGeneration != sequence
             ) return@execute
-            if (Native.presented(handle, snapshot.epoch)) acknowledgedEpoch.set(snapshot.epoch)
-            else fail("无法确认首帧")
+            if (accepted(Native.presented(handle, snapshot.epoch), "无法确认首帧")) {
+                acknowledgedEpoch.set(snapshot.epoch)
+            }
         }
     }
 
@@ -168,8 +169,23 @@ internal class Session(
 
     private fun sendReliable(command: String, epoch: Int): Boolean {
         if (stopped.get()) return false
-        if (Native.input(handle, command.encodeToByteArray(), epoch)) return true
-        fail("远程操作已中止")
+        return accepted(Native.input(handle, command.encodeToByteArray(), epoch), "远程操作已中止")
+    }
+
+    private fun accepted(result: Int, fallback: String): Boolean {
+        if (result == 0) return true
+        acknowledgedEpoch.set(0)
+        motion.set(null)
+        nextStatus = 0
+        // Rust may have already advanced while a Surface callback was queued.
+        if (result != -2) {
+            val reason = runCatching {
+                val n = Native.status(handle, statusBytes)
+                val status = JSONObject(statusBytes.decodeToString(0, n))
+                status.optString("message").takeIf { status.optString("phase") == "error" && it.isNotBlank() }
+            }.getOrNull()
+            fail(reason ?: fallback)
+        }
         return false
     }
 

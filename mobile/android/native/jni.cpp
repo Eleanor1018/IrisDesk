@@ -234,21 +234,19 @@ Java_app_irisdesk_mobile_Native_render(JNIEnv *, jobject, jlong handle,
   return (static_cast<jlong>(target->width) << 32) | target->height;
 }
 
-JNIEXPORT jboolean JNICALL
+JNIEXPORT jint JNICALL
 Java_app_irisdesk_mobile_Native_presented(JNIEnv *, jobject, jlong handle,
                                          jint epoch) {
-  const int result = iris_mobile_presented_at(client(handle), epoch);
-  return result == 0 || result == -2;
+  return iris_mobile_presented_at(client(handle), epoch);
 }
 
-JNIEXPORT jboolean JNICALL
+JNIEXPORT jint JNICALL
 Java_app_irisdesk_mobile_Native_input(JNIEnv *env, jobject, jlong handle,
                                      jbyteArray input, jint epoch) {
   Utf8<2048> action;
   if (!action.read(env, input))
-    return false;
-  const int result = iris_mobile_input_at(client(handle), epoch, action.bytes);
-  return result == 0 || result == -2;
+    return -1;
+  return iris_mobile_input_at(client(handle), epoch, action.bytes);
 }
 
 JNIEXPORT void JNICALL

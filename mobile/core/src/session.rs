@@ -203,9 +203,10 @@ impl Attempt<'_> {
         input: &Receiver<(u32, Action)>,
     ) -> Result<(), String> {
         let grant = self.grant.as_ref().ok_or("尚未获得授权")?;
+        let next = link.peer.take();
         let (presented, size) = {
             let mut d = self.state.display.lock().unwrap();
-            if let Some(frame) = link.peer.take() {
+            if let Some(frame) = next {
                 d.pending = Some(frame);
             }
             (d.presented, d.delivered)
