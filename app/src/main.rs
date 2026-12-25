@@ -14,6 +14,7 @@ mod wake;
 use iris_link::{model, transport};
 mod native;
 mod origin;
+mod refresh;
 mod service;
 use iris_protocol as protocol;
 mod session;

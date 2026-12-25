@@ -1,0 +1,196 @@
+//! Bounded retries for a desktop that goes idle after a single damage event.
+//! The session still owns the source, its permissions and the send decision.
+use crate::native::Frame;
+use std::time::{Duration, Instant};
+
+const DETAIL_WINDOW: Duration = Duration::from_secs(24);
+const PROGRESS_WINDOW: Duration = Duration::from_secs(8);
+const HARD_LIMIT: Duration = Duration::from_secs(36);
+const REFINE_WINDOW: Duration = Duration::from_secs(2);
+
+pub(crate) struct Refresh {
+    frame: Frame,
+    captured: Instant,
+    sent: Instant,
+    best_pixels: i64,
+    progress: Instant,
+    native_since: Option<Instant>,
+}
+
+impl Refresh {
+    pub(crate) fn new(frame: Frame, now: Instant) -> Self {
+        Self {
+            frame,
+            captured: now,
+            sent: now,
+            best_pixels: 0,
+            progress: now,
+            native_since: None,
+        }
+    }
+
+    // A late upgrade just before the normal cut-off needs another measurement
+    // window. A stalled route or repeated oscillation must not retain a sample.
+    fn schedule(&mut self, now: Instant, decoded: Option<(i32, i32)>) -> (Instant, u64) {
+        match decoded {
+            Some(size) if size == (self.frame.width, self.frame.height) => {
+                // Start the sparse refinements when the decoder reaches source
+                // size. Measuring from capture loses all passes on a slow relay.
+                let restored = *self.native_since.get_or_insert(now);
+                (restored + REFINE_WINDOW, 400)
+            }
+            Some((w, h)) => {
+                let pixels = i64::from(w) * i64::from(h);
+                if pixels > self.best_pixels && w <= self.frame.width && h <= self.frame.height {
+                    self.best_pixels = pixels;
+                    self.progress = now;
+                }
+                let budget = self.captured + DETAIL_WINDOW;
+                let end = budget.max(self.progress + PROGRESS_WINDOW);
+                (end, if now < budget { 100 } else { 125 })
+            }
+            None => (self.captured + Duration::from_secs(6), 400),
+        }
+    }
+
+    pub(crate) fn next(
+        slot: &mut Option<Self>,
+        now: Instant,
+        awaiting_ack: bool,
+        decoded: Option<(i32, i32)>,
+    ) -> Option<&Frame> {
+        let sample = slot.as_mut()?;
+        let limit = sample.captured + HARD_LIMIT;
+        let (end, interval_ms) = if awaiting_ack {
+            (limit, 140)
+        } else {
+            sample.schedule(now, decoded)
+        };
+        if now >= end.min(limit) {
+            *slot = None;
+            return None;
+        }
+        let sample = slot.as_mut()?;
+        if now.duration_since(sample.sent) < Duration::from_millis(interval_ms) {
+            return None;
+        }
+        sample.sent = now;
+        Some(&sample.frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(start: Instant) -> Refresh {
+        Refresh::new(
+            Frame {
+                width: 16,
+                height: 16,
+                bytes: vec![128; 16 * 16 * 3 / 2].into(),
+            },
+            start,
+        )
+    }
+
+    #[test]
+    fn decoder_feedback_sets_the_bounded_retry_window() {
+        let start = Instant::now();
+        for (size, limit, delay) in [((16, 16), 2, 400), ((2, 2), 24, 100)] {
+            let mut sample = Some(source(start));
+            let first = start + Duration::from_millis(delay);
+            assert!(Refresh::next(&mut sample, start, false, Some(size)).is_none());
+            assert!(Refresh::next(
+                &mut sample,
+                first - Duration::from_millis(1),
+                false,
+                Some(size)
+            )
+            .is_none());
+            assert!(Refresh::next(&mut sample, first, false, Some(size)).is_some());
+            let end = start + Duration::from_secs(limit);
+            assert!(
+                Refresh::next(&mut sample, end - Duration::from_secs(1), false, Some(size))
+                    .is_some()
+            );
+            assert!(Refresh::next(&mut sample, end, false, Some(size)).is_none());
+            assert!(sample.is_none());
+        }
+    }
+
+    #[test]
+    fn late_recovery_refines_the_native_frame_after_capture_went_idle() {
+        let start = Instant::now();
+        let mut sample = Some(source(start));
+        let mut due = |ms, edge| {
+            Refresh::next(
+                &mut sample,
+                start + Duration::from_millis(ms),
+                false,
+                Some((edge, edge)),
+            )
+            .is_some()
+        };
+        assert!(due(500, 4));
+        assert!(due(22_000, 8));
+        assert!(due(24_000, 8));
+        assert!(!due(24_124, 8));
+        assert!(due(24_125, 8));
+        assert!(due(26_000, 16));
+        assert!(!due(26_399, 16));
+        assert!(due(26_400, 16));
+        assert!(due(27_600, 16));
+        assert!(!due(28_000, 16));
+        assert!(sample.is_none());
+    }
+
+    #[test]
+    fn oscillations_do_not_extend_retries_and_progress_has_a_hard_limit() {
+        let start = Instant::now();
+        for (updates, end) in [
+            ([(1, 8), (17, 4), (21, 8), (23, 18)], 24),
+            ([(1, 2), (22, 4), (28, 6), (34, 8)], 36),
+        ] {
+            let mut sample = Some(source(start));
+            for (seconds, edge) in updates {
+                assert!(Refresh::next(
+                    &mut sample,
+                    start + Duration::from_secs(seconds),
+                    false,
+                    Some((edge, edge))
+                )
+                .is_some());
+            }
+            assert!(Refresh::next(
+                &mut sample,
+                start + Duration::from_secs(end),
+                false,
+                Some((8, 8))
+            )
+            .is_none());
+            assert!(sample.is_none());
+        }
+    }
+
+    #[test]
+    fn still_frame_retries_slow_after_ack_and_release_the_sample() {
+        let start = Instant::now();
+        let mut sample = Some(source(start));
+        let mut due = |ms, pending| {
+            Refresh::next(
+                &mut sample,
+                start + Duration::from_millis(ms),
+                pending,
+                None,
+            )
+            .is_some()
+        };
+        assert!(!due(139, true));
+        assert!(due(140, true));
+        assert!(!due(539, false));
+        assert!(due(540, false));
+        assert!(!due(6000, false));
+        assert!(sample.is_none());
+    }
+}

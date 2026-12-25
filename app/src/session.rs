@@ -7,6 +7,7 @@ use crate::{
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, Feedback, Frame, View},
     protocol::{Action, EndReason, Message},
+    refresh::Refresh,
     tools::{Bus, Command, Tools},
     transport::{Transport, ViewerLogin},
     Controller,
@@ -25,45 +26,6 @@ use tauri::Manager;
 
 const UNEXPECTED: &str = "会话消息与当前授权状态不符";
 const LOST: &str = "连接已中断，按键和权限已释放。请重新邀请";
-
-// A desktop can stop issuing damage notifications immediately. Give the
-// encoder a few more chances to restore detail after a small keyframe.
-struct Refresh {
-    frame: Frame,
-    captured: Instant,
-    sent: Instant,
-}
-
-impl Refresh {
-    fn next(
-        slot: &mut Option<Self>,
-        now: Instant,
-        awaiting_ack: bool,
-        decoded: Option<(i32, i32)>,
-    ) -> Option<&Frame> {
-        let sample = slot.as_ref()?;
-        // Give a native-size frame a few refinement passes. A downscaled
-        // decoder may still be waiting for MiniRTC's next upgrade window.
-        let (seconds, interval_ms) = match decoded {
-            Some(size) if size == (sample.frame.width, sample.frame.height) => (2, 400),
-            // MiniRTC needs several samples per upgrade. Stop as soon as
-            // detail returns, even if the retry budget has not expired.
-            Some(_) => (24, 100),
-            None => (6, 400),
-        };
-        if !awaiting_ack && now.duration_since(sample.captured) >= Duration::from_secs(seconds) {
-            *slot = None;
-            return None;
-        }
-        let interval = Duration::from_millis(if awaiting_ack { 140 } else { interval_ms });
-        let sample = slot.as_mut()?;
-        if now.duration_since(sample.sent) < interval {
-            return None;
-        }
-        sample.sent = now;
-        Some(&sample.frame)
-    }
-}
 
 #[derive(PartialEq)]
 pub enum Exit {
@@ -909,11 +871,7 @@ impl Session<'_> {
                 return Ok(());
             }
             self.transport.peer.frame(&self.transport.remote, &frame)?;
-            self.refresh = Some(Refresh {
-                frame,
-                captured: now,
-                sent: now,
-            });
+            self.refresh = Some(Refresh::new(frame, now));
             self.frames += 1;
         } else if let Some(frame) = Refresh::next(
             &mut self.refresh,
@@ -989,67 +947,5 @@ mod tests {
         }
         let direct = automatic_approval(Access::Control, false).unwrap();
         assert!(direct.control && !direct.clipboard);
-    }
-
-    #[test]
-    fn decoder_feedback_shortens_or_extends_the_bounded_retry_window() {
-        let start = Instant::now();
-        for (size, limit) in [((4, 4), 2), ((2, 2), 24)] {
-            let mut sample = Some(Refresh {
-                frame: Frame {
-                    width: 4,
-                    height: 4,
-                    bytes: vec![128; 24].into(),
-                },
-                captured: start,
-                sent: start,
-            });
-            let delay = if size == (4, 4) { 400 } else { 100 };
-            let first = start + Duration::from_millis(delay);
-            assert!(Refresh::next(
-                &mut sample,
-                first - Duration::from_millis(1),
-                false,
-                Some(size)
-            )
-            .is_none());
-            assert!(Refresh::next(&mut sample, first, false, Some(size)).is_some());
-            let end = start + Duration::from_secs(limit);
-            assert!(
-                Refresh::next(&mut sample, end - Duration::from_secs(1), false, Some(size))
-                    .is_some()
-            );
-            assert!(Refresh::next(&mut sample, end, false, Some(size)).is_none());
-            assert!(sample.is_none());
-        }
-    }
-
-    #[test]
-    fn still_frame_retries_slow_after_ack_and_release_the_sample() {
-        let start = Instant::now();
-        let mut sample = Some(Refresh {
-            frame: Frame {
-                width: 2,
-                height: 2,
-                bytes: vec![128; 6].into(),
-            },
-            captured: start,
-            sent: start,
-        });
-        let mut due = |ms, pending| {
-            Refresh::next(
-                &mut sample,
-                start + Duration::from_millis(ms),
-                pending,
-                None,
-            )
-            .is_some()
-        };
-        assert!(!due(139, true));
-        assert!(due(140, true));
-        assert!(!due(539, false));
-        assert!(due(540, false));
-        assert!(!due(6000, false));
-        assert!(sample.is_none());
     }
 }
