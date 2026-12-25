@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // Keep the C boundary identical to iris_protocol::Action. No hardware key
@@ -64,5 +65,26 @@ enum Control {
         }
         flush()
         return actions
+    }
+}
+
+// The layer and touch recognizers share one aspect-fitted desktop rectangle.
+enum VideoGeometry {
+    static func point(_ location: CGPoint, in rect: CGRect, clamp: Bool) -> CGPoint? {
+        guard rect.width > 1, rect.height > 1, location.x.isFinite, location.y.isFinite else { return nil }
+        let u = (location.x - rect.minX) / rect.width
+        let v = (location.y - rect.minY) / rect.height
+        if !clamp && (!(0...1).contains(u) || !(0...1).contains(v)) { return nil }
+        return CGPoint(x: min(max(u, 0), 1), y: min(max(v, 0), 1))
+    }
+
+    // Redraw at source detail when zoom settles. Bound drawable memory even
+    // for a tall phone displaying a wide desktop with large letterbox areas.
+    static func drawableSize(canvas: CGSize, video: CGSize, zoom: CGFloat) -> CGSize {
+        guard canvas.width > 0, canvas.height > 0, zoom > 1 else { return canvas }
+        let sourceScale = max(video.width / canvas.width, video.height / canvas.height)
+        let pixelBudget = sqrt(8_294_400 / (canvas.width * canvas.height))
+        let factor = max(1, min(zoom, sourceScale, pixelBudget))
+        return CGSize(width: (canvas.width * factor).rounded(), height: (canvas.height * factor).rounded())
     }
 }

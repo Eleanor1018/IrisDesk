@@ -69,8 +69,7 @@ final class VideoRenderer {
     func draw(_ peer: OpaquePointer, on surface: VideoSurface,
               awaitingFirst: Bool, presented: @escaping @MainActor () -> Void) throws {
         let layer = surface.metalLayer
-        let size = layer.drawableSize
-        guard surface.window?.isHidden == false, size.width > 0, size.height > 0 else { return }
+        guard surface.window?.isHidden == false, !surface.bounds.isEmpty else { return }
 #if targetEnvironment(simulator)
         // Simulator omits MTLDrawable.addPresentedHandler. Wait until the
         // submitted frame has crossed two visible refreshes after GPU completion.
@@ -96,10 +95,15 @@ final class VideoRenderer {
             drawnSize = .zero
         }
         guard let active = current, !slots[active].busy,
-              drawnSize != size || awaitingFirst else { return }
+              drawnSize != layer.drawableSize || awaitingFirst else { return }
         let frame = slots[active]
         guard let y = frame.luma, let uv = frame.chroma else { throw Failure.invalidFrame }
-        surface.videoSize = CGSize(width: y.width, height: y.height)
+        let videoSize = CGSize(width: y.width, height: y.height)
+        if surface.videoSize != videoSize {
+            surface.videoSize = videoSize
+            surface.updateResolution()
+        }
+        let size = layer.drawableSize
         let rect = surface.contentRect
         guard !rect.isEmpty, let drawable = layer.nextDrawable() else { return }
         let pass = MTLRenderPassDescriptor()
