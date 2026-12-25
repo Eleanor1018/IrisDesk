@@ -37,8 +37,25 @@ struct State {
 struct Display {
     epoch: u32,
     pending: Option<Frame>,
+    // Android may replace its Surface while the remote desktop is still.
+    // Retain one Arc to the delivered sample, not another NV12 allocation.
+    redraw: Option<Frame>,
     delivered: Option<(i32, i32)>,
     presented: bool,
+}
+
+impl Display {
+    fn take(&mut self, surface: Option<bool>) -> Option<Frame> {
+        if let Some(f) = self.pending.take() {
+            self.delivered = Some((f.width, f.height));
+            self.redraw = surface.map(|_| f.clone());
+            Some(f)
+        } else if surface == Some(true) {
+            self.redraw.clone()
+        } else {
+            None
+        }
+    }
 }
 
 impl State {
@@ -102,11 +119,9 @@ fn open(
                 },
             }
             client.stop.store(true, Ordering::Release);
-            client
-                .display
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending = None;
+            let mut d = client.display.lock().unwrap_or_else(|e| e.into_inner());
+            d.pending = None;
+            d.redraw = None;
         })
         .map_err(|_| "无法启动会话")?;
     Ok(IrisMobile {
@@ -240,6 +255,30 @@ pub unsafe extern "C" fn iris_mobile_frame_at(
     callback: Option<FrameCallback>,
     context: *mut c_void,
 ) -> i32 {
+    unsafe { draw(handle, epoch, None, callback, context) }
+}
+
+/// # Safety
+/// Same obligations as iris_mobile_frame_at. A replacement native surface
+/// can redisplay the last delivered sample, but never from an earlier epoch.
+#[no_mangle]
+pub unsafe extern "C" fn iris_mobile_surface_at(
+    handle: Option<&IrisMobile>,
+    epoch: u32,
+    redraw: i32,
+    callback: Option<FrameCallback>,
+    context: *mut c_void,
+) -> i32 {
+    unsafe { draw(handle, epoch, Some(redraw != 0), callback, context) }
+}
+
+unsafe fn draw(
+    handle: Option<&IrisMobile>,
+    epoch: u32,
+    surface: Option<bool>,
+    callback: Option<FrameCallback>,
+    context: *mut c_void,
+) -> i32 {
     let (Some(h), Some(cb)) = (handle, callback) else {
         return -1;
     };
@@ -249,8 +288,7 @@ pub unsafe extern "C" fn iris_mobile_frame_at(
     if d.epoch != epoch || h.state.stop.load(Ordering::Acquire) {
         return 0;
     }
-    let Some(f) = d.pending.take() else { return 0 };
-    d.delivered = Some((f.width, f.height));
+    let Some(f) = d.take(surface) else { return 0 };
     drop(d);
     unsafe { cb(context, f.bytes.as_ptr(), f.width, f.height) };
     1
@@ -368,6 +406,25 @@ mod tests {
 #[cfg(test)]
 mod epochs {
     use super::*;
+
+    #[test]
+    fn replacement_surface_borrows_the_same_sample_without_replaying_motion() {
+        let mut display = Display::default();
+        let frame = Frame {
+            width: 2,
+            height: 2,
+            bytes: vec![11; 6].into(),
+        };
+        display.pending = Some(frame.clone());
+        let first = display.take(Some(false)).unwrap();
+        assert!(Arc::ptr_eq(&first.bytes, &frame.bytes));
+        assert!(display.take(Some(false)).is_none());
+        let redraw = display.take(Some(true)).unwrap();
+        assert!(Arc::ptr_eq(&redraw.bytes, &frame.bytes));
+        display.pending = Some(frame.clone());
+        assert!(display.take(None).is_some());
+        assert!(display.redraw.is_none());
+    }
 
     #[test]
     fn stale_ack_and_actions_cannot_escape_a_replaced_transport() {

@@ -44,6 +44,10 @@ int iris_mobile_input(const IrisMobile *, const char *action_json);
  * Reject stale frames with 0, stale input/presentation with -2.
  * The legacy functions above are pinned to epoch 1. */
 int iris_mobile_frame_at(const IrisMobile *, uint32_t epoch, IrisMobileFrame, void *);
+/* Also retain the last sample by reference. Set redraw on a newly attached
+ * surface only, to redraw if the screen has not changed since rotation. */
+int iris_mobile_surface_at(const IrisMobile *, uint32_t epoch, int redraw,
+                           IrisMobileFrame, void *);
 int iris_mobile_presented_at(const IrisMobile *, uint32_t epoch);
 int iris_mobile_input_at(const IrisMobile *, uint32_t epoch, const char *action_json);
 /* Stop may race polling. Close once off main thread after all users have stopped. */
