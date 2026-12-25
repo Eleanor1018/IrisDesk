@@ -16,6 +16,21 @@ def run(*args):
     subprocess.run(args, cwd=TREE, check=True)
 
 
+def apply_patches(*names):
+    # macOS extends a hunk from relay-idr. Verify the stack in reverse as
+    # one diff so an existing, fully patched checkout stays reusable.
+    patches = [NATIVE / name for name in names]
+    reverse = ["git", "apply", "--reverse", "--check"]
+    series = b"".join(p.read_bytes() for p in patches)
+    if subprocess.run([*reverse, "-"], cwd=TREE, input=series,
+                      stderr=subprocess.DEVNULL).returncode == 0:
+        return
+    for patch in patches:
+        if subprocess.run([*reverse, patch], cwd=TREE, stderr=subprocess.DEVNULL).returncode:
+            run("git", "apply", patch)
+    subprocess.run([*reverse, "-"], cwd=TREE, input=series, check=True)
+
+
 def prepare(desktop=True):
     TREE.mkdir(parents=True, exist_ok=True)
     if not (TREE / ".git").exists():
@@ -29,14 +44,14 @@ def prepare(desktop=True):
         run("git", "-c", "core.autocrlf=false", "checkout", "--detach", REVISION)
     elif head != REVISION:
         sys.exit("Unexpected checkout in .native/minirtc. Move it aside before building.")
-    for name in ("require-srtp.patch", "verify-channel.patch", "relay-idr.patch",
-                 "relay-startup.patch", "relay-nomination.patch", "secure-ready-stats.patch",
-                 "turn-drain.patch", "pending-turn.patch"):
-        patch = NATIVE / name
-        if subprocess.run(["git", "apply", "--reverse", "--check", patch],
-                          cwd=TREE, stderr=subprocess.DEVNULL).returncode:
-            run("git", "apply", patch)
-        run("git", "apply", "--reverse", "--check", patch)
+    for name in ("require-srtp.patch", "verify-channel.patch", "relay-startup.patch",
+                 "relay-nomination.patch", "secure-ready-stats.patch", "turn-drain.patch",
+                 "pending-turn.patch"):
+        apply_patches(name)
+    if desktop and sys.platform == "darwin":
+        apply_patches("relay-idr.patch", "macos-relay-text.patch")
+    else:
+        apply_patches("relay-idr.patch")
     if not desktop:
         return
     original = subprocess.check_output(["git", "show", "HEAD:xmake.lua"], cwd=TREE)
