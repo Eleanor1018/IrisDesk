@@ -228,6 +228,7 @@ pub mod native {
         pub height: u32,
         pub primary: bool,
     }
+    pub static HOLD_SECOND_CAPTURE: AtomicBool = AtomicBool::new(false);
     pub static SECOND: AtomicBool = AtomicBool::new(false);
     pub struct Capture(Instant, Cell<Option<u64>>, u64);
     impl Capture {
@@ -286,8 +287,15 @@ pub mod native {
             Ok(())
         }
         pub fn take(&self) -> Option<Frame> {
+            if self.2 == 2 && HOLD_SECOND_CAPTURE.load(SeqCst) {
+                return None;
+            }
             if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
-                return self.1.replace(Some(0)).is_none().then(crate::detail::source);
+                return self
+                    .1
+                    .replace(Some(0))
+                    .is_none()
+                    .then(crate::detail::source);
             }
             let tick = (self.0.elapsed().as_millis() / 33) as u64;
             if self.1.replace(Some(tick)) == Some(tick) {

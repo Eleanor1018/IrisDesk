@@ -67,10 +67,40 @@ fn tools_roundtrip(host: &AppHandle, viewer: &AppHandle, root: &Path) -> Result<
     wait("authenticated audio packets", host, viewer, |_, _| {
         mock::native::audio::PLAYED.load(SeqCst) >= 3
     });
+    // A host dialog must not overlap either half of a switch. Hold the
+    // replacement capture, then the viewer ACK, without any timing guesses.
+    mock::native::HOLD_SECOND_CAPTURE.store(true, SeqCst);
+    HOLD_PRESENTATION.store(true, SeqCst);
     viewer_tools.send(Command::Display(1))?;
+    wait("replacement capture pending", host, viewer, |_, _| {
+        CAPTURES.load(SeqCst) == 2
+    });
+    let blocked = || {
+        assert_eq!(
+            h.pause(&host_tools).err().as_deref(),
+            Some("正在切换屏幕，请稍后重试")
+        );
+        assert!(!h.paused());
+    };
+    blocked();
+    mock::native::HOLD_SECOND_CAPTURE.store(false, SeqCst);
+    wait(
+        "waiting for new display confirmation",
+        host,
+        viewer,
+        |_, _| CAPTURES.load(SeqCst) == 1,
+    );
+    blocked();
+    HOLD_PRESENTATION.store(false, SeqCst);
     wait("viewer-selected second display", host, viewer, |_, _| {
         mock::native::SECOND.load(SeqCst)
     });
+    wait(
+        "host dialogs available after display confirmation",
+        host,
+        viewer,
+        |_, _| h.pause(&host_tools).is_ok(),
+    );
     host_tools.send(Command::Audio(false))?;
     host_tools.send(Command::AllowSwitch(false))?;
     for (i, (source, dest)) in [(v, h), (h, v)].into_iter().enumerate() {

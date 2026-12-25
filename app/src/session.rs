@@ -42,6 +42,7 @@ struct Session<'a> {
     bus: Bus,
     tools_enabled: bool,
     tools: Option<Tools>,
+    holding_video: bool,
     switching: Option<(Capture, u8, Instant)>,
     first_frame: Option<Frame>,
     awaiting_screen: Option<Instant>,
@@ -105,6 +106,7 @@ pub fn run(
         bus: app.state::<Controller>().tools.clone(),
         tools_enabled: false,
         tools: None,
+        holding_video: false,
         switching: None,
         first_frame: None,
         awaiting_screen: None,
@@ -427,9 +429,11 @@ impl Session<'_> {
                     if self.capture.is_some() && sharing.is_none() {
                         sharing = Some(crate::native::sharing(&app, self.control));
                     }
-                    if self.bus.paused() {
-                        // Do not transmit a host's file picker or reuse its
-                        // pending still image once the modal closes.
+                    if self.holding_video {
+                        // Drain once more after the guard drops. A frame queued
+                        // just before the dialog closed may contain the picker.
+                        self.holding_video = self.bus.paused();
+                        self.first_frame = None;
                         if let Some(capture) = &self.capture {
                             capture.take();
                         }
@@ -753,8 +757,21 @@ impl Session<'_> {
             Action::Text(text) => input.text(&text),
         }
     }
+    fn prepare_dialog(&mut self) -> Result<(), String> {
+        if !self.options.host() {
+            return Ok(());
+        }
+        // A switch owns the first image through presentation. A pending
+        // dialog request alone must not discard that image or block retries.
+        if self.switching.is_some() || self.awaiting_screen.is_some() {
+            return Err("正在切换屏幕，请稍后重试".into());
+        }
+        self.pause_input()?;
+        self.holding_video = true;
+        Ok(())
+    }
     fn pause_input(&mut self) -> Result<(), String> {
-        if !self.control || !self.options.host() {
+        if !self.control {
             return Ok(());
         }
         #[cfg(target_os = "linux")]
@@ -783,7 +800,7 @@ impl Session<'_> {
         let mut tools = self.tools.take().ok_or(UNEXPECTED)?;
         while let Ok(cmd) = tools.messages().try_recv() {
             if let Command::Pause(ack) = cmd {
-                let _ = ack.try_send(self.pause_input());
+                let _ = ack.try_send(self.prepare_dialog());
                 continue;
             }
             if matches!(cmd, Command::AllowSwitch(false)) {
@@ -795,7 +812,11 @@ impl Session<'_> {
                 Err(e) => tools.warn(e),
             }
         }
-        if self.awaiting_screen.is_none() && self.switching.is_none() && !self.bus.paused() {
+        if self.awaiting_screen.is_none()
+            && self.switching.is_none()
+            && !self.holding_video
+            && !self.bus.paused()
+        {
             if let Some((index, id)) = tools.take_switch() {
                 if self.capture.as_ref().is_some_and(|c| c.display_id() != id) {
                     started_capture = true;
