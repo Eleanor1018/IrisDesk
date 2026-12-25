@@ -5,13 +5,14 @@ flowchart TD
   UI[React · Material 3] <-->|Tauri commands / status| S[单一会话所有者]
   S -->|采集许可| C[ScreenCaptureKit / DXGI / X11 / PipeWire]
   C -->|NV12 最新帧| M[MiniRTC · H.264 · DTLS-SRTP]
-  S <-->|每轮一个 iris-link| M
-  S <-->|同一呼叫的轮次| B[iris-directory]
+  S <--> X[iris-session · 授权、心跳和配对呼叫]
+  X <-->|每轮一个 iris-link| M
+  X <-->|同一呼叫的轮次| B[iris-directory]
   B <-->|签名登录 / 在线状态 / 加密邀请| A[Axum 目录]
   M <-->|WSS| W[CrossDesk Server]
   M <-->|必要时中继| T[coturn]
   U[SwiftUI / Compose] <-->|C ABI / JNI| N[iris-mobile]
-  N <-->|iris-link| M
+  N <--> X
   M -->|解码帧| V[SDL3 · Metal / D3D11]
   V -->|本地工具栏先处理命中和快捷键| V
   V -->|其余输入| S
@@ -21,11 +22,19 @@ flowchart TD
   S <-->|有序控制 / 最新位置| M
   S -->|允许控制且已呈现首帧| I[Core Graphics / Enigo]
   S --> D[SQLite · 设备公钥与服务器书签]
-  S --> P[iris-protocol · 身份与消息认证]
+  X --> P[iris-protocol · 身份与消息认证]
   P -->|用户启用设备身份| K[系统凭据库]
 ```
 
 局域网采用一次性邀请码和加密信令。外网采用自托管 CrossDesk Server 的 WSS 和临时 TURN 凭据。音视频及数据都必须协商 SRTP。控制端和被控端复用同一程序，连接成功不代表允许采集或输入。结束后销毁当前代次的回调上下文与授权。首次配对须现场确认。
+
+## 客户端共享边界
+
+[iris-session](../crates/session/src/lib.rs) 定义授权阶段、主控请求与授权校验、心跳和失联判断。[call](../crates/session/src/call.rs) 管理已配对呼叫、邀请匹配、轮次和恢复预算。它们不依赖 Tauri、SDL、SQLite、Keychain、JNI 或系统采集器，复用现有的传输和目录客户端。共享核心不持有屏幕像素。
+
+- [桌面适配器](../app/src/session.rs) 负责授权提示、被控端采集、输入注入、窗口与会话工具。设备列表和长期授权由桌面数据库管理。
+- [手机适配器](../mobile/core/src/session.rs) 只作为主控。前台目录和当前呼叫各有一个所有者。移动端以独立的 `epoch` 隔离本次呼叫中不同连接的输入、首帧回调和画面。恢复时立即清除上一轮的授权和缓存，重新验证身份并显示新首帧。进入后台会结束呼叫。
+- 视频一直由原生层消费。Android 经 JNI 同步借用最新的 NV12 数据，直接转换至原生窗口。旋转后可再次借用当前轮次的同一块缓冲。SwiftUI 和 Compose 不参与逐帧像素处理。
 
 ## 设备和呼叫
 

@@ -1,6 +1,6 @@
 # IrisDesk for Android
 
-Android 8.0（API 26）及以上的 arm64 主控端。桌面端发起一次性共享后，在手机粘贴完整邀请。局域网在 Android 17 及以上会申请[本地网络权限](https://developer.android.com/privacy-and-security/local-network-permission)。外网需要填写与桌面相同的自托管 `wss://` 信令地址。两边核对六位码，由桌面选择仅观看或允许控制。邀请只用于当前连接，不保存设备、长期凭据或会话历史。
+Android 8.0（API 26）及以上的 arm64 主控端。桌面端发起一次性共享后，在手机粘贴完整邀请。局域网在 Android 17 及以上会申请[本地网络权限](https://developer.android.com/privacy-and-security/local-network-permission)。外网需要填写与桌面相同的自托管 `wss://` 信令地址。两边核对六位码，由桌面选择仅观看或允许控制。公网共享码连接时填写「记住为」可保存已核验的电脑和服务，之后点在线电脑即可呼叫。留空或使用局域网共享码时仅连接一次。配对信息由 Android Keystore 保护，保存在不参与系统备份的私有文件中，不保存共享码。
 
 ## 运行
 
@@ -23,7 +23,7 @@ python3 -m pip install 'setuptools<81' wheel meson
 
 - 轻点左键、长按右键、拖动按住左键。双指平移滚动远端页面，捏合缩放本地画面。只读会话保留本地缩放。
 - 允许控制后可展开键盘与快捷键。在手机选定中文候选字，点击发送或发送并回车。发送时跳过组词阶段，按 Unicode 字符边界分成至多 255 字节的 UTF-8 片段。
-- 失焦、旋转或手势中断会释放远端按键。离开前台会结束会话，再次连接需新邀请。未启用剪贴板同步、后台常驻或手机屏幕采集。
+- 失焦、旋转或手势中断会释放远端按键。离开前台会结束会话。前台已配对呼叫在切换网络后会尝试恢复，重新校验授权和首帧。未启用剪贴板同步、后台常驻或手机屏幕采集。
 
 ## 构建与显示路径
 
@@ -31,7 +31,7 @@ Gradle 的 `buildIrisNative` 调用 [build_native.py](scripts/build_native.py)�
 
 `JNI_OnLoad` 传入 JavaVM。每次连接从 Android 的系统信任管理器导出当前根证书到应用私有目录，供 MiniRTC 的 OpenSSL 验证 WSS。Kotlin 在一个串行工作线程上调用原生会话。光标移动只保留最新位置，队列拥堵时丢弃该采样。可靠的按键或按钮事件无法送入队列时则断开连接，避免遗失抬键。
 
-当前通路使用 MiniRTC 的 H.264 解码及 CPU NV12 输出。libyuv 直接向 [ANativeWindow](https://developer.android.com/ndk/reference/group/a-native-window) 的 RGBA 缓冲区转换，收到 [TextureView 的纹理更新](https://developer.android.com/reference/android/view/TextureView.SurfaceTextureListener) 后才向桌面确认首帧。硬件解码开关表达偏好，实际可用性取决于设备。每个会话只缓存最近一张 NV12 画面，旋转后新 Surface 可重绘静止桌面。会话关闭时释放缓存。MediaCodec 直出 Surface、硬解回退、外网直连及强制 TURN 仍需按[移动端计划](../../docs/mobile.md)逐机验证。
+当前通路使用 MiniRTC 的 H.264 解码及 CPU NV12 输出。libyuv 直接向 [ANativeWindow](https://developer.android.com/ndk/reference/group/a-native-window) 的 RGBA 缓冲区转换，收到 [TextureView 的纹理更新](https://developer.android.com/reference/android/view/TextureView.SurfaceTextureListener) 后才向桌面确认首帧。硬件解码开关表达偏好，实际可用性取决于设备。JNI 在回调内直接读取 Rust 的 NV12 缓冲，旋转后新 Surface 复用当前连接中最近一张画面的引用，不另复制整帧。会话关闭时释放缓存。MediaCodec 直出 Surface、硬解回退、外网直连及强制 TURN 仍需按[移动端计划](../../docs/mobile.md)逐机验证。
 
 ## 已验证的范围
 

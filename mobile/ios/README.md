@@ -1,13 +1,13 @@
 # IrisDesk · iPhone / iPad 主控
 
-面向 arm64、iOS / iPadOS 16 及以上，使用 SwiftUI、VideoToolbox 和 Metal。P7 提供一次性邀请连接、现场授权、画面与触控操作。手机端暂不保存设备身份，不同步剪贴板，不分享本机屏幕。
+面向 arm64、iOS / iPadOS 16 及以上，使用 SwiftUI、VideoToolbox 和 Metal。P7 提供一次性邀请连接、现场授权、画面与触控操作。0.4.0 测试版可将已核验的电脑保存在本机钥匙串。手机暂不同步剪贴板，也不分享本机屏幕。
 
 ## 连接
 
-1. 在电脑上生成邀请。局域网连接时允许本地网络访问并留空服务器。外网连接需填写电脑使用的同一 WSS 信令地址，优先直连，失败时尝试 TURN 中继。
-2. 在手机上粘贴完整邀请并连接，核对两端的六位码。由电脑端确认本次只看或允许控制。桌面系统权限见[项目说明](../../README.md)。
+1. 在电脑上生成邀请。局域网连接时允许本地网络访问并留空服务器。首次公网配对在「设置」填写电脑使用的同一 WSS 信令地址，优先直连，失败时尝试 TURN 中继。
+2. 在手机「共享码连接」粘贴完整共享码。公网配对填入电脑名称，留空仅连接一次，核对两端的六位码。由电脑端确认本次只看或允许控制。桌面系统权限见[项目说明](../../README.md)。
 3. 轻点左键，长按右键，单指拖动。原始比例下双指滑动滚轮，放大后双指平移。通过键盘栏发送已确认的文本或快捷键。桌面跨平台映射使用左 Command 与左 Ctrl 互换。
-4. 点断开或切入后台结束会话。媒体中断后重新申请邀请。
+4. 点断开或切入后台结束会话。已配对的电脑可从首页直接呼叫，前台媒体中断会尝试恢复。一次性连接中断后需新共享码。
 
 ## 从仓库根目录构建
 
@@ -26,7 +26,7 @@ xcodebuild -project mobile/ios/IrisDesk.xcodeproj -scheme IrisDesk \
   -derivedDataPath "$PWD/.native/ios/DerivedData" CODE_SIGNING_ALLOWED=NO build
 ```
 
-应用位于 `.native/ios/DerivedData/Build/Products/Release-iphoneos/IrisDesk.app`。安装到个人设备需自行配置开发团队和签名。源代码未绑定团队、证书或账号。
+应用位于 `.native/ios/DerivedData/Build/Products/Release-iphoneos/IrisDesk.app`。安装到个人设备需自行配置开发团队和签名。源代码未绑定团队、证书或账号。完全未签名的构建不能验证钥匙串，测试配对时请使用具有有效应用身份的签名构建。
 
 Apple Silicon 模拟器使用独立的 Rust 目标和 MiniRTC 依赖。完成上面的工具环境准备后执行以下命令。
 
@@ -43,7 +43,7 @@ xcodebuild -project mobile/ios/IrisDesk.xcodeproj -scheme IrisDesk \
 
 ```sh
 mkdir -p .native/ios
-xcrun --sdk macosx swiftc mobile/ios/IrisDesk/Control.swift mobile/ios/Tests/main.swift \
+xcrun --sdk macosx swiftc -D IRIS_PAIRING_TESTS mobile/ios/IrisDesk/{Control,Pairing}.swift mobile/ios/Tests/main.swift \
   -o .native/ios/test-controls
 .native/ios/test-controls
 ```
@@ -57,5 +57,5 @@ xcrun --sdk macosx swiftc mobile/ios/IrisDesk/Control.swift mobile/ios/Tests/mai
 ## 本轮验证记录
 
 - Xcode 27.3 无签名 Release 构建通过，真机和模拟器产物均为 arm64，最低系统版本 16.0。原生应用在 iOS 27.0 的 iPhone 17 模拟器上成功启动。
-- 测试副本从本机管道接收邀请，调用同一会话入口。局域网测试主机只分享 640 × 384 的合成棋盘格，关闭控制与剪贴板。模拟器显示棋盘格，主机收到 `Presented` 和 `Decoded(640,384)`。主机断开后界面返回连接页。正式应用只支持用户主动输入邀请。
+- 测试副本从本机管道接收邀请，调用同一会话入口。局域网测试主机只分享 640 × 384 的合成棋盘格，关闭控制与剪贴板。模拟器显示棋盘格，主机收到 `Presented` 和 `Decoded(640,384)`。主机断开后界面返回连接页。已配对的电脑另可从在线列表发起呼叫。
 - 真机及 iPad 显示、不同桌面的输入手感、权限提示和跨网表现仍需联调。

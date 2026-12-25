@@ -102,6 +102,7 @@ cargo run --locked -p irisdesk --features custom-protocol
 | 路径 | 职责 |
 | --- | --- |
 | [app/src](app/src) | Tauri 命令、单会话状态机、授权、重连和窗口调度 |
+| [crates/session](crates/session) | 桌面与手机共享的主控授权、心跳、配对呼叫与断线恢复 |
 | [crates/link](crates/link) | 桌面和手机共享的 MiniRTC 传输与帧缓冲 |
 | [crates/directory](crates/directory) | 目录登录、在线状态与加密呼叫 |
 | [server](server) · [deploy](deploy) | Axum 在线目录、自托管部署和验收 |
