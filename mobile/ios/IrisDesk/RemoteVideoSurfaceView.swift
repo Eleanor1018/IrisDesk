@@ -36,15 +36,29 @@ final class SurfaceScrollView: UIScrollView {
         super.layoutSubviews()
         let size = bounds.size
         guard size.width > 0, size.height > 0, size != lastBoundsSize else { return }
-        let hadPrevious = lastBoundsSize != .zero
+        let oldSize = lastBoundsSize
         lastBoundsSize = size
-        if zoomScale != 1.0 { zoomScale = 1.0 }
-        contentOffset = .zero
-        surface.transform = .identity
-        surface.frame = CGRect(origin: .zero, size: size)
-        contentSize = size
-        panGestureRecognizer.isEnabled = false
-        if hadPrevious { onViewportResize?() }
+        let center = CGPoint(x: (contentOffset.x + oldSize.width / 2) / zoomScale,
+                             y: (contentOffset.y + oldSize.height / 2) / zoomScale)
+        if oldSize.width == size.width, zoomScale > 1.01,
+           let anchor = VideoGeometry.point(center, in: surface.contentRect, clamp: true) {
+            // The zoomed view has a transform, so set bounds and center, never frame.
+            let scaled = CGSize(width: size.width * zoomScale, height: size.height * zoomScale)
+            surface.bounds.size = size
+            surface.center = CGPoint(x: scaled.width / 2, y: scaled.height / 2)
+            contentSize = scaled
+            contentOffset = VideoGeometry.offset(centering: anchor, in: surface.contentRect,
+                                                 viewport: size, zoom: zoomScale)
+            surface.updateResolution()
+        } else {
+            if zoomScale != 1.0 { zoomScale = 1.0 }
+            contentOffset = .zero
+            surface.transform = .identity
+            surface.frame = CGRect(origin: .zero, size: size)
+            contentSize = size
+            panGestureRecognizer.isEnabled = false
+        }
+        if oldSize != .zero { onViewportResize?() }
     }
 
     func resetZoom(animated: Bool) {
@@ -130,7 +144,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
         private weak var scrollView: SurfaceScrollView?
         private weak var surface: VideoSurface?
         private let single = SingleContact()
-        private let wheel = UIPanGestureRecognizer()
+        private let wheel = WheelGesture()
         private var hold: Task<Void, Never>?
         private var lastReportedZoom: CGFloat = 1.0
 
@@ -146,7 +160,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             scrollView.delegate = self
             scrollView.onViewportResize = { [weak self] in
                 self?.cancelActiveInput(notifySession: true)
-                self?.reportZoomScale(1.0)
+                if let self { self.reportZoomScale(self.scrollView?.zoomScale ?? 1) }
             }
             scrollView.onDetach = { [weak self] in
                 self?.cancelActiveInput(notifySession: true)
@@ -159,11 +173,14 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             // A sibling of the zoomed layer stays at screen scale and can
             // flip its arrow at the visible edges of a panned viewport.
             scrollView.addSubview(cursor)
+            single.onMultipleContacts = { [weak self] in
+                guard let self else { return }
+                self.hold?.cancel()
+                self.dispatch(self.pointer.cancel())
+            }
             single.addTarget(self, action: #selector(handleContact))
             single.delegate = self
             wheel.addTarget(self, action: #selector(handleScroll))
-            wheel.minimumNumberOfTouches = 2
-            wheel.maximumNumberOfTouches = 2
             wheel.delegate = self
             scrollView.addGestureRecognizer(single)
             scrollView.addGestureRecognizer(wheel)
@@ -284,14 +301,10 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             case .began, .changed:
                 if wheel.state == .began {
                     hold?.cancel()
-                    let current = wheel.location(in: surface)
-                    let delta = wheel.translation(in: surface)
-                    let point = CGPoint(x: current.x - delta.x, y: current.y - delta.y)
+                    let point = scrollView.convert(wheel.origin, to: surface)
                     dispatch(pointer.beginScroll(at: point, video: surface.contentRect))
                 }
-                let delta = wheel.translation(in: scrollView)
-                wheel.setTranslation(.zero, in: scrollView)
-                dispatch(pointer.scroll(by: delta))
+                dispatch(pointer.scroll(by: wheel.delta))
             case .ended, .cancelled, .failed:
                 dispatch(pointer.cancel())
             default:
@@ -343,6 +356,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
 // the single contact, so lifting one finger can never turn into a click.
 @MainActor
 private final class SingleContact: UIGestureRecognizer {
+    var onMultipleContacts: (() -> Void)?
     private(set) var point = CGPoint.zero
     private(set) var time: TimeInterval = 0
 
@@ -354,6 +368,7 @@ private final class SingleContact: UIGestureRecognizer {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard state == .possible, touches.count == 1, let touch = touches.first else {
+            if state == .possible { onMultipleContacts?() }
             state = state == .possible ? .failed : .cancelled
             return
         }
@@ -370,5 +385,64 @@ private final class SingleContact: UIGestureRecognizer {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         state = .cancelled
+    }
+}
+
+// Do not let a centroid pan claim an asymmetric pinch. The recognizer stays
+// possible until both fingers establish the intent or UIKit takes the pinch.
+@MainActor
+private final class WheelGesture: UIGestureRecognizer {
+    private var contacts: [UITouch] = []
+    private var first = CGPoint.zero
+    private var second = CGPoint.zero
+    private var previous = CGPoint.zero
+    private(set) var origin = CGPoint.zero
+    private(set) var delta = CGPoint.zero
+
+    override func reset() {
+        super.reset()
+        contacts.removeAll()
+        delta = .zero
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        contacts.append(contentsOf: touches)
+        if contacts.count > 2 {
+            state = state == .possible ? .failed : .cancelled
+            return
+        }
+        guard contacts.count == 2 else { return }
+        first = contacts[0].location(in: view)
+        second = contacts[1].location(in: view)
+        origin = midpoint(first, second)
+        previous = origin
+    }
+
+    private func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+        CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard contacts.count == 2 else { return }
+        let a = contacts[0].location(in: view), b = contacts[1].location(in: view)
+        if state == .possible {
+            switch TwoFingerIntent.classify(from: first, second, to: a, b) {
+            case .waiting: return
+            case .local: state = .failed; return
+            case .wheel: break
+            }
+        }
+        let next = midpoint(a, b)
+        delta = CGPoint(x: next.x - previous.x, y: next.y - previous.y)
+        previous = next
+        state = state == .possible ? .began : .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = state == .possible ? .failed : .ended
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = state == .possible ? .failed : .cancelled
     }
 }

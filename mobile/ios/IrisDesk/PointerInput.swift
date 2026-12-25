@@ -149,3 +149,24 @@ struct PointerInput {
         return [.scroll(x, y)]
     }
 }
+
+// A single moving finger may just be the first sample of a parallel swipe.
+// Wait briefly for its partner, leaving asymmetric pinches to UIScrollView.
+enum TwoFingerIntent {
+    case waiting, local, wheel
+
+    static func classify(from a: CGPoint, _ b: CGPoint, to c: CGPoint, _ d: CGPoint,
+                         slop: CGFloat = 8) -> Self {
+        let ax = c.x - a.x, ay = c.y - a.y
+        let bx = d.x - b.x, by = d.y - b.y
+        let first = hypot(ax, ay), second = hypot(bx, by)
+        let span = abs(hypot(c.x - d.x, c.y - d.y) - hypot(a.x - b.x, a.y - b.y))
+        let travel = hypot(ax + bx, ay + by) / 2
+        guard span.isFinite, travel.isFinite else { return .local }
+        if span < slop * 0.75 && travel < slop { return .waiting }
+        let longest = max(first, second)
+        if min(first, second) < longest * 0.5 && longest < 3 * slop { return .waiting }
+        let parallel = ax * bx + ay * by > 0.5 * first * second
+        return parallel && span < travel * 0.45 ? .wheel : .local
+    }
+}

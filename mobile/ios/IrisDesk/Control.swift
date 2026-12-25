@@ -79,6 +79,16 @@ enum VideoGeometry {
         return CGPoint(x: min(max(u, 0), 1), y: min(max(v, 0), 1))
     }
 
+    // Preserve the desktop point under the viewport center as the keyboard
+    // changes its height, constrained to the new scrollable extent.
+    static func offset(centering anchor: CGPoint, in video: CGRect, viewport: CGSize,
+                       zoom: CGFloat) -> CGPoint {
+        let x = (video.minX + video.width * anchor.x) * zoom - viewport.width / 2
+        let y = (video.minY + video.height * anchor.y) * zoom - viewport.height / 2
+        return CGPoint(x: min(max(x, 0), viewport.width * (zoom - 1)),
+                       y: min(max(y, 0), viewport.height * (zoom - 1)))
+    }
+
     // Redraw at source detail when zoom settles. Bound drawable memory even
     // for a tall phone displaying a wide desktop with large letterbox areas.
     static func drawableSize(canvas: CGSize, video: CGSize, zoom: CGFloat) -> CGSize {

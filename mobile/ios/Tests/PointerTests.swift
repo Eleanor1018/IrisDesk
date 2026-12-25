@@ -107,6 +107,31 @@ enum PointerTests {
         try expect(pad.configure(trackpad: true, canControl: true, epoch: 10), [])
         try expect(pad.end(at: next, time: 16), [])
         try expect(pad.cancel(), [])
+        pad = PointerInput(epoch: 10)
+        _ = pad.configure(trackpad: true, canControl: true, epoch: 10)
+        precondition(begin(start, 17))
+        _ = pad.end(at: start, time: 17.1)
+        precondition(begin(start, 17.25))
+        try expect(pad.hold(), [.move(center), .button(center, 1, true)])
+        try expect(pad.beginScroll(at: start, video: video), [.button(center, 1, false), .move(center)])
+        try expect(pad.scroll(by: CGPoint(x: 0, y: 14)), [.scroll(0, -1)])
+        try expect(pad.cancel(), [])
+        try expect(pad.end(at: start, time: 19), [])
+        try expect(pad.hold(), [])
+
+        let a = CGPoint(x: 100, y: 400), b = CGPoint(x: 300, y: 400)
+        let lag = CGPoint(x: 118, y: 400)
+        precondition(TwoFingerIntent.classify(from: a, b, to: lag, b) == .waiting)
+        precondition(TwoFingerIntent.classify(from: a, b, to: lag, CGPoint(x: 318, y: 400)) == .wheel)
+        precondition(TwoFingerIntent.classify(from: a, b, to: a, CGPoint(x: 342, y: 400)) == .local)
+        precondition(TwoFingerIntent.classify(from: a, b, to: CGPoint(x: 78, y: 400),
+                                              CGPoint(x: 322, y: 400)) == .local)
+        let keyboardViewport = CGSize(width: 400, height: 300)
+        let resized = CGRect(x: 0, y: 50, width: 400, height: 200)
+        precondition(VideoGeometry.offset(centering: moved, in: resized, viewport: keyboardViewport,
+                                          zoom: 2) == CGPoint(x: 280, y: 190))
+        precondition(VideoGeometry.offset(centering: .zero, in: resized, viewport: keyboardViewport,
+                                          zoom: 2) == .zero)
         print("Pointer input checks passed")
     }
 }
