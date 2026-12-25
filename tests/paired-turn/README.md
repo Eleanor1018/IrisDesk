@@ -23,6 +23,14 @@ cargo fetch --locked --manifest-path server/Cargo.toml
 python3 tests/paired-turn/verify.py
 ```
 
+## 手机主控回环
+
+```sh
+python3 tests/paired-turn/verify.py --mobile
+```
+
+测试程序直接调用 Swift 和 JNI 共用的移动端接口。空目录通过一次性共享码建立仅观看会话，核对六位码和首帧后双方记录公钥。随后由测试主机明确允许该身份控制，手机从在线列表拨号，不再提供共享码。两端均强制中继。夹具切断本次测试中的信令、目录和 TURN，恢复后要求手机重新显示首帧，检查旧画面确认和旧文字事件均被拒绝，新输入只到达一次。屏幕、触控、密钥保存均使用测试替身，网络和媒体使用真实本机回环。
+
 ## 首次共享
 
 ```sh

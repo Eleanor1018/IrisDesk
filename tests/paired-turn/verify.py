@@ -23,13 +23,23 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target, fail_once, force_both, *, live=False):
+def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
     if live:
         for name in ("directory", "session"):
             manifest = replace_once(manifest, f'path = "{name}"', 'path = ' + crates + name + '"')
+    if mobile:
+        # The mobile ABI and desktop must share the fixture-only directory CA.
+        library = repo / "mobile/core"
+        copy = temp / "mobile"
+        shutil.copytree(library / "src", copy / "src")
+        deps = (library / "Cargo.toml").read_text()
+        for name in ("directory", "session"):
+            deps = replace_once(deps, f'"../../crates/{name}"', f'"../{name}"')
+        (copy / "Cargo.toml").write_text(deps.replace('"../../crates/', crates))
+        manifest += '\niris-mobile = {path = "mobile"}\nserde_json = "1"\n'
     (temp / "Cargo.toml").write_text(manifest)
     shutil.copy(repo / "Cargo.lock", temp / "Cargo.lock")
     src = temp / "src"
@@ -47,6 +57,13 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 """
     main = replace_once(main, "use tauri::{Manager, State};", "")
     main = head + main.replace("#[tauri::command]", "") + (HERE / "scenario.rs").read_text()
+    if mobile:
+        shutil.copy(HERE / "mobile.rs", src)
+        main = replace_once(
+            main, "mod first_share;", "mod first_share;\nmod mobile;")
+        main = replace_once(main, "fn main() -> Result<(), String> {",
+                            "fn desktop() -> Result<(), String> {")
+        main += "\nfn main() -> Result<(), String> { mobile::run() }\n"
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
     shutil.copy(HERE / "first_share.rs", src)
@@ -378,6 +395,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="IrisDesk checkout")
     parser.add_argument("--target-dir", type=Path, help="optional, reusable Cargo build directory")
+    parser.add_argument("--mobile", action="store_true",
+                        help="pair and redial via the mobile ABI, then interrupt the relay")
     parser.add_argument("--first-share", action="store_true",
                         help="start from empty profiles, share by code, then call from the directory")
     parser.add_argument("--static-text", action="store_true",
@@ -394,6 +413,11 @@ def main():
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
+    if options.mobile:
+        if any((options.first_share, options.fail_once, options.stop_offline, options.static_text,
+                options.replacement_source, options.slow_turn)) or options.handover not in (None, "drop"):
+            parser.error("--mobile runs its own drop handover")
+        options.handover = "drop"
     if options.static_text and any((options.first_share, options.handover, options.fail_once,
                                     options.slow_turn)):
         parser.error("--static-text uses a healthy relay without additional fault injection")
@@ -425,7 +449,8 @@ def main():
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
         allocation = options.fail_once == "allocation"
-        build(repo, temp, target, options.fail_once, options.slow_turn or allocation or options.static_text)
+        build(repo, temp, target, options.fail_once, options.slow_turn or allocation or options.static_text or options.mobile,
+              mobile=options.mobile)
         network = Network(options.handover, str(source) if source else None,
                           options.slow_turn, options.stop_offline, allocation, options.first_share, options.static_text)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
