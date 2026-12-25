@@ -346,9 +346,14 @@ final class SessionController: ObservableObject {
     }
 
     func suspendInput() { send(.release) }
-    func move(_ point: CGPoint) { send(.move(point)) }
-    func button(_ point: CGPoint, button: UInt8, down: Bool) { send(.button(point, button, down)) }
-    func scroll(x: Int32, y: Int32) { send(.scroll(x, y)) }
+
+    // A retired recognizer must never pick up a new peer, even if the next
+    // call also starts at epoch 1. This includes its final Release.
+    func sendPointer(_ actions: [Control], from view: VideoSurface, epoch: UInt32) {
+        guard self.epoch == epoch, surface === view else { return }
+        actions.forEach(send)
+    }
+
     func sendText(_ text: String) { Control.committedText(text).forEach(send) }
     func shortcut(_ code: UInt16, command: Bool = false) {
         Control.shortcut(code, command: command).forEach(send)

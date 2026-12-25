@@ -28,6 +28,7 @@ struct SessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var inputBridge = InputBarBridge()
     @State private var showInputBar = false
+    @State private var trackpad = false
     @State private var zoomScale: CGFloat = 1.0
     @State private var zoomResetToken = 0
     @State private var inputResetToken = 0
@@ -56,7 +57,8 @@ struct SessionView: View {
                 topBar
                 RemoteVideoSurfaceView(
                     session: session,
-                    canControl: session.canControl,
+                    canControl: session.canControl && scenePhase == .active,
+                    trackpad: trackpad,
                     zoomResetToken: zoomResetToken,
                     inputResetToken: inputResetToken,
                     onZoomScaleChange: { zoomScale = $0 }
@@ -98,10 +100,7 @@ struct SessionView: View {
                 inputResetToken &+= 1
             }
         }
-        .onDisappear {
-            inputBridge.discard()
-            session.suspendInput()
-        }
+        .onDisappear { inputBridge.discard() }
     }
 
     private var topBar: some View {
@@ -125,21 +124,7 @@ struct SessionView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("断开连接")
 
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(session.canControl ? IrisPalette.accent : Color.secondary)
-                    .frame(width: 7, height: 7)
-                Text(session.canControl ? "可控制" : "仅观看")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(session.canControl ? Color.white : Color.secondary)
-            }
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 30)
-            .background(Color.white.opacity(0.08))
-            .clipShape(Capsule())
-            .accessibilityElement(children: .combine)
+            TouchModeMenu(canControl: session.canControl, trackpad: $trackpad)
 
             Spacer(minLength: 4)
 
