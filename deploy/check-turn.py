@@ -42,12 +42,13 @@ async def test(config=Path("/etc/irisdesk")):
         print(f"IPv{ipaddress.ip_address(public).version} UDP/TCP relay passed; unrelated local port denied")
 
 
-async def check_relay(server, public, secret, values):
+async def check_relay(server, public, secret, values, *, grants=None):
     loop = asyncio.get_running_loop()
     clients = []
     try:
-        for mode in ("udp", "tcp"):
-            user, password = credentials(secret)
+        for index, mode in enumerate(("udp", "tcp")):
+            # An end-to-end ICE check must use the actual host/viewer grants.
+            user, password = credentials(secret) if grants is None else grants[index]
             if mode == "udp":
                 _, client = await loop.create_datagram_endpoint(
                     lambda: turn.TurnClientUdpProtocol(server, user, password, 60, 30),

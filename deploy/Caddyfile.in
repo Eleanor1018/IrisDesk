@@ -17,7 +17,7 @@
 
 https://:443 {
 	bind @BIND_IP@
-	tls {$CREDENTIALS_DIRECTORY}/fullchain.pem {$CREDENTIALS_DIRECTORY}/privkey.pem
+	tls @TLS_DIR@/fullchain.pem @TLS_DIR@/privkey.pem
 	header -Server
 
 	@presence {
@@ -27,7 +27,7 @@ https://:443 {
 	}
 	handle @presence {
 		rewrite * /iris/presence
-		reverse_proxy unix//run/irisdesk/presence.sock {
+		reverse_proxy unix//run/irisdesk/presence.sock {@STREAM_POLICY@
 			header_up X-Iris-Client-IP {remote_host}
 			header_up -Referer
 		}
@@ -40,15 +40,7 @@ https://:443 {
 	}
 	handle @signal {
 		rewrite * /
-		reverse_proxy unix//run/irisdesk/signal.sock {
-			header_up Host iris-signal.internal
-			header_up -Referer
-			transport http {
-				versions 1.1
-				tls
-				tls_server_name iris-signal.internal
-				tls_trust_pool file {$CREDENTIALS_DIRECTORY}/signal-ca.pem
-			}
+		reverse_proxy unix//@SIGNAL_SOCKET@ {@STREAM_POLICY@@SIGNAL_TRANSPORT@
 		}
 	}
 

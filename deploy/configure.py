@@ -4,6 +4,7 @@ import argparse
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -60,10 +61,24 @@ def render(template, **values):
     text = (HERE / template).read_text()
     for key, value in values.items():
         text = text.replace(f"@{key}@", value)
-    if any(name in text for name in ["@BIND_IP@", "@PUBLIC_IP@", "@IPV6@", "@SHARED@",
-                                     "@NONCE@", "@TOKEN@", "@MAX_BPS@"]):
+    if re.search(r"@[A-Z][A-Z0-9_]*@", text):
         raise ValueError("unresolved template field")
     return text
+
+
+def gateway_config(public, bind, token, *, bridge=False):
+    # Only the compatibility bridge terminates the upstream private TLS hop
+    # itself. Direct installations must keep the pinned transport intact.
+    if bridge:
+        transport = "\n\t\t\theader_up -Referer"
+        upstream = "run/iris-ice6/signal.sock"
+    else:
+        transport = "\n" + render("signal-transport.caddy.in").rstrip()
+        upstream = "run/irisdesk/signal.sock"
+    return render("Caddyfile.in", PUBLIC_IP=public, BIND_IP=bind, TOKEN=token,
+                  TLS_DIR="/run/iris-tls6" if bridge else "{$CREDENTIALS_DIRECTORY}",
+                  SIGNAL_SOCKET=upstream, SIGNAL_TRANSPORT=transport,
+                  STREAM_POLICY="\n\t\t\tstream_close_delay 24h" if bridge else "")
 
 
 def public_ipv4(value):
@@ -162,7 +177,7 @@ def provision(args):
     if args.ipv6:
         turn += render("turnserver-ipv6.conf.in", IPV6=str(args.ipv6))
     internal_tls()
-    store(ROOT / "Caddyfile", render("Caddyfile.in", TOKEN=token, BIND_IP=gateway, PUBLIC_IP=public))
+    store(ROOT / "Caddyfile", gateway_config(public, gateway, token))
     store(ROOT / "turnserver.conf", turn)
     store(ROOT / "crossdesk.env", f"""EXTERNAL_IP={public}
 COTURN_PUBLIC_HOST={public}
