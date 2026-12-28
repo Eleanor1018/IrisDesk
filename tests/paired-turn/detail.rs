@@ -1,8 +1,9 @@
-// A single damage event. All subsequent submissions must come from the
-// production refresh policy. Measure real decoded luma, not reported size alone.
+// The final image is captured exactly once. All subsequent submissions must
+// come from the production refresh policy. Measure real decoded luma.
 use iris_link::native::Frame;
 use std::{
-    sync::{atomic::AtomicBool, Mutex, OnceLock},
+    cell::Cell,
+    sync::{atomic::AtomicBool, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -12,33 +13,74 @@ static DETAIL: Mutex<Detail> = Mutex::new(Detail {
     size: (0, 0),
     sharp_since: None,
     refined: false,
+    motion: None,
 });
 
 struct Detail {
     size: (i32, i32),
     sharp_since: Option<Duration>,
     refined: bool,
+    motion: Option<Motion>,
 }
 
-#[derive(Clone, Copy, Debug)]
 struct Source {
-    width: usize,
-    height: usize,
+    image: Frame,
     start: Instant,
+    scroll: Option<Scroll>,
 }
 
-pub fn source() -> Frame {
-    let size = std::env::var("IRIS_FIXTURE_STATIC_TEXT").unwrap();
+struct Scroll {
+    start: Instant,
+    stopped: OnceLock<Instant>,
+}
+
+// The same track crosses 720 source pixels on every test desktop.
+const TICKS: u64 = 120;
+const STEP: usize = 6;
+
+struct Motion {
+    first_y: usize,
+    last_y: usize,
+    last_at: Instant,
+    advances: u32,
+    max_gap: Duration,
+}
+
+impl Motion {
+    fn observe(&mut self, y: usize, now: Instant) {
+        // Ignore sub-step rounding when the decoder changes resolution.
+        if self.last_y.saturating_sub(y) < STEP / 2 {
+            return;
+        }
+        self.max_gap = self.max_gap.max(now.duration_since(self.last_at));
+        self.last_at = now;
+        self.last_y = y;
+        self.advances += 1;
+    }
+
+    fn check(&self, stopped: Instant, sharp: Instant) {
+        let distance = self.first_y - self.last_y;
+        let gap = self.max_gap.max(stopped.duration_since(self.last_at));
+        println!(
+            "SCROLL displacement={distance}px advances={} max_gap={}ms stop_to_native={}ms",
+            self.advances,
+            gap.as_millis(),
+            sharp.duration_since(stopped).as_millis()
+        );
+        assert!(
+            distance >= 540 && self.advances >= 20,
+            "insufficient decoded motion"
+        );
+        assert!(gap <= Duration::from_secs(1), "decoded scrolling stalled");
+    }
+}
+
+fn source() -> Source {
+    let size = std::env::var("IRIS_FIXTURE_TEXT_SIZE").unwrap();
     let (w, h) = size.split_once('x').unwrap();
     let (width, height): (usize, usize) = (w.parse().unwrap(), h.parse().unwrap());
     assert!((640..=3840).contains(&width) && (480..=2160).contains(&height));
-    SOURCE
-        .set(Source {
-            width,
-            height,
-            start: Instant::now(),
-        })
-        .unwrap();
+    let start = Instant::now();
     println!("DETAIL source={size}");
     let mut pixels = vec![128; width * height * 3 / 2];
     for (y, line) in pixels[..width * height].chunks_exact_mut(width).enumerate() {
@@ -58,27 +100,97 @@ pub fn source() -> Frame {
             }
         }
     }
-    Frame {
+    let image = Frame {
         width: width as i32,
         height: height as i32,
         bytes: pixels.into(),
+    };
+    let scroll = (std::env::var("IRIS_FIXTURE_SCROLL").as_deref() == Ok("1")).then(|| Scroll {
+        start: Instant::now(),
+        stopped: OnceLock::new(),
+    });
+    Source {
+        image,
+        start,
+        scroll,
+    }
+}
+
+pub fn capture(previous: &Cell<Option<u64>>) -> Option<Frame> {
+    let source = SOURCE.get_or_init(source);
+    let Some(scroll) = &source.scroll else {
+        return previous
+            .replace(Some(0))
+            .is_none()
+            .then(|| source.image.clone());
+    };
+    let tick = (scroll.start.elapsed().as_millis() as u64 * 30 / 1000).min(TICKS);
+    if previous.replace(Some(tick)) == Some(tick) {
+        return None;
+    }
+    let mut frame = source.image.clone();
+    if tick == TICKS {
+        scroll.stopped.set(Instant::now()).unwrap();
+        return Some(frame);
+    }
+    // Move the real stroke pattern and a dark marker in its left margin.
+    // Only luma changes because the source is monochrome NV12.
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let offset = (TICKS - tick) as usize * STEP;
+    let luma = &mut Arc::make_mut(&mut frame.bytes)[..w * h];
+    luma.rotate_right(offset * w);
+    for (y, line) in luma.chunks_exact_mut(w).enumerate() {
+        line[..64].fill(if y.abs_diff(h / 5 + offset) < 32 {
+            55
+        } else {
+            220
+        });
+    }
+    Some(frame)
+}
+
+impl Scroll {
+    fn moving(&self, frame: &Frame, source: &Frame, motion: &mut Option<Motion>) -> bool {
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let x = 32 * w / source.width as usize;
+        // The final image has a dark top-left corner. Reject queued motion
+        // even if its periodic stems happen to line up with the reference.
+        if self.stopped.get().is_some() {
+            return frame.bytes[x] >= 120;
+        }
+        let now = Instant::now();
+        let mut rows = (0..h).filter(|&y| frame.bytes[y * w + x] < 120);
+        if let Some(first) = rows.next() {
+            let last = rows.next_back().unwrap_or(first);
+            let y = (first + last) * source.height as usize / (2 * h);
+            let motion = motion.get_or_insert(Motion {
+                first_y: y,
+                last_y: y,
+                last_at: now,
+                advances: 0,
+                max_gap: now.duration_since(self.start),
+            });
+            motion.observe(y, now);
+        }
+        true
     }
 }
 
 pub fn observe(frame: &Frame) {
-    let Source {
-        width,
-        height,
-        start,
-    } = *SOURCE.get().unwrap();
-    let elapsed = start.elapsed();
+    let source = SOURCE.get().unwrap();
+    let (width, height) = (source.image.width as usize, source.image.height as usize);
+    let elapsed = source.start.elapsed();
     let mut state = DETAIL.lock().unwrap();
     let size = (frame.width, frame.height);
     if size != state.size {
         println!("DETAIL {}×{} at {}ms", size.0, size.1, elapsed.as_millis());
         state.size = size;
     }
-    if size != (width as i32, height as i32) {
+    let moving = source
+        .scroll
+        .as_ref()
+        .is_some_and(|scroll| scroll.moving(frame, &source.image, &mut state.motion));
+    if moving || size != (width as i32, height as i32) {
         state.sharp_since = None;
         state.refined = false;
         return;
@@ -117,8 +229,20 @@ pub fn observe(frame: &Frame) {
 
 pub fn refined() -> bool {
     let state = DETAIL.lock().unwrap();
-    state.refined
-        && state.sharp_since.is_some_and(|since| {
-            SOURCE.get().unwrap().start.elapsed().saturating_sub(since) >= Duration::from_secs(2)
-        })
+    let Some(since) = state.sharp_since else {
+        return false;
+    };
+    let source = SOURCE.get().unwrap();
+    let sharp = source.start + since;
+    if !state.refined || sharp.elapsed() < Duration::from_secs(2) {
+        return false;
+    }
+    if let Some(scroll) = &source.scroll {
+        state
+            .motion
+            .as_ref()
+            .expect("no decoded scrolling")
+            .check(*scroll.stopped.get().unwrap(), sharp);
+    }
+    true
 }

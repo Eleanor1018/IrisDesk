@@ -161,8 +161,9 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
     def __init__(self, handover, replacement, slow_turn, stop, fail_allocation,
-                 first_share=False, static_text=None, software_host=False):
-        self.static_text = static_text
+                 first_share=False, text_size=None, software_host=False, scroll=False):
+        self.text_size = text_size
+        self.scroll = scroll
         self.software_host = software_host
         self.profile_path = f"/fixture-{os.urandom(12).hex()}" if first_share else ""
         self.fail_allocation = fail_allocation
@@ -304,7 +305,8 @@ async def run_client(binary, repo, temp, ca, wss, network):
     env["IRIS_FIXTURE_HANDOVER"] = network.handover or ""
     env["IRIS_FIXTURE_PROFILE_PATH"] = network.profile_path
     env["IRIS_FIXTURE_SOFTWARE_HOST"] = "1" if network.software_host else "0"
-    env["IRIS_FIXTURE_STATIC_TEXT"] = network.static_text or ""
+    env["IRIS_FIXTURE_TEXT_SIZE"] = network.text_size or ""
+    env["IRIS_FIXTURE_SCROLL"] = "1" if network.scroll else "0"
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
@@ -404,9 +406,12 @@ def main():
                         help="start from empty profiles, share by code, then call from the directory")
     parser.add_argument("--software-host", action="store_true",
                         help="disable hardware encoding on the static-text host only")
-    parser.add_argument("--static-text", nargs="?", const="1920x1080",
-                        choices=["1920x1080", "2560x1600", "2940x1912"],
-                        help="restore a static desktop over TURN (default 1080p) before interrupting the relay")
+    text = parser.add_mutually_exclusive_group()
+    sizes = ["1920x1080", "2560x1600", "2940x1912"]
+    text.add_argument("--static-text", nargs="?", const="1920x1080", choices=sizes,
+                      help="restore a static desktop over TURN (default 1080p) before interrupting the relay")
+    text.add_argument("--scroll-text", nargs="?", const="2940x1912", choices=sizes,
+                      help="measure decoded scrolling and detail recovery after stopping (default 2940x1912)")
     parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
                                                 "initial-host", "initial-viewer", "allocation"],
                         help="simulate one failure during initial ICE or recovery")
@@ -419,16 +424,16 @@ def main():
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
+    text_size = options.static_text or options.scroll_text
     if options.software_host and not options.static_text:
         parser.error("--software-host requires --static-text")
     if options.mobile:
-        if any((options.first_share, options.fail_once, options.stop_offline, options.static_text,
+        if any((options.first_share, options.fail_once, options.stop_offline, text_size,
                 options.replacement_source, options.slow_turn)) or options.handover not in (None, "drop"):
             parser.error("--mobile runs its own drop handover")
         options.handover = "drop"
-    if options.static_text and any((options.first_share, options.handover, options.fail_once,
-                                    options.slow_turn)):
-        parser.error("--static-text uses a healthy relay without additional fault injection")
+    if text_size and any((options.first_share, options.handover, options.fail_once, options.slow_turn)):
+        parser.error("text tests use a healthy relay without additional fault injection")
     if options.first_share and any((options.handover, options.fail_once, options.stop_offline,
                                     options.replacement_source, options.slow_turn)):
         parser.error("--first-share is independent of fault and delay scenarios")
@@ -457,11 +462,11 @@ def main():
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
         allocation = options.fail_once == "allocation"
-        build(repo, temp, target, options.fail_once, options.slow_turn or allocation or options.static_text or options.mobile,
+        build(repo, temp, target, options.fail_once, options.slow_turn or allocation or text_size or options.mobile,
               mobile=options.mobile)
         network = Network(options.handover, str(source) if source else None,
                           options.slow_turn, options.stop_offline, allocation, options.first_share,
-                          options.static_text, options.software_host)
+                          text_size, options.software_host, scroll=bool(options.scroll_text))
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():

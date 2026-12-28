@@ -291,11 +291,7 @@ pub mod native {
                 return None;
             }
             if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
-                return self
-                    .1
-                    .replace(Some(0))
-                    .is_none()
-                    .then(crate::detail::source);
+                return crate::detail::capture(&self.1);
             }
             let tick = (self.0.elapsed().as_millis() / 33) as u64;
             if self.1.replace(Some(tick)) == Some(tick) {

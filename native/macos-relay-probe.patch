@@ -1,0 +1,204 @@
+--- a/src/transport/ice_transport_controller.h
++++ b/src/transport/ice_transport_controller.h
+@@ -873,6 +873,7 @@
+   std::atomic<size_t> network_overhead_bytes_{28};  // IPv4/UDP until ICE selects a pair.
+   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
+   std::atomic<int> relay_path_state_{-1};
++  bool relay_detail_pending_ = false;  // Accessed only on task_queue_cc_.
+   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.
+   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.
+   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -5177,6 +5177,7 @@
+
+   // A stable estimate need not produce another target-rate notification.
+   // Advance confirmation timers on regular controller ticks as well.
++  relay_detail_pending_ = false;
+   if (video_network_estimate_) {
+     std::unique_lock lock(stream_senders_mutex_);
+     if (!stream_senders_.empty()) {
+@@ -5245,6 +5246,17 @@
+                 context->video_rate_control.encoded_bitrate_bps(now_ms) < sub_target_bitrate / 4;
+           }
+           const bool static_content_candidate = static_alr || idle_detail;
++          // Ask for capacity only while an initial static picture remains
++          // below source size and the media allocation can still grow.
++          const bool relay_text = relay_path_state_.load() == 1 &&
++              context->codec->SupportsLargeRelayKeyframes();
++          if (relay_text && static_content_candidate && !static_content_network_critical &&
++              !context->resolution_upgrade_probe_failure_count &&
++              now_ms - context->source_resolution_initialized_ms < kInitialResolutionRecoveryMs &&
++              (context->target_width.value_or(source_width) < source_width ||
++               context->target_height.value_or(source_height) < source_height) &&
++              sub_target_bitrate < resolution_adapter_->MaxMediaBitrate(source_width, source_height))
++            relay_detail_pending_ = true;
+           const bool was_frozen = context->freeze_resolution;
+           if (!context->static_content_candidate_initialized ||
+               context->static_content_candidate != static_content_candidate) {
+@@ -5341,6 +5353,19 @@
+             if (last && last->expires_ms > now_ms && last->projected_bytes > 0) {
+               pixels = static_cast<int>(std::min<double>(pixels,
+                   refresh_budget / last->projected_bytes * last->width * last->height));
++            }
++            // A tiny delivered IDR can badly underestimate dense text. Use
++            // the rejected larger sample too, before spending a resize trial.
++            // Once the original IDR fits its measured retry budget, do
++            // not charge an extrapolation margin for that same size.
++            const bool native_retry = width == source_width && height == source_height &&
++                context->keyframe_failed_pixels == int64_t(source_width) * source_height &&
++                refresh_budget >= context->keyframe_failed_bytes;
++            if (relay_text && !native_retry && context->keyframe_failed_pixels > 0 &&
++                context->keyframe_failed_bytes && now_ms - context->keyframe_failure_ms < 30000) {
++              const double bytes = context->keyframe_failed_bytes * kKeyframeProjectionMargin;
++              pixels = static_cast<int>(std::min<double>(pixels,
++                  refresh_budget / bytes * context->keyframe_failed_pixels));
+             }
+             std::tie(width, height) = FitVideoResolution(
+                 source_width, source_height, width, height, context->encoder_limits, pixels);
+@@ -6289,11 +6314,16 @@
+           transport_feedback_adapter_.ExpireInFlight(msg.at_time, rtt);
+           msg.data_in_flight = transport_feedback_adapter_.GetOutstandingData();
+         }
++        bool detail_pending = false;
+         if (paced_sender_ && media_config_.video_content_type ==
+-                                 MiniRtcVideoContentTypeScreenContent)
+-          msg.pacer_queue = paced_sender_->GetVideoBacklog().delta_backlog;
++                                 MiniRtcVideoContentTypeScreenContent) {
++          const auto queue = paced_sender_->GetVideoBacklog();
++          msg.pacer_queue = queue.delta_backlog;
++          detail_pending = relay_detail_pending_ && !queue.keyframe_ssrc &&
++              std::max(queue.remaining, queue.oldest) <= TimeDelta::Millis(20);
++        }
+         UpdateCongestedState();
+-        PostUpdates(controller_->OnProcessInterval(msg));
++        PostUpdates(controller_->OnProcessInterval(msg, detail_pending && !is_congested_.load()));
+         MaybeRefreshDesktopDetail();
+         ScheduleCongestionControl();
+       },
+--- a/src/qos/congestion_control.h
++++ b/src/qos/congestion_control.h
+@@ -34,7 +34,7 @@
+  public:
+   NetworkControlUpdate OnNetworkAvailability(NetworkAvailability msg);
+
+-  NetworkControlUpdate OnProcessInterval(ProcessInterval msg);
++  NetworkControlUpdate OnProcessInterval(ProcessInterval msg, bool detail_pending = false);
+
+   NetworkControlUpdate OnTransportPacketsFeedback(
+       TransportPacketsFeedback report);
+--- a/src/qos/congestion_control.cpp
++++ b/src/qos/congestion_control.cpp
+@@ -181,7 +181,8 @@
+   acknowledged_bitrate_estimator_->SetAlr(ApplicationLimitedStart().has_value());
+ }
+
+-NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
++NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg,
++                                                           bool detail_pending) {
+   NetworkControlUpdate update;
+   if (msg.data_in_flight) outstanding_data_ = *msg.data_in_flight;
+   probe_bitrate_estimator_->RemoveExpiredClusters(msg.at_time);
+@@ -247,8 +248,11 @@
+       msg.at_time - clean_direct_since_ >= TimeDelta::Millis(200) &&
+       acknowledged_bitrate_estimator_->bitrate().value_or(DataRate::Zero()) >=
+           last_loss_based_target_rate_ * 0.8;
++  const bool request_detail = detail_pending && !pacer_limited_ && !IsOverusing() &&
++      !recent.lost && !last_estimated_fraction_loss_ && !burst_hold_active_ &&
++      encoding_rate_ratio_ >= kMinEncodingRateRatio;
+   auto probes = probe_controller_->Process(msg.at_time, direct_recovery,
+-                                           recheck_loss_limit, retry_startup);
++                                           recheck_loss_limit, retry_startup, request_detail);
+   update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
+                                       probes.begin(), probes.end());
+
+--- a/src/qos/probe_controller.h
++++ b/src/qos/probe_controller.h
+@@ -117,7 +117,8 @@
+
+   [[nodiscard]] std::vector<ProbeClusterConfig> Process(
+       Timestamp at_time, bool direct_recovery = false,
+-      bool recheck_loss_limit = false, bool retry_unmeasured_startup = false);
++      bool recheck_loss_limit = false, bool retry_unmeasured_startup = false,
++      bool detail_pending = false);
+   bool IsLossRecoveryProbe(int id) const {
+     return id == loss_recovery_probe_id_ && IsProbeResultValid(id);
+   }
+@@ -190,6 +191,7 @@
+   Timestamp initial_retry_deadline_ = Timestamp::MinusInfinity();
+   DataRate initial_probe_rate_ = DataRate::Zero();
+   int initial_retry_count_ = 0;
++  int detail_probes_left_ = 0;
+   Timestamp last_feedback_time_ = Timestamp::MinusInfinity();
+   TimeDelta feedback_rtt_ = TimeDelta::Millis(100);
+   int settled_packets_ = 0;
+--- a/src/qos/probe_controller.cc
++++ b/src/qos/probe_controller.cc
+@@ -291,12 +291,15 @@
+       TimeDelta::Millis(relay_config_.post_probe_observation_ms);
+   // A late report must not attribute an unrelated later outage to this burst.
+   if (at_time > deadline + TimeDelta::Millis(500)) {
++    detail_probes_left_ = 0;
+     probe_episode_.reset();
+     return;
+   }
+   if (episode.last_feedback.IsFinite() &&
+-      at_time - episode.last_feedback > TimeDelta::Seconds(1))
++      at_time - episode.last_feedback > TimeDelta::Seconds(1)) {
++    detail_probes_left_ = 0;
+     episode.overuse_since = Timestamp::MinusInfinity();
++  }
+   episode.last_feedback = at_time;
+   episode.non_probe_received += non_probe_received;
+   if (delay_overuse) {
+@@ -308,6 +311,9 @@
+       at_time - episode.overuse_since >=
+           TimeDelta::Millis(relay_config_.post_probe_overuse_ms);
+   const bool settled_loss = HasSignificantSettledLoss(at_time);
++  // ALR can hide persistent delay from the ordinary probe failure
++  // policy. Stop accelerating this route even if the next report is clean.
++  if (sustained_overuse || settled_loss) detail_probes_left_ = 0;
+   if (bitrate < episode.adopted_rate * relay_config_.post_probe_drop_ratio &&
+       ((!in_alr && sustained_overuse) || settled_loss)) {
+     RecordProbeFailure(at_time, settled_loss ? "post_adoption_loss"
+@@ -532,6 +538,7 @@
+   initial_retry_deadline_ = Timestamp::MinusInfinity();
+   initial_probe_rate_ = DataRate::Zero();
+   initial_retry_count_ = 0;
++  detail_probes_left_ = 4;
+   last_feedback_time_ = Timestamp::MinusInfinity();
+   feedback_rtt_ = TimeDelta::Millis(100);
+   settled_packets_ = settled_lost_ = 0;
+@@ -575,7 +582,7 @@
+
+ std::vector<ProbeClusterConfig> ProbeController::Process(
+     Timestamp at_time, bool direct_recovery, bool recheck_loss_limit,
+-    bool retry_unmeasured_startup) {
++    bool retry_unmeasured_startup, bool detail_pending) {
+   if (!network_available_ || (require_video_ && !video_started_) ||
+       video_paused_ || at_time < probe_hold_until_)
+     return {};
+@@ -728,6 +735,23 @@
+       estimated_bitrate_ >= last_probe_target_ * config_.further_probe_threshold;
+   const bool retry_direct = recovering_direct &&
+       (follow_up || (!alr_start_time_ && age >= config_.alr_probing_interval));
++  // During sparse desktop startup, measure one ordinary ALR step sooner
++  // only after the adopted cluster's full observation period. Never assume
++  // capacity from silence or chain exponential probes on a relay.
++  if (detail_pending && HasProbeRiskPolicy() && alr_start_time_ && measured &&
++      !probe_episode_ && !IsRecoveringProbeRisk() && detail_probes_left_ > 0 &&
++      last_adopted_probe_id_ == last_probe_result_id_ &&
++      age >= TimeDelta::Millis(relay_config_.post_probe_observation_ms) &&
++      age < config_.alr_probing_interval && settled_packets_ >= 20 &&
++      feedback_rtt_ <= TimeDelta::Millis(75) && at_time >= last_feedback_time_ &&
++      at_time - last_feedback_time_ < TimeDelta::Millis(250) &&
++      bandwidth_limited_cause_ == BandwidthLimitedCause::kDelayBasedLimited &&
++      estimated_bitrate_ >= last_probe_target_ * 0.9 && estimated_bitrate_ < startup_ceiling) {
++    auto probes = InitiateProbing(at_time, {estimated_bitrate_ * config_.alr_probe_scale},
++                                   /*probe_further=*/false);
++    if (!probes.empty()) --detail_probes_left_;
++    return probes;
++  }
+   if (TimeForAlrProbe(at_time) || retry_direct) {
+     return InitiateProbing(
+         at_time,
