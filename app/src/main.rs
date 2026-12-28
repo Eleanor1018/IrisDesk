@@ -9,6 +9,7 @@ mod wake_command;
 
 mod calls;
 mod clipboard;
+mod desk;
 mod devices;
 mod wake;
 use iris_link::{model, transport};
@@ -57,6 +58,7 @@ struct Controller {
     // window-close/session mutex locked while the OS credential store opens.
     configuration: Mutex<()>,
     profile: Mutex<service::Profile>,
+    lobby: desk::Lobby,
     exiting: AtomicBool,
     wake: wake::Pending,
     tools: tools::Bus,
@@ -97,6 +99,7 @@ fn status(
     s.directory = devices.directory()?;
     service.profile.lock().unwrap().fill(&mut s);
     hub.fill(&mut s);
+    service.lobby.fill(&mut s);
     s.refresh_deadlines();
     Ok(s)
 }
@@ -108,7 +111,9 @@ fn start(mut options: Options, app: tauri::AppHandle) -> Result<(), String> {
         options.invite = options.invite.trim().to_owned();
         if options.invite.starts_with("iris-lan-v1.") {
             options.server.clear();
-        } else if options.invite.starts_with("WAN1-") && options.server.is_empty() {
+        } else if (options.invite.starts_with("WAN1-") || options.invite.starts_with("IRIS1-"))
+            && options.server.is_empty()
+        {
             let controller = app.state::<Controller>();
             let db = app.state::<Devices>();
             let mut saved = Status {
@@ -150,6 +155,7 @@ fn set_service(server: String, app: tauri::AppHandle) -> Result<(), String> {
         app.state::<calls::Hub>().clear();
     }
     drop(guard);
+    desk::reconfigure(&app);
     if activate {
         restore_directory(app.clone());
     }
@@ -161,6 +167,15 @@ fn launch(
     options: Options,
     route: Option<(calls::Route, String)>,
 ) -> Result<(), String> {
+    begin(app, options, route, None)
+}
+
+fn begin(
+    app: tauri::AppHandle,
+    mut options: Options,
+    route: Option<(calls::Route, String)>,
+    pending: Option<desk::Pending>,
+) -> Result<(), String> {
     let service = app.state::<Controller>();
     let mut guard = service.current.lock().unwrap();
     if service.tools.paused() {
@@ -169,11 +184,14 @@ fn launch(
     if service.exiting.load(Ordering::Acquire) {
         return Err("应用正在退出".into());
     }
-    app.state::<Devices>()
-        .check_target(&options.expected_peer, &options.server)?;
+    if pending.is_none() {
+        app.state::<Devices>()
+            .check_target(&options.expected_peer, &options.server)?;
+    }
     if guard.as_ref().is_some_and(|r| !r.task.is_finished()) {
         return Err("请先结束当前会话".into());
     }
+    let mut introduction = service.lobby.begin(&mut options, pending)?;
     let (inbox, mut paired) = if let Some((route, id)) = route {
         let db = app.state::<Devices>();
         if !app.state::<calls::Hub>().current(&route)
@@ -206,9 +224,9 @@ fn launch(
         initial.timing.start(std::time::Instant::now());
     }
     let expected_peer = options.expected_peer.clone();
-    let mut options = options;
     options.server = service.profile.lock().unwrap().resolve(&options.server)?;
     *status.lock().unwrap() = initial;
+    service.lobby.busy(true);
     let task = std::thread::Builder::new()
         .name("iris-session".into())
         .spawn(move || {
@@ -233,7 +251,10 @@ fn launch(
                             stop.clone(),
                             rx.clone(),
                             paired.as_mut(),
-                            login,
+                            session::Setup {
+                                login,
+                                introduction: introduction.take(),
+                            },
                         )?;
                         if let session::Exit::Remote(reason) = exit {
                             *end.lock().unwrap() = Some(reason);
@@ -263,9 +284,12 @@ fn launch(
                 }
                 None => {}
             }
+            drop(s);
+            app.state::<Controller>().lobby.busy(false);
         })
         .map_err(|_| {
             *service.status.lock().unwrap() = Status::default();
+            service.lobby.busy(false);
             "无法启动会话线程"
         })?;
     *guard = Some(Running {
@@ -435,6 +459,7 @@ fn main() {
             app.manage(Devices::open(&dir.join("devices.sqlite3"))?);
             *app.state::<Controller>().profile.lock().unwrap() = service::Profile::open(&dir);
             desktop::install(app.handle())?;
+            desk::reconfigure(app.handle());
             restore_directory(app.handle().clone());
             Ok(())
         })
@@ -442,6 +467,8 @@ fn main() {
             status,
             start,
             set_service,
+            desk::configure_desk,
+            desk::rotate_desk,
             approve,
             dismiss_result,
             stop,
@@ -504,6 +531,7 @@ fn main() {
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 app.state::<Controller>().shutdown(true);
+                app.state::<Controller>().lobby.reset(false);
                 app.state::<calls::Hub>().clear();
             }
         })

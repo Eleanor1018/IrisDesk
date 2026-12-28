@@ -145,6 +145,50 @@ impl Profile {
         Ok(saved)
     }
 
+    /// A custom route, an explicit opt-out or a damaged profile always wins.
+    /// Recognize the old personal deployment ONLY on the same authority.
+    pub fn supports_desk(&self, base: &str, db: &crate::Devices) -> Result<bool, String> {
+        if !self.error.is_empty() || !base.starts_with("wss://") || base[6..].contains('/') {
+            return Ok(false);
+        }
+        let saved = db.directory()?;
+        if db.directory_configured()? && (saved.is_empty() || saved != self.alias) {
+            return Ok(false);
+        }
+        if self.address.is_empty() {
+            return Ok(db.list()?.is_empty()
+                && db.peers()?.is_empty()
+                && matches!(self.file.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+        }
+        let base = iris_directory::endpoint(base)?;
+        let Some((host, _)) = base.rsplit_once(':') else {
+            return Ok(false);
+        };
+        Ok(route(&self.address, &format!("{base}/d/"))
+            || route(&self.address, &format!("{host}:443/iris-")))
+    }
+
+    pub fn enroll(&mut self, base: &str, issued: &str, db: &crate::Devices) -> Result<(), String> {
+        let prefix = format!("{}/d/", iris_directory::endpoint(base)?);
+        if !self.supports_desk(base, db)? || !route(issued, &prefix) {
+            return Err(MISSING.into());
+        }
+        if self.address.is_empty() {
+            let address = Self::validate(issued)?;
+            let mut private = tempfile::NamedTempFile::new_in(self.file.parent().ok_or(STORAGE)?)
+                .map_err(|_| STORAGE)?;
+            private.write_all(address.as_bytes()).map_err(|_| STORAGE)?;
+            private.as_file().sync_all().map_err(|_| STORAGE)?;
+            private.persist_noclobber(&self.file).map_err(|_| STORAGE)?;
+            self.assign(address);
+        } else if self.address.starts_with(&prefix) && self.address != issued {
+            // Only an authenticated login to the same built-in origin can
+            // rotate a managed route. Revoke direct grants on any change.
+            self.replace(issued, db)?;
+        }
+        Ok(())
+    }
+
     pub fn name(&self) -> &str {
         &self.alias
     }
@@ -182,6 +226,12 @@ impl Profile {
             String::new()
         };
     }
+}
+
+fn route(value: &str, prefix: &str) -> bool {
+    value
+        .strip_prefix(prefix)
+        .is_some_and(iris_protocol::valid_peer_id)
 }
 
 #[cfg(test)]
@@ -302,6 +352,82 @@ mod tests {
         assert_eq!(db.peers().unwrap()[0].endpoint, reopened.name());
         db.set_directory("").unwrap();
         assert!(reopened.directory_for_startup(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn new_install_enrolls_once_and_does_not_send_private_routes_to_ipc() {
+        let d = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&d.path().join("test.sqlite")).unwrap();
+        let mut profile = Profile::open(d.path());
+        let base = "wss://desk.test:8443";
+        let token = "d".repeat(64);
+        let route = format!("{base}/d/{token}");
+        assert!(profile.supports_desk(base, &db).unwrap());
+        for invalid in [
+            format!("wss://other.test/d/{token}"),
+            format!("{route}/"),
+            format!("{base}/d/short"),
+        ] {
+            assert!(profile.enroll(base, &invalid, &db).is_err());
+            assert!(!profile.file.exists());
+        }
+        profile.enroll(base, &route, &db).unwrap();
+        let mut status = Status::default();
+        profile.fill(&mut status);
+        assert!(Profile::reserved(&status.default_server));
+        assert!(!status.default_server.contains(&token));
+        db.set_directory(profile.name()).unwrap();
+        let mut restored = Profile::open(d.path());
+        restored.enroll(base, &route, &db).unwrap();
+        assert_eq!(restored.resolve(profile.name()).unwrap(), route);
+        assert!(!restored
+            .supports_desk("wss://other.test:8443", &db)
+            .unwrap());
+        let peer = "a".repeat(64);
+        db.pin(&peer, "Laptop", restored.name()).unwrap();
+        db.set_access(&peer, crate::model::Access::Control).unwrap();
+        restored
+            .enroll(base, &format!("{base}/d/{}", "e".repeat(64)), &db)
+            .unwrap();
+        assert_ne!(restored.name(), profile.name());
+        assert_eq!(db.directory().unwrap(), restored.name());
+        assert_eq!(db.access(&peer).unwrap(), crate::model::Access::Ask);
+        assert_eq!(db.peers().unwrap()[0].endpoint, restored.name());
+        assert!(restored.resolve(profile.name()).is_err());
+        db.set_directory("").unwrap();
+        assert!(!restored.supports_desk(base, &db).unwrap());
+        db.set_directory(restored.name()).unwrap();
+        restored.replace("", &db).unwrap();
+        assert!(!Profile::open(d.path()).supports_desk(base, &db).unwrap());
+    }
+
+    #[test]
+    fn automatic_enrollment_keeps_private_routes_grants_and_manual_choices() {
+        use crate::model::Access;
+        let d = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&d.path().join("test.sqlite")).unwrap();
+        let mut profile = Profile::open(d.path());
+        let base = "wss://desk.test:8443";
+        let route = format!("{base}/d/{}", "e".repeat(64));
+        let original = format!("wss://desk.test:443/iris-{}", "b".repeat(64));
+        std::fs::write(&profile.file, b"invalid").unwrap();
+        assert!(profile.enroll(base, &route, &db).is_err());
+        assert_eq!(std::fs::read(&profile.file).unwrap(), b"invalid");
+        assert!(!Profile::open(d.path()).supports_desk(base, &db).unwrap());
+        profile.save("wss://my.test/other").unwrap();
+        assert!(!profile.supports_desk(base, &db).unwrap());
+        profile.save(&original).unwrap();
+        let alias = profile.name().to_owned();
+        db.set_directory(&alias).unwrap();
+        let id = "a".repeat(64);
+        db.pin(&id, "Studio", &alias).unwrap();
+        db.set_access(&id, Access::Control).unwrap();
+        profile.enroll(base, &route, &db).unwrap();
+        assert_eq!(profile.resolve(&alias).unwrap(), original);
+        assert_eq!(db.access(&id).unwrap(), Access::Control);
+        assert_eq!(db.directory().unwrap(), alias);
+        db.set_directory("wss://other.test").unwrap();
+        assert!(!profile.supports_desk(base, &db).unwrap());
     }
 
     #[test]

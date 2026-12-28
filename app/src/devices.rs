@@ -483,7 +483,10 @@ impl Devices {
 /// copy a whole message containing an invitation.
 pub(crate) fn contains_invite(value: &str) -> bool {
     let value = value.to_ascii_lowercase();
-    value.contains("iris-lan-v1.") || value.contains("wan1-") || value.contains("@invite:")
+    value.contains("iris-lan-v1.")
+        || value.contains("wan1-")
+        || value.contains("iris1-")
+        || value.contains("@invite:")
 }
 
 fn alias(name: &str) -> Result<&str, String> {
@@ -512,6 +515,7 @@ fn public_address(endpoint: &str) -> Result<String, String> {
     // WSS reverse proxy routes are allowed, but never persist URL-encoded
     // secrets, user info, inline credentials or parameters hidden in a path.
     if contains_invite(&address)
+        || address.contains("/d/")
         || address
             .split_once("://")
             .and_then(|(_, h)| h.split_once('/'))

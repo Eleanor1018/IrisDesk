@@ -36,6 +36,8 @@ pub enum Exit {
 
 struct Session<'a> {
     call: Option<&'a mut Call>,
+    incoming: Option<iris_directory::desk::Incoming>,
+    introduced: bool,
     portal: bool,
     network_lost: bool,
     report_end: bool,
@@ -70,6 +72,11 @@ struct Session<'a> {
     decoded: Option<(i32, i32)>,
 }
 
+pub struct Setup {
+    pub login: Option<ViewerLogin>,
+    pub introduction: Option<crate::desk::Introduction>,
+}
+
 pub fn run(
     app: tauri::AppHandle,
     mut options: Options,
@@ -77,11 +84,17 @@ pub fn run(
     stop: Arc<AtomicBool>,
     commands: Receiver<Approval>,
     call: Option<&mut Call>,
-    login: Option<ViewerLogin>,
+    setup: Setup,
 ) -> Result<Exit, String> {
     if app.state::<Controller>().tools.paused() {
         return Err("请先关闭上次会话的系统对话框".into());
     }
+    let introduced = setup.introduction.is_some();
+    let incoming = if let Some(intro) = setup.introduction {
+        intro.prepare(&mut options, &stop)?
+    } else {
+        None
+    };
     let identity = crate::vault::local_key(options.identity)?;
     if let Some(c) = call.as_ref() {
         c.check_key(identity.as_ref())?;
@@ -96,10 +109,12 @@ pub fn run(
         clipboard_warning = "本次连接未开启剪贴板同步";
     }
     let local_id = identity.as_ref().map(|key| key.id());
-    let transport = Transport::open(&options, status.clone(), &stop, identity, login)?;
+    let transport = Transport::open(&options, status.clone(), &stop, identity, setup.login)?;
     let now = Instant::now();
     let mut session = Session {
         call,
+        introduced,
+        incoming,
         portal: options.host() && portal,
         network_lost: false,
         report_end: false,
@@ -262,9 +277,13 @@ impl Session<'_> {
             return Ok(());
         }
         let devices = app.state::<Devices>();
-        let allow_new = self.call.is_none() && self.options.expected_peer.is_empty();
+        let allow_new =
+            self.call.is_none() && (self.introduced || self.options.expected_peer.is_empty());
         if devices.record_stream(peer, &server, allow_new)? {
             hub.refresh(&devices)?;
+        }
+        if self.introduced {
+            service.lobby.paired(&server, peer);
         }
         Ok(())
     }
@@ -300,6 +319,12 @@ impl Session<'_> {
             let messages = self.transport.poll().inspect_err(|_| {
                 self.network_lost = self.transport.interrupted();
             })?;
+            if self.incoming.is_some() {
+                if let Some(invite) = self.transport.take_private_invite() {
+                    let request = self.incoming.take().ok_or(UNEXPECTED)?;
+                    request.offer(invite)?;
+                }
+            }
             pending.extend(messages);
             if let Some(call) = self.call.as_mut() {
                 if !self.transport.ready() {

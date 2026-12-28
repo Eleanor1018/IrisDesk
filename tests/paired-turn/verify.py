@@ -23,7 +23,7 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False):
+def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False, local_desk_origin=None):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
@@ -67,6 +67,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
     shutil.copy(HERE / "first_share.rs", src)
+    shutil.copy(HERE / "desk_live.rs", src)
     shutil.copy(HERE / "detail.rs", src)
     shutil.copy(HERE / "latency.rs", src)
     for name in ("refresh.rs", "service.rs", "tools.rs", "transfer.rs"):
@@ -75,7 +76,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     # Even a regression in relay authorization cannot send a LAN broadcast.
     wake = replace_once(wake.split("#[cfg(test)]")[0], "MagicPacket::new(&mac)", "crate::mock::capture_wake(mac)")
     (src / "wake.rs").write_text(wake)
-    for file in ("session.rs", "calls.rs", "devices.rs"):
+    for file in ("session.rs", "calls.rs", "devices.rs", "desk.rs"):
         body = (app / file).read_text().replace("#[tauri::command]", "")
         if force_both and file == "calls.rs":
             # Match the viewer's forced policy on the fixture's host as well.
@@ -117,6 +118,13 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
         subprocess.run(cargo, check=True, cwd=temp, env=env)
         return
 
+    # The loopback build cannot inherit a live deployment from the shell.
+    env.pop("IRISDESK_DESK_ORIGIN", None)
+    if local_desk_origin:
+        if not re.fullmatch(r"wss://127\.0\.0\.1:[0-9]+", local_desk_origin):
+            raise ValueError("Expected a loopback desk origin")
+        env["IRISDESK_DESK_ORIGIN"] = local_desk_origin
+
     # Both the app and shared call state must use the same fixture directory
     # client. Keep every other library linked to its real checkout.
     shared = repo / "crates/session"
@@ -144,16 +152,25 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     manifest = (directory / "Cargo.toml").read_text()
     manifest = manifest.replace('path = "../', 'path = ' + crates)
     (copy / "Cargo.toml").write_text(manifest + '\nnative-tls = "0.2"\n')
-    client = (directory / "src/lib.rs").read_text()
-    client = replace_once(client, "connect_async_with_config,", "connect_async_tls_with_config,")
-    client = replace_once(client, "let (mut socket, _) = connect_async_with_config(url, Some(config), true)", """
-        let ca = std::fs::read(std::env::var("SSL_CERT_FILE").unwrap()).unwrap();
-        let tls = native_tls::TlsConnector::builder()
-            .add_root_certificate(native_tls::Certificate::from_pem(&ca).unwrap())
-            .build().unwrap();
-        let connector = tokio_tungstenite::Connector::NativeTls(tls);
-        let (mut socket, _) = connect_async_tls_with_config(url, Some(config), true, Some(connector))""")
-    (copy / "src/lib.rs").write_text(client)
+
+    def trust_fixture(file, address):
+        client = (directory / "src" / file).read_text()
+        client = replace_once(client, "connect_async_with_config,", "connect_async_tls_with_config,")
+        client = replace_once(client, f"connect_async_with_config({address}, Some(config), true)", """{
+            let ca = std::fs::read(std::env::var("SSL_CERT_FILE").unwrap()).unwrap();
+            let tls = native_tls::TlsConnector::builder()
+                .add_root_certificate(native_tls::Certificate::from_pem(&ca).unwrap())
+                .build().unwrap();
+            let connector = tokio_tungstenite::Connector::NativeTls(tls);
+            connect_async_tls_with_config(ADDRESS, Some(config), true, Some(connector))
+        }""".replace("ADDRESS", address))
+        (copy / "src" / file).write_text(client)
+
+    trust_fixture("lib.rs", "url")
+    if local_desk_origin:
+        trust_fixture("desk.rs", 'format!("{base}/desk-v1")')
+    else:
+        shutil.copy(directory / "src/desk.rs", copy / "src")
     subprocess.run(cargo, check=True, cwd=temp, env=env)
     subprocess.run(cargo + ["--locked", "--manifest-path", str(repo / "server/Cargo.toml")],
                    check=True, cwd=temp, env=env)
@@ -340,7 +357,7 @@ async def run_client(binary, repo, temp, ca, wss, network):
             await child.wait()
 
 
-async def run(repo, temp, target, fixture, ice, network):
+async def run(repo, temp, target, fixture, ice, network, *, ca=None, client=run_client):
     # Only the relay address advertised by this isolated CrossDesk is changed.
     original = json.loads(ice["CROSSDESK_ICE_SERVERS"])[0]["urls"][0]
     turn_port = int(re.fullmatch(r"turn:127\.0\.0\.1:(\d+)\?transport=tcp", original)[1])
@@ -356,7 +373,7 @@ async def run(repo, temp, target, fixture, ice, network):
     async with gate:
         address = f"turn:{IP}:{local_port(gate)}?transport=tcp"
         ice["CROSSDESK_ICE_SERVERS"] = json.dumps([{"urls": [address]}])
-        ca = fixture.certificates(temp, False, False)
+        ca = ca or fixture.certificates(temp, False, False)
         signal_env = dict(ice, HOME=str(temp), TMPDIR=str(temp), PATH="/usr/bin:/bin",
                           CROSSDESK_MAX_CONNECTIONS="128", CROSSDESK_AUTH_WORKERS="2",
                           CROSSDESK_AUTH_TIMEOUT_SECONDS="60")
@@ -398,7 +415,7 @@ async def run(repo, temp, target, fixture, ice, network):
                                      header=request, tls=None if directory else outgoing)
 
                     async with await asyncio.start_server(route, network.wss_host, 0, ssl=incoming) as wss:
-                        await run_client(target / "debug/iris-turn-check", repo, temp, ca, wss, network)
+                        await client(target / "debug/iris-turn-check", repo, temp, ca, wss, network)
                 finally:
                     if broker.returncode is None:
                         broker.terminate()
