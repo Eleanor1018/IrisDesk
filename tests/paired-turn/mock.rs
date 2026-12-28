@@ -18,6 +18,7 @@ struct Context {
     devices: Devices,
     directory: Hub,
     service: Controller,
+    viewer: Mutex<Option<crossbeam_channel::Sender<native::Feedback>>>,
     seed: [u8; 32],
 }
 
@@ -31,6 +32,7 @@ impl AppHandle {
             devices: Devices::open(path).unwrap(),
             directory: Hub::default(),
             service: Controller::default(),
+            viewer: Mutex::default(),
             seed: rand::random(),
         }))
     }
@@ -49,6 +51,17 @@ impl AppHandle {
 
     pub fn snapshot(&self) -> Status {
         crate::status(self.state(), self.state(), self.state()).unwrap()
+    }
+
+    pub fn input(&self, action: Action) {
+        self.0
+            .viewer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("viewer window has not opened")
+            .try_send(native::Feedback::Input(action))
+            .unwrap();
     }
 
     pub fn finished(&self) -> bool {
@@ -278,7 +291,10 @@ pub mod native {
             panic!("paired fixture must not dispatch desktop input")
         }
         pub fn start(text: bool, portal_control: Option<bool>) -> Result<Self, String> {
-            assert!(!latency::ENABLED.load(SeqCst) || !text, "expected Smooth on host");
+            assert!(
+                !latency::ENABLED.load(SeqCst) || !text,
+                "expected Smooth on host"
+            );
             assert!(portal_control.is_none());
             assert_eq!(CAPTURES.fetch_add(1, SeqCst), 0);
             STARTS.fetch_add(1, SeqCst);
@@ -342,8 +358,9 @@ pub mod native {
         shown: Cell<bool>,
     }
     impl View {
-        pub fn new(_: AppHandle, _: bool) -> Self {
+        pub fn new(app: AppHandle, _: bool) -> Self {
             let (tx, events) = bounded(16);
+            *app.0.viewer.lock().unwrap() = Some(tx.clone());
             if latency::ENABLED.load(SeqCst) {
                 assert!(latency::VIEW.set(tx.clone()).is_ok());
             }
