@@ -1,5 +1,5 @@
 use super::{Frame, Latest};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Select, Sender};
 use iris_wan::Login;
 use std::{
     ffi::{c_char, c_void, CString},
@@ -8,6 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
+    time::Duration,
 };
 
 type Handle = *mut c_void;
@@ -227,7 +228,7 @@ impl Peer {
             events,
             failed: AtomicBool::new(false),
             remote: Mutex::new(None),
-            latest: Latest::default(),
+            latest: Latest::notifying(),
         });
         let hook = if host && !server.is_empty() {
             Some(exchange as Exchange)
@@ -260,6 +261,20 @@ impl Peer {
     }
     pub fn accept_frames(&self, id: &str) {
         *self.ctx.remote.lock().unwrap() = Some(id.into())
+    }
+    /// Wait without consuming events. Only watch frames when the caller can
+    /// drain them. Keep the viewer sender alive for the duration of the wait
+    /// because a disconnected channel also reports readiness.
+    pub fn wait_for_activity<T>(&self, viewer: Option<&Receiver<T>>, timeout: Duration) -> bool {
+        let mut activity = Select::new();
+        activity.recv(&self.events);
+        if let Some(feedback) = viewer {
+            activity.recv(feedback);
+            if let Some((_, ready)) = &self.ctx.latest.ready {
+                activity.recv(ready);
+            }
+        }
+        activity.ready_timeout(timeout).is_ok()
     }
     pub fn take(&self) -> Option<Frame> {
         self.ctx.latest.take()
@@ -355,6 +370,52 @@ mod tests {
             assert_eq!(path_detail(true, flags), "");
             assert_eq!(path_detail(false, flags), "");
         }
+    }
+
+    #[test]
+    fn waiting_preserves_input_and_transport_order() {
+        let peer = Peer::new("", false, false, true, false).unwrap();
+        let (tx, feedback) = bounded(2);
+        let timeout = Duration::from_secs(1);
+        assert!(!peer.wait_for_activity(Some(&feedback), Duration::from_millis(2)));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                tx.send("down").unwrap();
+                tx.send("up").unwrap();
+            });
+            assert!(peer.wait_for_activity(Some(&feedback), timeout));
+        });
+        assert_eq!(feedback.try_iter().collect::<Vec<_>>(), ["down", "up"]);
+        for code in [1, 2] {
+            peer.ctx
+                .events
+                .send(Event::Connection(code, "id".into()))
+                .unwrap();
+        }
+        for code in [1, 2] {
+            assert!(peer.wait_for_activity::<()>(None, timeout));
+            assert!(matches!(peer.events.try_recv(), Ok(Event::Connection(n, _)) if n == code));
+        }
+        assert!(!peer.wait_for_activity::<()>(None, Duration::ZERO));
+    }
+
+    #[test]
+    fn many_decodes_trigger_one_wake_until_the_latest_frame_is_taken() {
+        let peer = Peer::new("", false, false, true, false).unwrap();
+        let (_tx, feedback) = bounded::<()>(1);
+        let frame = |n| Frame::copy(2, 2, &[n; 6]).unwrap();
+        for n in 1..=100 {
+            peer.ctx.latest.put(frame(n));
+        }
+        assert!(peer.events.is_empty());
+        assert!(!peer.wait_for_activity::<()>(None, Duration::ZERO));
+        assert!(peer.wait_for_activity(Some(&feedback), Duration::ZERO));
+        assert_eq!(peer.take().unwrap().bytes[0], 100);
+        assert!(!peer.wait_for_activity(Some(&feedback), Duration::ZERO));
+        peer.ctx.latest.put(frame(101));
+        assert!(peer.wait_for_activity(Some(&feedback), Duration::ZERO));
+        assert_eq!(peer.take().unwrap().bytes[0], 101);
+        assert!(!peer.wait_for_activity(Some(&feedback), Duration::ZERO));
     }
 
     #[test]

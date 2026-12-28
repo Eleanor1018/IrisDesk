@@ -482,11 +482,13 @@ impl Session<'_> {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(if self.view.is_some() {
-                6
-            } else {
-                4
-            }));
+            // Keep capture and window polling bounded while idle. Activity
+            // restarts the loop at the stop, sleep and authorization guards.
+            let viewer = self.view.as_ref().filter(|_| self.transport.ready());
+            let timeout = Duration::from_millis(if viewer.is_some() { 6 } else { 4 });
+            self.transport
+                .peer
+                .wait_for_activity(viewer.map(|v| &v.events), timeout);
         }
         Ok(())
     }
