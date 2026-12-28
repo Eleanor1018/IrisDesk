@@ -1,7 +1,7 @@
 use super::*;
-use crate::{connect, invite::Invitation, Listener, CANCELLED};
+use crate::{authenticate, connect, invite::Invitation, Listener, CANCELLED};
 use std::{
-    net::Ipv4Addr,
+    net::{Ipv4Addr, Ipv6Addr, TcpListener},
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
@@ -20,6 +20,32 @@ fn pair() -> (Link, Link) {
     let host = thread::spawn(move || server.accept(&AtomicBool::new(false)));
     let viewer = connect(&code, &AtomicBool::new(false)).unwrap();
     (host.join().unwrap().unwrap(), viewer)
+}
+
+#[test]
+fn ipv6_socket_handshake_and_records() {
+    // The public LAN API deliberately refuses ::1. Exercise the same Noise
+    // handshake on a real IPv6 socket without relaxing that production rule.
+    assert!(Listener::bind(Ipv6Addr::LOCALHOST).is_err());
+    let socket = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    let addr = socket.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let (server, _) = socket.accept().unwrap();
+    let invitation = Invitation::new(addr).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let stop = AtomicBool::new(false);
+    let (mut host, mut viewer) = thread::scope(|scope| {
+        let host = scope.spawn(|| authenticate(server, &invitation, false, &stop, deadline));
+        let viewer = authenticate(client, &invitation, true, &stop, deadline).unwrap();
+        (host.join().unwrap().unwrap(), viewer)
+    });
+    assert_eq!(host.session(), viewer.session());
+    assert_eq!(host.local(), "::1");
+    assert_eq!(viewer.remote(), "::1");
+    viewer.send(b"offer").unwrap();
+    assert_eq!(receive(&mut host).unwrap(), b"offer");
+    host.send(b"answer").unwrap();
+    assert_eq!(receive(&mut viewer).unwrap(), b"answer");
 }
 
 #[test]

@@ -10,7 +10,7 @@ mod link;
 
 use std::{
     io::{ErrorKind, Read, Write},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    net::{IpAddr, TcpListener, TcpStream},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -34,17 +34,17 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Bind only the selected private IPv4. An explicit localhost address is
-    /// supported for transport tests. MiniRTC itself disallows loopback ICE.
-    pub fn bind(ip: Ipv4Addr) -> Result<Self, String> {
+    /// Bind a single private IPv4 or unique-local IPv6 address. Explicit
+    /// IPv4 localhost remains supported for signaling tests only.
+    pub fn bind(ip: impl Into<IpAddr>) -> Result<Self, String> {
+        let ip = ip.into();
         if !permitted(ip) {
-            return Err("请选择局域网私有 IPv4 地址".into());
+            return Err("请选择局域网私有地址".into());
         }
         let err = "无法在所选局域网地址监听";
         let socket = TcpListener::bind((ip, 0)).map_err(|_| err)?;
         socket.set_nonblocking(true).map_err(|_| err)?;
-        let port = socket.local_addr().map_err(|_| err)?.port();
-        let invitation = Invitation::new(SocketAddrV4::new(ip, port))?;
+        let invitation = Invitation::new(socket.local_addr().map_err(|_| err)?)?;
         Ok(Self {
             socket,
             invitation,
@@ -72,7 +72,7 @@ impl Listener {
                 return Err("共享码已过期，请重新生成".into());
             }
             match self.socket.accept() {
-                Ok((stream, SocketAddr::V4(addr))) if permitted(*addr.ip()) => {
+                Ok((stream, addr)) if permitted(addr.ip()) => {
                     let deadline = self.expires.min(Instant::now() + HANDSHAKE);
                     if let Ok(link) = authenticate(stream, &self.invitation, false, stop, deadline)
                     {
@@ -88,13 +88,13 @@ impl Listener {
     }
 }
 
-/// Connect to the literal IPv4 in an invitation, without DNS or discovery.
+/// Connect to the literal IP address in an invitation, without DNS or discovery.
 pub fn connect(invite: &str, stop: &AtomicBool) -> Result<Link, String> {
     let invitation = Invitation::parse(invite)?;
     if stop.load(Ordering::Acquire) {
         return Err(CANCELLED.into());
     }
-    let stream = TcpStream::connect_timeout(&invitation.endpoint.into(), Duration::from_secs(1))
+    let stream = TcpStream::connect_timeout(&invitation.endpoint, Duration::from_secs(1))
         .map_err(|_| "无法连接到共享端，请检查局域网和邀请有效期")?;
     authenticate(stream, &invitation, true, stop, Instant::now() + HANDSHAKE)
 }
