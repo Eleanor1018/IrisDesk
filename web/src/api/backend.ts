@@ -57,6 +57,7 @@ export interface Status {
   peerId: string;
   message: string;
   route: string;
+  pathDetail?: string;
   fps: number;
   rtt: number;
   width: number;
@@ -117,8 +118,9 @@ export const INITIAL_IDLE_STATUS: Status = {
   peerId: '',
   message: '',
   route: '',
+  pathDetail: '',
   fps: 0,
-  rtt: 0,
+  rtt: -1,
   width: 0,
   height: 0,
   connectMs: 0,
@@ -290,6 +292,8 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
         }))
     : [];
 
+  const route = typeof raw.route === 'string' ? raw.route : '';
+
   return {
     phase,
     role,
@@ -322,9 +326,10 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     peer: typeof raw.peer === 'string' ? raw.peer : '',
     peerId,
     message: typeof raw.message === 'string' ? raw.message : '',
-    route: typeof raw.route === 'string' ? raw.route : '',
+    route,
+    pathDetail: normalizePathDetail(route, raw.pathDetail),
     fps: typeof raw.fps === 'number' && Number.isFinite(raw.fps) ? raw.fps : 0,
-    rtt: typeof raw.rtt === 'number' && Number.isFinite(raw.rtt) ? raw.rtt : 0,
+    rtt: normalizeRttMs(raw.rtt, route),
     width: typeof raw.width === 'number' && Number.isFinite(raw.width) ? raw.width : 0,
     height: typeof raw.height === 'number' && Number.isFinite(raw.height) ? raw.height : 0,
     connectMs: normalizeDurationMs(raw.connectMs),
@@ -333,6 +338,60 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     devices,
     peers,
   };
+}
+
+export type RouteKind = 'p2p' | 'turn' | 'other' | 'none';
+
+export function classifyRoute(route: string): RouteKind {
+  const trimmed = route.trim();
+  if (!trimmed) return 'none';
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'p2p' ||
+    lower === 'direct' ||
+    lower === 'p2p direct' ||
+    lower === 'direct (p2p)' ||
+    lower === 'p2p 直连'
+  ) {
+    return 'p2p';
+  }
+  if (
+    lower === 'turn' ||
+    lower === 'relay' ||
+    lower === 'turn relay' ||
+    lower === 'relay (turn)' ||
+    lower === 'turn 中继'
+  ) {
+    return 'turn';
+  }
+  if (/\bp2p\b/i.test(trimmed)) return 'p2p';
+  if (/\bturn\b/i.test(trimmed)) return 'turn';
+  return 'other';
+}
+
+export function normalizePathDetail(route: string, pathDetail: unknown): string {
+  if (typeof pathDetail !== 'string') return '';
+  const detail = pathDetail.trim().toLowerCase();
+  if (!detail) return '';
+  const kind = classifyRoute(route);
+  if (kind === 'p2p') {
+    if (detail === 'ipv4') return 'IPv4';
+    if (detail === 'ipv6') return 'IPv6';
+    return '';
+  }
+  if (kind === 'turn') {
+    if (detail === 'udp') return 'UDP';
+    if (detail === 'tcp') return 'TCP';
+    if (detail === 'tls') return 'TLS';
+    return '';
+  }
+  return '';
+}
+
+function normalizeRttMs(value: unknown, route: string): number {
+  if (classifyRoute(route) === 'none') return -1;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return -1;
+  return value === 0 ? 0 : value;
 }
 
 function normalizeDurationMs(value: unknown): number {
