@@ -450,6 +450,12 @@ impl Session<'_> {
                 if health.heartbeat_due(self.step, now) {
                     self.transport.send(Message::Alive)?;
                 }
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                // Send input and heartbeats before potentially blocking on the
+                // platform clipboard or serializing a full file chunk.
+                self.transport.flush()?;
                 if self.step == Step::Active && !self.bus.paused() && now >= clipboard_at {
                     self.poll_clipboard()?;
                     clipboard_at = now + Duration::from_millis(450);
@@ -469,6 +475,11 @@ impl Session<'_> {
                 }
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
+                }
+                if self.step == Step::Active {
+                    if let Some(tools) = &mut self.tools {
+                        tools.queue_file(&mut self.transport, Instant::now())?;
+                    }
                 }
                 self.transport.flush()?;
                 // The viewer has presented the first frame and flushed its
