@@ -14,7 +14,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     sync::{mpsc, oneshot, Notify},
-    time::{sleep, timeout, Instant, MissedTickBehavior},
+    time::{sleep_until, timeout, Instant, MissedTickBehavior},
 };
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -59,6 +59,7 @@ pub struct Snapshot {
     pub pin: String,
     pub remaining: u64,
     pub connected: bool,
+    pub failed: bool,
 }
 
 pub struct Reply {
@@ -91,6 +92,7 @@ struct Code {
 struct State {
     number: String,
     calls: Option<mpsc::Sender<Call>>,
+    failed: bool,
     enabled: bool,
     code: Option<Code>,
     paired: Option<String>,
@@ -149,6 +151,26 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     changed: Notify,
+    retry: Notify,
+}
+
+impl Shared {
+    async fn backoff(&self, failures: u32) {
+        // Register before exposing the failure. A manual retry shortens only
+        // this delay and still respects the usual minimum urgent retry interval.
+        let retry = self.retry.notified();
+        let earliest = Instant::now() + retry_delay(0, true);
+        {
+            let mut state = self.state.lock().unwrap();
+            state.failed = true;
+            state.calls = None;
+            state.paired = None;
+            state.code = None;
+        }
+        if timeout(retry_delay(failures, false), retry).await.is_ok() {
+            sleep_until(earliest).await;
+        }
+    }
 }
 
 pub struct Desk {
@@ -232,11 +254,17 @@ impl Desk {
         self.shared.changed.notify_one();
     }
 
+    /// Wake an existing backoff without queuing permits across login attempts.
+    pub fn retry(&self) {
+        self.shared.retry.notify_waiters();
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let state = self.shared.state.lock().unwrap();
         let mut snapshot = Snapshot {
             number: state.number.clone(),
             connected: state.calls.is_some(),
+            failed: state.failed,
             ..Snapshot::default()
         };
         if let Some(code) = state.current() {
@@ -417,14 +445,11 @@ impl Worker {
                     let mut state = self.shared.state.lock().unwrap();
                     state.number = number;
                     state.calls = Some(calls);
+                    state.failed = false;
                 }
                 self.pump(socket, queue).await;
-                let mut state = self.shared.state.lock().unwrap();
-                state.calls = None;
-                state.paired = None;
-                state.code = None;
             }
-            sleep(retry_delay(failures, false)).await;
+            self.shared.backoff(failures).await;
             failures = (failures + 1).min(3);
         }
     }
@@ -583,8 +608,12 @@ async fn wait_for_offer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use serde_json::Value;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        time::sleep,
+    };
     use tokio_tungstenite::{accept_async, WebSocketStream};
 
     const HOST: &str = "123456789";
@@ -765,6 +794,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_retry_only_shortens_the_current_backoff() {
+        let desk = Desk {
+            shared: Arc::default(),
+            _shutdown: oneshot::channel().0,
+        };
+        assert!(!desk.snapshot().failed);
+        let start = Instant::now();
+        desk.retry();
+        assert!(desk.shared.retry.notified().now_or_never().is_none());
+        let mut delay = std::pin::pin!(desk.shared.backoff(3));
+        assert!(delay.as_mut().now_or_never().is_none());
+        assert!(desk.snapshot().failed);
+        for _ in 0..10 {
+            desk.retry();
+        }
+        timeout(WAIT, delay).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(600));
+        assert!(desk.shared.retry.notified().now_or_never().is_none());
+    }
+
+    #[tokio::test]
     async fn ready_must_accept_the_authorized_url_before_publication() {
         let (listener, base) = listen().await;
         let expected = format!("{base}/d/{}", "bc".repeat(32));
@@ -782,6 +832,7 @@ mod tests {
         desk.enabled(true);
         let mut socket = login(&listener, 1, HOST).await;
         assert!(rx.recv_timeout(WAIT).unwrap());
+        wait_for(|| desk.snapshot().failed).await;
         assert!(!desk.snapshot().connected);
         assert!(!matches!(
             timeout(WAIT, socket.next()).await.unwrap(),
@@ -804,14 +855,17 @@ mod tests {
         .await;
         let active = publish(&desk, &mut socket).await;
         assert_ne!(digest(HOST, &active.pin), first["digest"]);
+        desk.retry();
         let pending = desk.dial(VIEWER, PIN).unwrap();
         assert_eq!(read_json(&mut socket).await["type"], "resolve");
         drop(socket);
         wait_for(|| !desk.snapshot().connected).await;
+        assert!(desk.snapshot().failed);
         assert!(desk.snapshot().pin.is_empty());
         assert!(pending.recv_timeout(WAIT).unwrap().is_err());
         let mut socket = login(&listener, 1, HOST).await;
         assert_ne!(publish(&desk, &mut socket).await.pin, active.pin);
+        assert!(!desk.snapshot().failed);
         desk.enabled(false);
         assert!(desk.snapshot().pin.is_empty());
         assert_eq!(
