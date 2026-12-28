@@ -63,7 +63,7 @@ impl std::fmt::Debug for Chunk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Message, Wire};
+    use crate::{Lane, Message, Wire};
 
     #[test]
     fn full_file_chunk_fits_authenticated_reliable_packet() {
@@ -80,14 +80,14 @@ mod tests {
             }))
             .unwrap();
         sender
-            .flush(|packet, fast| {
-                assert!(!fast);
+            .flush(|packet, lane| {
+                assert_eq!(lane, Lane::Control);
                 bytes.extend_from_slice(packet);
                 Ok(true)
             })
             .unwrap();
         let Some(Message::File(Transfer::Data { chunk, .. })) =
-            receiver.read(&bytes, false).unwrap()
+            receiver.read(&bytes, Lane::Control).unwrap()
         else {
             panic!("missing file chunk");
         };

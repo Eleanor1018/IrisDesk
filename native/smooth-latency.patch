@@ -1,0 +1,149 @@
+diff --git a/src/transport/desktop_admission.h b/src/transport/desktop_admission.h
+new file mode 100644
+index 0000000..ac61b8d
+--- /dev/null
++++ b/src/transport/desktop_admission.h
+@@ -0,0 +1,44 @@
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++
++#include "api/units/data_rate.h"
++
++namespace minirtc {
++
++// Budget only *new* encoder inputs. Never discard encoded reference frames.
++struct DesktopAdmission {
++  static constexpr int64_t kDefaultMs = 120;
++
++  bool smooth;
++  bool constrained;
++  bool protected_frame;
++
++  constexpr int64_t LimitMs(int admitted_fps, int source_fps, int64_t gap_ms) const {
++    // A sparse update may be the last change on screen. Require both a
++    // sustained source rate and a fresh capture, even after a busy window.
++    if (!smooth || !constrained || protected_frame || admitted_fps <= 0 ||
++        source_fps < 20 || gap_ms <= 0 || gap_ms >= 45)
++      return kDefaultMs;
++
++    // Aim for two frame intervals at the available cadence. Keep enough
++    // room for a short burst and relax back to normal as capacity falls.
++    const int64_t two_frames_ms = (2000LL + admitted_fps - 1) / admitted_fps;
++    return std::clamp<int64_t>(two_frames_ms, 50, kDefaultMs);
++  }
++
++  // Reserve 10% for packetization and other streams. The shorter motion
++  // budget only applies to predicted wait; preserve the packet-age guard.
++  static size_t RemainingBytes(webrtc::DataRate rate, webrtc::TimeDelta remaining,
++                               webrtc::TimeDelta oldest, int64_t limit_ms) {
++    const auto limit = webrtc::TimeDelta::Millis(limit_ms);
++    if (remaining >= limit || oldest >= webrtc::TimeDelta::Millis(kDefaultMs) ||
++        !rate.IsFinite() || rate.IsZero())
++      return 0;
++    return (rate * (limit - remaining)).bytes() * 9 / 10;
++  }
++};
++
++}  // namespace minirtc
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+index 449057a..e9f26ff 100644
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -14,6 +14,7 @@
+
+ #include "bulk_data_channel.h"
+ #include "data_channel_send.h"
++#include "desktop_admission.h"
+ #include "native_video_frame.h"
+ #include "opus_red.h"
+ #include "resolution_adapter.h"
+@@ -35,7 +36,7 @@ namespace minirtc {
+ namespace {
+
+ constexpr int64_t kDesktopPacerQueueLimitMs = 150;
+-constexpr int64_t kDesktopFrameAdmissionQueueMs = 120;
++constexpr int64_t kDesktopFrameAdmissionQueueMs = DesktopAdmission::kDefaultMs;
+ constexpr float kMaxNormalizedQpForUpgrade = 0.60f;
+ constexpr int64_t kInitialResolutionRecoveryMs = 30000;
+ constexpr int64_t kStaticDetailRefreshIntervalMs = 15000;
+@@ -66,12 +67,10 @@ constexpr int64_t kDecodeStallRequestIntervalMs = 1000;
+
+ // Leave room for packetization and other streams when admitting a delta
+ // or an optional resize IDR. Recovery IDRs have their own retry policy.
+-size_t RemainingFrameBudget(const PacedSender::VideoBacklog& backlog) {
+-  const auto limit = TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
+-  if (backlog.remaining >= limit || backlog.oldest >= limit ||
+-      !backlog.pacing_rate.IsFinite() || backlog.pacing_rate.IsZero())
+-    return 0;
+-  return (backlog.pacing_rate * (limit - backlog.remaining)).bytes() * 9 / 10;
++size_t RemainingFrameBudget(const PacedSender::VideoBacklog& backlog,
++                            int64_t limit_ms = kDesktopFrameAdmissionQueueMs) {
++  return DesktopAdmission::RemainingBytes(
++      backlog.pacing_rate, backlog.remaining, backlog.oldest, limit_ms);
+ }
+
+ int StartupMediaBitrate(FecMode mode, int64_t transport_bps) {
+@@ -946,7 +945,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+       (video_codec_type_ == VideoCodecType::H265 ||
+        resolution_adapter_->IsBalancedDesktop());
+   return QueueVideoLocked(channel_name, context, video_frame, native_frame,
+-                          candidate ? 2 : 0);
++                          candidate ? 2 : 0, gap_ms);
+ }
+
+ int IceTransportController::MaxUpgradePixels(const StreamContext& context,
+@@ -1089,7 +1088,7 @@ void IceTransportController::MaybeRefreshDesktopDetail() {
+ int IceTransportController::QueueVideoLocked(
+     const std::string& channel_name, const std::shared_ptr<StreamContext>& context,
+     const MiniRtcVideoFrame* video_frame, const MiniRtcNativeVideoFrame* native_frame,
+-    int remaining_refreshes) {
++    int remaining_refreshes, int64_t capture_gap_ms) {
+   const bool repeat = !video_frame;
+   // Encoder minimum rates must not defeat an exhausted transport allocation.
+   if (context->desired_target_bitrate && *context->desired_target_bitrate <= 0)
+@@ -1174,8 +1173,18 @@ int IceTransportController::QueueVideoLocked(
+       if (startup.limit.pixels && backlog.keyframe_ssrc &&
+           backlog.keyframe_ssrc == context->ssrc.value_or(0) &&
+           now_ms < startup.recovery_until_ms) return 0;
+-      const bool expected_queue_full =
+-          backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
++      const bool smooth = media_config_.max_frame_rate > 30 &&
++          video_min_quality_ == MiniRtcVideoQualityFloorOff;
++      const bool constrained = relay_path_state_.load() == 1 ||
++          is_congested_.load() || cwnd_reduce_ratio_ > 0.01;
++      const bool protected_frame = repeat || keyframe_pending || backlog.keyframe_ssrc ||
++          !context->last_delta_bytes || context->resolution_upgrade_probe_active ||
++          context->static_content_candidate || startup.pending || startup.retry ||
++          startup.limit.pixels || now_ms < startup.settle_until_ms;
++      const DesktopAdmission policy{smooth, constrained, protected_frame};
++      const auto limit_ms = policy.LimitMs(
++          admission_fps, context->measured_source_frame_rate, capture_gap_ms);
++      const bool expected_queue_full = backlog.remaining >= TimeDelta::Millis(limit_ms);
+       const bool oldest_packet_expired =
+           backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+       // Reserve one estimated delta before spending capture/encode work.
+@@ -1183,7 +1192,7 @@ int IceTransportController::QueueVideoLocked(
+       const bool projected_full = !keyframe_pending && !startup.pending &&
+           backlog.remaining >= TimeDelta::Millis(20) &&
+           context->video_rate_control.RecentDeltaBytes(now_ms) >
+-              RemainingFrameBudget(backlog);
++              RemainingFrameBudget(backlog, limit_ms);
+       const bool rejected = expected_queue_full || oldest_packet_expired || projected_full;
+       context->video_send_diagnostics.OnAdmission(
+           now_ms, rejected, backlog.remaining.ms(), backlog.oldest.ms());
+diff --git a/src/transport/ice_transport_controller.h b/src/transport/ice_transport_controller.h
+index 5aa5ad4..2d91e0c 100644
+--- a/src/transport/ice_transport_controller.h
++++ b/src/transport/ice_transport_controller.h
+@@ -786,7 +786,7 @@ class IceTransportController
+                        const std::shared_ptr<StreamContext>& context,
+                        const MiniRtcVideoFrame* video_frame,
+                        const MiniRtcNativeVideoFrame* native_frame,
+-                       int remaining_refreshes);
++                       int remaining_refreshes, int64_t capture_gap_ms = 0);
+   void PostVideoBitrateUpdate(
+       const std::string& channel_name,
+       const std::shared_ptr<StreamContext>& context,

@@ -73,6 +73,7 @@ pub fn translate(local: &[u8], sid: &str, viewer: bool) -> Result<Vec<u8>, Strin
 mod tests {
     use super::*;
     use crate::native::{Event, Frame, Peer};
+    use iris_protocol::Lane;
     use serde_json::Value;
     use std::{
         thread,
@@ -217,11 +218,11 @@ mod tests {
                 }
                 Event::Data {
                     remote,
-                    fast,
+                    lane,
                     bytes,
                 } => {
                     assert_eq!(remote, expected);
-                    if fast {
+                    if lane == Lane::Motion {
                         assert_eq!(bytes, b"motion");
                         progress.cursor = true;
                     } else {
@@ -321,10 +322,10 @@ mod tests {
                 next = Instant::now() + Duration::from_millis(34);
                 viewer.accept_frames("host");
                 if !sent {
-                    sent = viewer.send("host", b"confirm", false)?;
+                    sent = viewer.send("host", b"confirm", Lane::Control)?;
                 }
                 if !v.cursor {
-                    host.send("viewer", b"motion", true)?;
+                    host.send("viewer", b"motion", Lane::Motion)?;
                 }
                 host.frame("viewer", if switched { &portrait } else { &landscape })?;
             }

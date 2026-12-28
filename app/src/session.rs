@@ -450,6 +450,12 @@ impl Session<'_> {
                 if health.heartbeat_due(self.step, now) {
                     self.transport.send(Message::Alive)?;
                 }
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                // Send input and heartbeats before potentially blocking on the
+                // platform clipboard or serializing a full file chunk.
+                self.transport.flush()?;
                 if self.step == Step::Active && !self.bus.paused() && now >= clipboard_at {
                     self.poll_clipboard()?;
                     clipboard_at = now + Duration::from_millis(450);
@@ -470,6 +476,11 @@ impl Session<'_> {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
+                if self.step == Step::Active {
+                    if let Some(tools) = &mut self.tools {
+                        tools.queue_file(&mut self.transport, Instant::now())?;
+                    }
+                }
                 self.transport.flush()?;
                 // The viewer has presented the first frame and flushed its
                 // acknowledgement, or the host has received that acknowledgement.
@@ -482,11 +493,13 @@ impl Session<'_> {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(if self.view.is_some() {
-                6
-            } else {
-                4
-            }));
+            // Keep capture and window polling bounded while idle. Activity
+            // restarts the loop at the stop, sleep and authorization guards.
+            let viewer = self.view.as_ref().filter(|_| self.transport.ready());
+            let timeout = Duration::from_millis(if viewer.is_some() { 6 } else { 4 });
+            self.transport
+                .peer
+                .wait_for_activity(viewer.map(|v| &v.events), timeout);
         }
         Ok(())
     }
