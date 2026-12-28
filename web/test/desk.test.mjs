@@ -210,119 +210,23 @@ test('left card classifies inputs and resolves startSession params for new and l
   assert.equal(badIris.focus, 'target');
 });
 
-test('decideDeskSync triggers only on initial ready status and mode/preference changes', () => {
-  // Preview never syncs
-  assert.deepEqual(
-    decideDeskSync({
-      desktop: false,
-      hasStatus: false,
-      deskAvailable: true,
-      networkMode: 'public',
-      deskEnabled: true,
-      lastSynced: null,
-    }),
-    { shouldSync: false, nextSynced: null, enabled: false },
-  );
-
-  // Desktop before first status waits
-  assert.deepEqual(
-    decideDeskSync({
-      desktop: true,
-      hasStatus: false,
-      deskAvailable: false,
-      networkMode: 'public',
-      deskEnabled: true,
-      lastSynced: null,
-    }),
-    { shouldSync: false, nextSynced: null, enabled: false },
-  );
-
-  // Old backend without deskAvailable never calls configure_desk
-  assert.deepEqual(
-    decideDeskSync({
-      desktop: true,
-      hasStatus: true,
-      deskAvailable: false,
-      networkMode: 'public',
-      deskEnabled: true,
-      lastSynced: null,
-    }),
-    { shouldSync: false, nextSynced: null, enabled: false },
-  );
-
-  // First valid status enables desk in public mode
-  const first = decideDeskSync({
+test('temporary assistance can be paused independently of outgoing calls', () => {
+  const initial = {
     desktop: true,
     hasStatus: true,
     deskAvailable: true,
     networkMode: 'public',
     deskEnabled: true,
-    lastSynced: null,
-  });
-  assert.deepEqual(first, { shouldSync: true, nextSynced: true, enabled: true });
-
-  // Subsequent 500ms polls do NOT re-call configure_desk
-  assert.deepEqual(
-    decideDeskSync({
-      desktop: true,
-      hasStatus: true,
-      deskAvailable: true,
-      networkMode: 'public',
-      deskEnabled: true,
-      lastSynced: first.nextSynced,
-    }),
-    { shouldSync: false, nextSynced: true, enabled: true },
-  );
-
-  // Switching to LAN disables desk once
-  const toLan = decideDeskSync({
-    desktop: true,
-    hasStatus: true,
-    deskAvailable: true,
-    networkMode: 'lan',
-    deskEnabled: true,
-    lastSynced: first.nextSynced,
-  });
-  assert.deepEqual(toLan, { shouldSync: true, nextSynced: false, enabled: false });
-
-  // Toggling preference while in LAN stays disabled without re-calling
-  assert.deepEqual(
-    decideDeskSync({
-      desktop: true,
-      hasStatus: true,
-      deskAvailable: true,
-      networkMode: 'lan',
-      deskEnabled: false,
-      lastSynced: toLan.nextSynced,
-    }),
-    { shouldSync: false, nextSynced: false, enabled: false },
-  );
-
-  // Switching back to public with deskEnabled=true re-enables once
-  assert.deepEqual(
-    decideDeskSync({
-      desktop: true,
-      hasStatus: true,
-      deskAvailable: true,
-      networkMode: 'public',
-      deskEnabled: true,
-      lastSynced: toLan.nextSynced,
-    }),
-    { shouldSync: true, nextSynced: true, enabled: true },
-  );
-
-  // Pausing desk in public mode disables once
-  assert.deepEqual(
-    decideDeskSync({
-      desktop: true,
-      hasStatus: true,
-      deskAvailable: true,
-      networkMode: 'public',
-      deskEnabled: false,
-      lastSynced: true,
-    }),
-    { shouldSync: true, nextSynced: false, enabled: false },
-  );
+  };
+  assert.equal(decideDeskSync({ ...initial, desktop: false }), null);
+  assert.equal(decideDeskSync({ ...initial, hasStatus: false }), null);
+  assert.equal(decideDeskSync({ ...initial, deskAvailable: false }), null);
+  assert.equal(decideDeskSync(initial), 'share');
+  const paused = { ...initial, deskEnabled: false };
+  assert.equal(decideDeskSync(paused), 'viewer');
+  for (const prefs of [initial, paused]) {
+    assert.equal(decideDeskSync({ ...prefs, networkMode: 'lan' }), 'lan');
+  }
 });
 
 test('resolveRightCardState protects against expired, disconnected, stale, paused, and boot states', () => {

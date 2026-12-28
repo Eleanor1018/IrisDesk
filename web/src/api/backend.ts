@@ -4,6 +4,8 @@
  */
 import { invoke, isTauri } from '@tauri-apps/api/core';
 
+import type { DeskMode } from '../lib/desk';
+
 export type Phase =
   | 'idle'
   | 'starting'
@@ -621,9 +623,9 @@ export async function setHostMedia(quality: QualityMode, hardware: boolean): Pro
   });
 }
 
-export async function configureDesk(enabled: boolean): Promise<void> {
+export async function configureDesk(mode: DeskMode): Promise<void> {
   assertDesktop();
-  await invoke<void>('configure_desk', { enabled: enabled === true });
+  await invoke<void>('configure_desk', { mode });
 }
 
 export async function rotateDesk(): Promise<void> {

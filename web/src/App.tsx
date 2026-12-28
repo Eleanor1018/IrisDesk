@@ -90,7 +90,7 @@ import {
   sanitizeDeskPinDraft,
   shouldShowPinField,
 } from './lib/desk';
-import type { NetworkMode } from './lib/desk';
+import type { DeskMode, NetworkMode } from './lib/desk';
 import {
   applyTheme,
   copyText,
@@ -253,7 +253,6 @@ export function App() {
   const mountedRef = useRef(true);
   const lastSyncedDirectoryRef = useRef('');
   const hostMediaErrorRef = useRef('');
-  const lastDeskSyncRef = useRef<boolean | null>(null);
   const deskSyncSeqRef = useRef(0);
   const deskRotateSeqRef = useRef(0);
   const shareCopyTimerRef = useRef<number | null>(null);
@@ -374,19 +373,19 @@ export function App() {
     };
   }, []);
 
-  const syncDeskEnabled = useCallback(
-    async (enabled: boolean) => {
+  const syncDeskMode = useCallback(
+    async (mode: DeskMode) => {
       if (!desktop) return;
       const seq = ++deskSyncSeqRef.current;
       setDeskSyncing(true);
       setDeskSyncError('');
       try {
-        await configureDesk(enabled);
+        await configureDesk(mode);
         if (!mountedRef.current || seq !== deskSyncSeqRef.current) return;
         await refreshStatus(true);
       } catch (err) {
         if (!mountedRef.current || seq !== deskSyncSeqRef.current) return;
-        if (enabled) {
+        if (mode === 'share') {
           setDeskSyncError(formatBackendError(err));
         }
       } finally {
@@ -398,19 +397,16 @@ export function App() {
     [desktop, refreshStatus],
   );
 
+  const deskMode = decideDeskSync({
+    desktop,
+    hasStatus,
+    deskAvailable: status.deskAvailable,
+    networkMode,
+    deskEnabled: prefs.deskEnabled,
+  });
   useEffect(() => {
-    const decision = decideDeskSync({
-      desktop,
-      hasStatus,
-      deskAvailable: status.deskAvailable,
-      networkMode,
-      deskEnabled: prefs.deskEnabled,
-      lastSynced: lastDeskSyncRef.current,
-    });
-    lastDeskSyncRef.current = decision.nextSynced;
-    if (!decision.shouldSync) return;
-    void syncDeskEnabled(decision.enabled);
-  }, [desktop, hasStatus, status.deskAvailable, networkMode, prefs.deskEnabled, syncDeskEnabled]);
+    if (deskMode) void syncDeskMode(deskMode);
+  }, [deskMode, syncDeskMode]);
 
   useEffect(() => {
     if (status.deskConnected || !prefs.deskEnabled || networkMode !== 'public') {
@@ -780,8 +776,7 @@ export function App() {
       await refreshStatus(false);
       return;
     }
-    lastDeskSyncRef.current = true;
-    await syncDeskEnabled(true);
+    await syncDeskMode('share');
   }
 
   async function handleRotateDesk() {

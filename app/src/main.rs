@@ -124,6 +124,9 @@ fn start(mut options: Options, app: tauri::AppHandle) -> Result<(), String> {
             controller.profile.lock().unwrap().fill(&mut saved);
             options.server = saved.default_server;
             if options.server.is_empty() {
+                if options.invite.starts_with("IRIS1-") {
+                    return Err("设备服务尚未连接，请稍后重试".into());
+                }
                 return Err("这是公网共享码，请在设置中配置与共享端相同的公网服务".into());
             }
         }
@@ -404,9 +407,8 @@ fn restore_directory(handle: tauri::AppHandle) {
             }
             Ok(())
         };
-        if let Err(message) = restore() {
-            service.profile.lock().unwrap().error = message;
-        }
+        let error = restore().err().unwrap_or_default();
+        service.profile.lock().unwrap().directory_error = error;
     });
 }
 

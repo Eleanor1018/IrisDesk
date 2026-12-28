@@ -344,33 +344,20 @@ export function scrubSensitiveTokens(text: string): string {
     .replace(LAN_TOKEN_PATTERN, '***');
 }
 
+export type DeskMode = 'lan' | 'viewer' | 'share';
+
 export interface DeskSyncParams {
   desktop: boolean;
   hasStatus: boolean;
   deskAvailable: boolean;
   networkMode: NetworkMode;
   deskEnabled: boolean;
-  lastSynced: boolean | null;
 }
 
-export interface DeskSyncDecision {
-  shouldSync: boolean;
-  nextSynced: boolean | null;
-  enabled: boolean;
-}
-
-export function decideDeskSync(params: DeskSyncParams): DeskSyncDecision {
-  if (!params.desktop || !params.hasStatus) {
-    return { shouldSync: false, nextSynced: params.lastSynced, enabled: false };
-  }
-  if (!params.deskAvailable) {
-    return { shouldSync: false, nextSynced: null, enabled: false };
-  }
-  const desired = params.networkMode === 'public' && params.deskEnabled;
-  if (params.lastSynced === desired) {
-    return { shouldSync: false, nextSynced: desired, enabled: desired };
-  }
-  return { shouldSync: true, nextSynced: desired, enabled: desired };
+export function decideDeskSync(params: DeskSyncParams): DeskMode | null {
+  if (!params.desktop || !params.hasStatus || !params.deskAvailable) return null;
+  if (params.networkMode === 'lan') return 'lan';
+  return params.deskEnabled ? 'share' : 'viewer';
 }
 
 export type RightCardMode =

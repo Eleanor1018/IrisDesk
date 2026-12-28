@@ -6,7 +6,7 @@ use mock::{HELD_FRAMES, HOLD_PRESENTATION};
 use model::{Presence, Role};
 use std::{io::Read, path::Path};
 
-fn device(dir: &Path, seed: [u8; 32]) -> AppHandle {
+fn device(dir: &Path, seed: [u8; 32], mode: desk::Mode) -> AppHandle {
     let app = AppHandle::open_seeded(&dir.join("devices.sqlite"), seed);
     let controller = app.state::<Controller>();
     *controller.profile.lock().unwrap() = service::Profile::open(dir);
@@ -15,7 +15,12 @@ fn device(dir: &Path, seed: [u8; 32]) -> AppHandle {
     assert!(blank.peers.is_empty() && blank.devices.is_empty());
     desk::reconfigure(&app);
     assert!(app.snapshot().desk_available);
-    desk::configure_desk(app.clone(), true);
+    // An early attempt must never send the user to server settings.
+    assert_eq!(
+        dial(&app, "123456789", "ABCDEFGHJK", true).unwrap_err(),
+        "设备服务尚未连接，请稍后重试"
+    );
+    desk::configure_desk(app.clone(), mode);
     app
 }
 
@@ -109,10 +114,15 @@ pub fn run(relay: bool) -> Result<(), String> {
     }
     assert!(seeds[0] != seeds[1]);
     let root = tempfile::tempdir().unwrap();
-    let host = device(&root.path().join("host"), seeds[0]);
-    let viewer = device(&root.path().join("viewer"), seeds[1]);
+    let host = device(&root.path().join("host"), seeds[0], desk::Mode::Share);
+    let viewer = device(&root.path().join("viewer"), seeds[1], desk::Mode::Viewer);
     wait("two unconfigured devices", &host, &viewer, |h, v| {
-        published(h) && published(v)
+        assert!(v.desk_pin.is_empty() && v.desk_remaining_secs == 0);
+        published(h)
+            && v.desk_connected
+            && v.desk_number.len() == 9
+            && v.presence == Presence::Online
+            && !v.default_server.is_empty()
     });
     let (h, v) = (host.snapshot(), viewer.snapshot());
     assert!(h.desk_number != v.desk_number && h.default_server != v.default_server);
@@ -139,9 +149,12 @@ pub fn run(relay: bool) -> Result<(), String> {
     end(&host, &viewer, Role::Viewer);
     println!("DESK approved-control");
 
+    assert!(viewer.snapshot().desk_pin.is_empty());
+    desk::configure_desk(viewer.clone(), desk::Mode::Share);
     wait("fresh codes after stop", &host, &viewer, |a, b| {
         published(a) && published(b)
     });
+    let first_viewer_pin = viewer.snapshot().desk_pin;
     assert!(host.snapshot().desk_pin != h.desk_pin);
     reject_code(&host, &viewer, &h.desk_pin, relay)?;
     println!("DESK replay-denied");
@@ -149,7 +162,7 @@ pub fn run(relay: bool) -> Result<(), String> {
     // Reverse the short-code roles. No previous grant may carry over.
     wait("reverse published", &host, &viewer, |_, b| published(b));
     let reverse = viewer.snapshot();
-    assert!(reverse.desk_number == v.desk_number && reverse.desk_pin != v.desk_pin);
+    assert!(reverse.desk_number == v.desk_number && reverse.desk_pin != first_viewer_pin);
     dial(&host, &reverse.desk_number, &reverse.desk_pin, relay)?;
     approval(&viewer, &host, false)?;
     streaming(&viewer, &host, 2, relay, false);
@@ -172,7 +185,7 @@ pub fn run(relay: bool) -> Result<(), String> {
     println!("DESK paired-redial");
 
     for (app, name) in [(&host, "host"), (&viewer, "viewer")] {
-        desk::configure_desk(app.clone(), false);
+        desk::configure_desk(app.clone(), desk::Mode::Lan);
         let controller = app.state::<Controller>();
         controller.shutdown(true);
         controller.lobby.reset(false);
@@ -184,7 +197,7 @@ pub fn run(relay: bool) -> Result<(), String> {
             "WAN1-",
             "IRIS1-",
             &h.desk_pin,
-            &v.desk_pin,
+            &first_viewer_pin,
             &reverse.desk_pin,
         ] {
             assert!(!db.windows(secret.len()).any(|w| w == secret.as_bytes()));

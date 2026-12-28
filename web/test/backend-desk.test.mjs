@@ -92,6 +92,6 @@ test('formatBackendError scrubs desk PIN, IRIS1/WAN1/LAN invites, and private al
 });
 
 test('configureDesk and rotateDesk fail cleanly in preview mode without crashing', async () => {
-  await assert.rejects(() => configureDesk(true), PreviewModeError);
+  await assert.rejects(() => configureDesk('share'), PreviewModeError);
   await assert.rejects(() => rotateDesk(), PreviewModeError);
 });

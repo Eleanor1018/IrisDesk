@@ -23,11 +23,21 @@ pub fn origin() -> Option<&'static str> {
     option_env!("IRISDESK_DESK_ORIGIN").filter(|s| !s.is_empty())
 }
 
+/// Viewer mode keeps outgoing calls available without publishing a code.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Lan,
+    Viewer,
+    Share,
+}
+
 #[derive(Default)]
 struct State {
     worker: Option<Desk>,
     generation: Arc<()>,
-    enabled: bool,
+    mode: Mode,
     available: bool,
     busy: bool,
     server: String,
@@ -40,7 +50,7 @@ pub struct Lobby(Mutex<State>);
 impl State {
     fn update(&self) {
         if let Some(worker) = &self.worker {
-            worker.enabled(self.enabled && !self.busy);
+            worker.enabled(self.mode == Mode::Share && !self.busy);
         }
     }
 
@@ -53,7 +63,7 @@ impl Lobby {
     pub fn reset(&self, available: bool) {
         let mut state = self.0.lock().unwrap();
         *state = State {
-            enabled: state.enabled,
+            mode: state.mode,
             busy: state.busy,
             available,
             ..State::default()
@@ -68,7 +78,10 @@ impl Lobby {
             let snapshot = worker.snapshot();
             status.desk_connected = snapshot.connected;
             status.desk_number = snapshot.number;
-            if state.enabled && !state.busy && snapshot.connected {
+            if snapshot.failed && status.desk_error.is_empty() {
+                status.desk_error = OFFLINE.into();
+            }
+            if state.mode == Mode::Share && !state.busy && snapshot.connected {
                 status.desk_pin = snapshot.pin;
                 status.desk_remaining_secs = snapshot.remaining;
             }
@@ -108,7 +121,7 @@ impl Lobby {
             request,
         }) = incoming
         {
-            if !state.enabled
+            if state.mode != Mode::Share
                 || state.busy
                 || !state.current(&generation)
                 || !options.host()
@@ -187,16 +200,28 @@ fn parse(invite: &str) -> Result<(&str, &str), String> {
 }
 
 #[tauri::command]
-pub fn configure_desk(app: AppHandle, enabled: bool) {
+pub fn configure_desk(app: AppHandle, mode: Mode) {
     let controller = app.state::<Controller>();
     {
         let mut state = controller.lobby.0.lock().unwrap();
-        state.enabled = enabled;
-        state.update();
+        state.mode = mode;
+        if mode == Mode::Lan {
+            // Retire pending callbacks and the code. The paired directory has
+            // its own opt-in and lifetime, independent of temporary assistance.
+            *state = State {
+                available: state.available,
+                busy: state.busy,
+                ..State::default()
+            };
+            return;
+        }
+        if let Some(worker) = &state.worker {
+            state.update();
+            worker.retry();
+            return;
+        }
     }
-    if enabled {
-        connect(app);
-    }
+    connect(app);
 }
 
 #[tauri::command]
@@ -237,7 +262,7 @@ fn connect(app: AppHandle) {
         let lobby = &controller.lobby;
         let generation = {
             let state = lobby.0.lock().unwrap();
-            if !state.enabled
+            if state.mode == Mode::Lan
                 || !state.available
                 || state.worker.is_some()
                 || controller.exiting.load(Ordering::Acquire)
@@ -327,7 +352,11 @@ fn provision(app: &AppHandle, source: &Arc<()>, base: &str, address: &str) -> Re
     if !hub.registered(&server) {
         hub.install(app, &server)?;
     }
+    controller.profile.lock().unwrap().directory_error.clear();
     let mut state = controller.lobby.0.lock().unwrap();
+    if !state.current(source) {
+        return Err(CHANGED.into());
+    }
     state.server = server;
     state.error.clear();
     Ok(())

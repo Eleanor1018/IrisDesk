@@ -132,7 +132,7 @@ pub fn set_directory(app: AppHandle, server: String) -> Result<(), String> {
         return Err("请先结束在线会话".into());
     }
     app.state::<Hub>().install(&app, &server)?;
-    service.profile.lock().unwrap().error.clear();
+    service.profile.lock().unwrap().directory_error.clear();
     crate::desk::reconfigure(&app);
     Ok(())
 }

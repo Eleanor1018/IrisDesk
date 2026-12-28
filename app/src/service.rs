@@ -14,7 +14,9 @@ pub struct Profile {
     file: PathBuf,
     address: String,
     alias: String,
-    pub error: String,
+    load_error: String,
+    // A locked keyring is recoverable without changing a valid profile.
+    pub directory_error: String,
 }
 
 impl Profile {
@@ -24,7 +26,7 @@ impl Profile {
             ..Self::default()
         };
         if let Err(err) = profile.load() {
-            profile.error = err;
+            profile.load_error = err;
         }
         profile
     }
@@ -83,7 +85,8 @@ impl Profile {
             format!("wss://{}{SUFFIX}:443", &fingerprint[..32])
         };
         self.address = address;
-        self.error.clear();
+        self.load_error.clear();
+        self.directory_error.clear();
     }
 
     pub fn save(&mut self, input: &str) -> Result<(), String> {
@@ -148,7 +151,7 @@ impl Profile {
     /// A custom route, an explicit opt-out or a damaged profile always wins.
     /// Recognize the old personal deployment ONLY on the same authority.
     pub fn supports_desk(&self, base: &str, db: &crate::Devices) -> Result<bool, String> {
-        if !self.error.is_empty() || !base.starts_with("wss://") || base[6..].contains('/') {
+        if !self.load_error.is_empty() || !base.starts_with("wss://") || base[6..].contains('/') {
             return Ok(false);
         }
         let saved = db.directory()?;
@@ -211,7 +214,13 @@ impl Profile {
                 peer.endpoint.clear();
             }
         }
-        status.service_error.clone_from(&self.error);
+        status
+            .service_error
+            .clone_from(if self.load_error.is_empty() {
+                &self.directory_error
+            } else {
+                &self.load_error
+            });
         status.default_server = if !self.alias.is_empty() {
             self.alias.clone()
         } else if !status.directory.is_empty() && !Self::reserved(&status.directory) {
@@ -431,6 +440,27 @@ mod tests {
     }
 
     #[test]
+    fn retry_directory_login_without_mutating_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("test.sqlite")).unwrap();
+        let mut p = Profile::open(dir.path());
+        let base = "wss://desk.test:8443";
+        let route = format!("{base}/d/{}", "e".repeat(64));
+        p.enroll(base, &route, &db).unwrap();
+        db.set_directory(p.name()).unwrap();
+        p.directory_error = "keyring locked".into();
+        let mut status = Status::default();
+        p.fill(&mut status);
+        assert_eq!(status.service_error, "keyring locked");
+        p.enroll(base, &route, &db).unwrap();
+        assert_eq!(p.resolve(p.name()).unwrap(), route);
+        assert_eq!(db.directory().unwrap(), p.name());
+        p.directory_error.clear();
+        p.fill(&mut status);
+        assert!(status.service_error.is_empty());
+    }
+
+    #[test]
     fn prefer_directory_over_a_single_saved_server() {
         let p = Profile::default();
         let mut status = Status::default();
@@ -454,6 +484,6 @@ mod tests {
         p.save("wss://test.invalid").unwrap();
         std::fs::set_permissions(&p.file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let p = Profile::open(dir.path());
-        assert!(p.name().is_empty() && !p.error.is_empty());
+        assert!(p.name().is_empty() && !p.load_error.is_empty());
     }
 }
