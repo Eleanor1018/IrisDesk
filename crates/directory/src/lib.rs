@@ -2,6 +2,8 @@
 //! socket. The broker only relays sealed messages. It never grants desktop access.
 #![forbid(unsafe_code)]
 
+pub mod desk;
+
 use futures_util::{SinkExt, StreamExt};
 use iris_protocol::{valid_peer_id, DeviceKey, EndReason};
 use serde::{Deserialize, Serialize};
