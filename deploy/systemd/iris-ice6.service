@@ -1,0 +1,29 @@
+[Unit]
+Description=IrisDesk IPv6 ICE compatibility for the IPv4 signaling issuer
+Wants=iris-socket@signal.socket
+After=iris-socket@signal.socket
+ConditionPathExists=/etc/irisdesk/ice6.env
+
+[Service]
+User=iris-edge
+Group=iris-edge
+EnvironmentFile=/etc/irisdesk/ice6.env
+LoadCredential=signal-ca.pem:/etc/irisdesk/signal-ca.pem
+ExecStart=/usr/bin/python3 -BI /opt/irisdesk/parallel6/ice6.pyz
+RuntimeDirectory=iris-ice6
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateNetwork=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+LimitNOFILE=1024
+MemoryMax=192M
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5
