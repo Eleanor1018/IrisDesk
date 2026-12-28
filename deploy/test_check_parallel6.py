@@ -108,6 +108,19 @@ class ProbeTests(unittest.TestCase):
         for sender, target in [(first, b_id), (second, a_id)]:
             self.assertEqual(json.loads(sender.send.call_args.args[0])["to"], target)
 
+    def test_v6_uses_session_grants_for_actual_relay(self):
+        self.put_gateways()
+        replies = [(role, grant(role, [V4, V6])) for role in ("alice", "bob")]
+        with (patch.object(check, "local_address", side_effect=lambda addr, version: addr),
+              patch.object(check, "open_wss", side_effect=lambda *args: contextlib.nullcontext(None)),
+              patch.object(check, "negotiate", return_value=replies),
+              patch.object(check, "check_turn", new_callable=AsyncMock) as relay):
+            self.assertEqual(check.main(["--ice", "--ice-source", "v6"], self.root), 0)
+        expected = [(s["username"], s["credential"]) for _, ice in replies
+                    for s in ice["servers"] if "username" in s]
+        self.assertEqual(len(expected), 2)
+        relay.assert_awaited_once_with(self.root, V6, grants=expected)
+
     def test_ice_requires_fresh_recipient_credentials_and_both_transports(self):
         both = (V4, V6)
         check.verify_ice("alice", grant("alice", both), SECRET, both)

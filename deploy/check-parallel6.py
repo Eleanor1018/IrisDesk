@@ -111,7 +111,7 @@ def check_wss(root):
     return local6
 
 
-async def check_turn(root, expected_address=None):
+async def check_turn(root, expected_address=None, *, grants=None):
     config = root / "turnserver6.conf"
     address = local_address(setting(config, "listening-ip"), 6)
     require(expected_address is None or address == expected_address)
@@ -120,10 +120,11 @@ async def check_turn(root, expected_address=None):
     limits = {key: setting(config, key) for key in ("min-port", "max-port")}
     require(port == 3478 and 0 < int(limits["min-port"]) <= int(limits["max-port"]) <= 65535)
     # Use the signaller's key to detect divergence from coturn's configuration.
-    secret = setting(root / "crossdesk.env", "COTURN_AUTH_SECRET")
+    secret = setting(root / "crossdesk.env", "COTURN_AUTH_SECRET") if grants is None else None
     relay = runpy.run_path(str(HERE / "check-turn.py"))["check_relay"]
     probe["check_turn"](address, port)
-    await asyncio.wait_for(relay((address, port), address, secret, limits), timeout=30)
+    options = {} if grants is None else {"grants": grants}
+    await asyncio.wait_for(relay((address, port), address, secret, limits, **options), timeout=30)
     print("IPv6 UDP/TCP relay passed; unrelated local port denied")
 
 
@@ -189,18 +190,22 @@ def verify_ice(recipient, ice, secret, addresses):
     username = f'{expires}:{recipient}:{ice["id"]}'
     credential = base64.b64encode(hmac.digest(secret.encode(), username.encode(), "sha1")).decode()
     urls = set()
+    issued = None
     for server in ice["servers"]:
         require(isinstance(server["urls"], list) and server["urls"])
         if any(url.startswith("turn:") for url in server["urls"]):
             require(server["username"] == username and type(server["expires_at"]) is int
                     and server["expires_at"] == expires
                     and secrets.compare_digest(server["credential"], credential))
+            issued = server["username"], server["credential"]
         urls.update(server["urls"])
     for address in addresses:
         host = f"[{address}]" if ":" in address else address
         require(f"stun:{host}:3478" in urls)
         for mode in ("udp", "tcp"):
             require(f"turn:{host}:3478?transport={mode}" in urls)
+    require(issued is not None)
+    return issued
 
 
 def check_ice(root, source):
@@ -211,10 +216,14 @@ def check_ice(root, source):
     for host, viewer in pairs:
         with open_wss(*entries[host]) as first, open_wss(*entries[viewer]) as second:
             replies = negotiate(first, second)
-        for family, (recipient, ice) in zip((host, viewer), replies):
+        grants = []
+        for family, (recipient, ice) in zip((host, viewer), replies, strict=True):
             # A staged rollout can leave the original IPv4 process unchanged.
             required = addresses[:1] if source == "mixed" and family == "v4" else addresses
-            verify_ice(recipient, ice, secret, required)
+            grants.append(verify_ice(recipient, ice, secret, required))
+        if source == "v6":
+            asyncio.run(check_turn(root, addresses[1], grants=grants))
+            print("IPv6 relay packets delivered using the host and viewer session grants")
         print(f"ICE host={host} viewer={viewer}: join and offer TURN credentials verified")
 
 
