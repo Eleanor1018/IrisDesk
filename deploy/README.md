@@ -57,7 +57,7 @@ sudo ./deploy/install.sh "$PUBLIC_IP" "$LOCAL_IP" ./iris-artifacts
 默认使用单一 IPv4 服务。下列两个选项可独立使用。脚本不会修改网卡、路由或安全组。
 
 - `--stun2 IPV4[:PORT]` 仅用于安装。填写另一台受信、已授权的公网 STUN 服务，默认端口为 UDP 3478。客户端会向它发送 Binding 请求，服务方能看到客户端的出口地址和端口。它不参与 TURN。MiniRTC 的 IPv4 映射分析需要同一套接字从不同公网 IPv4 获得样本，同一 IP 的另一端口或 IPv6 地址无法满足此条件。多样本也无法保证打洞成功。
-- `--ipv6 GLOBAL_IPV6` 须同时用于签发和安装。先核对网卡上已直配稳定的公网 IPv6、有默认路由，且两族都能从外网访问所需端口。Certbot 双栈验证和续期期间临时在所有接口监听 TCP 80，为两个 IP 申请同一张证书。Caddy 和 coturn 只绑定指定的 IPv4 和 IPv6。保持访问控制，勿在未经授权的网卡上启用。
+- `--ipv6 GLOBAL_IPV6` 须同时用于签发和安装。主机需安装 iproute2，所有接口合计只能有一个静态全球单播 IPv6 地址，并有可用的默认路由和双栈入站规则。Certbot 双栈验证和续期期间临时在所有接口监听 TCP 80，为两个 IP 申请同一张证书。Caddy 和 coturn 只绑定指定的 IPv4 和 IPv6。保持访问控制，勿在未经授权的网卡上启用。
 
 全新主机同时启用两个选项时，可用下列命令替换前面的签发和安装步骤。预先将 `GLOBAL_IPV6` 与 `SECOND_STUN` 设为自己的地址。
 
@@ -67,6 +67,10 @@ sudo ./deploy/install.sh "$PUBLIC_IP" "$LOCAL_IP" ./iris-artifacts --ipv6 "$GLOB
 ```
 
 IPv4 私密入口保留原格式。双栈安装另存 `/etc/irisdesk/endpoint-v6`，使用带方括号的 IPv6 和同一条私密路径。已配对设备可以沿用原入口，信令经 IPv4 时也能协商 IPv6 媒体。切换入口会改变客户端保存的服务器标识。安装器仅为双栈网关和中继追加 [IPv6 套接字权限](ipv6.conf)。私有中继按[双栈配置](turnserver-ipv6.conf.in)为未指定地址族的分配沿用客户端连接的地址族，此行为与 RFC 默认分配 IPv4 有差异。两端若完全没有共同可用的地址族，此设置不提供跨族转换。
+
+本机端口保护只覆盖配置的中继地址。部署预检会拒绝额外的全球单播地址、临时地址和动态租约。它不会持续监控网卡。增添网卡、地址或启用自动地址分配前先停止中继，重新执行 `python3 -I deploy/configure.py preflight "$PUBLIC_IP" "$LOCAL_IP" --ipv6 "$GLOBAL_IPV6"`，仅在通过后恢复服务。
+
+coturn 为每个分配预留带宽。本机回环实测，四端各并行申请两种地址族和两种传输，原每分配 3,000,000 B/s 的设置仅接受 12 个分配。双栈部署调整为 2,250,000 B/s（18 Mbps），16 个均成功，第 17 个返回 486。总额仍为 36,000,000 B/s，单用户和全局数量配额仍为 8 和 32。该测试验证分配容量，实际吞吐还取决于线路及已有分配。
 
 已有 IPv4 部署仅增加第二个 STUN 时，在本机生成一行无密钥的 [CrossDesk 环境变量](https://github.com/kunkundi/crossdesk-server/blob/v1.1.54/src/admin/runtime_settings.cpp)。先备份 `/etc/irisdesk/crossdesk.env` 并确认数据库没有覆盖 `ice_servers`，在维护窗口仅添加或替换对应一行，保留权限和凭据，重启 `iris-signal`。此操作会中断信令。回滚时恢复原文件并再次重启信令。原有定制 ICE 列表需手动合并。
 

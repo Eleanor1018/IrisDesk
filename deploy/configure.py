@@ -15,6 +15,7 @@ import tempfile
 ROOT = Path("/etc/irisdesk")
 CERTS = Path("/var/lib/crossdesk/certs")
 HERE = Path(__file__).resolve().parent
+GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
 
 
 def store(path, value):
@@ -59,7 +60,8 @@ def render(template, **values):
     text = (HERE / template).read_text()
     for key, value in values.items():
         text = text.replace(f"@{key}@", value)
-    if any(name in text for name in ["@BIND_IP@", "@PUBLIC_IP@", "@IPV6@", "@SHARED@", "@NONCE@", "@TOKEN@"]):
+    if any(name in text for name in ["@BIND_IP@", "@PUBLIC_IP@", "@IPV6@", "@SHARED@",
+                                     "@NONCE@", "@TOKEN@", "@MAX_BPS@"]):
         raise ValueError("unresolved template field")
     return text
 
@@ -95,7 +97,7 @@ def parse_network(argv):
         parser.error("the second STUN server requires a distinct public IPv4")
     if args.ipv6 is not None and (
             args.ipv6.scope_id or not args.ipv6.is_global or
-            args.ipv6 not in ipaddress.IPv6Network("2000::/3") or
+            args.ipv6 not in GLOBAL_UNICAST or
             args.ipv6 in ipaddress.IPv6Network("2001::/23") or
             args.ipv6 in ipaddress.IPv6Network("2002::/16")):
         parser.error("expected native global unicast IPv6 without a zone ID")
@@ -120,10 +122,24 @@ def ice_environment(args):
 
 
 def check_ipv6(address):
-    if address:
-        # Fail before provisioning if the host cannot bind this exact address.
-        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
-            sock.bind((str(address), 0))
+    if address is None:
+        return
+    # The local-port guard covers only relay-ip. Inspect every interface,
+    # including aliases on loopback, before advertising an IPv6 relay.
+    links = json.loads(subprocess.check_output(["ip", "-j", "-6", "addr", "show"]))
+    global_addresses = [entry for link in links for entry in link["addr_info"]
+                        if ipaddress.IPv6Address(entry["local"]) in GLOBAL_UNICAST]
+    if len(global_addresses) != 1:
+        raise SystemExit("IPv6 relay requires exactly one global unicast address on the host")
+    entry = global_addresses[0]
+    unstable = ("temporary", "dynamic", "mngtmpaddr", "deprecated", "tentative", "dadfailed")
+    forever = 0xffffffff  # iproute2 JSON uses UINT32_MAX for infinite lifetimes.
+    if (ipaddress.IPv6Address(entry["local"]) != address or entry["scope"] != "global"
+            or any(entry.get(flag) for flag in unstable)
+            or entry.get("valid_life_time") != forever or entry.get("preferred_life_time") != forever):
+        raise SystemExit("IPv6 relay requires the specified static global unicast address")
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+        sock.bind((str(address), 0))
 
 
 def provision(args):
@@ -138,7 +154,10 @@ def provision(args):
     token, secret = secrets.token_hex(32), secrets.token_hex(32)
     public, local = str(args.public), str(args.local)
     gateway = f"{local} [{args.ipv6}]" if args.ipv6 else local
+    # coturn reserves max-bps per allocation. Leave the total budget intact
+    # while admitting two calls × two peers × two families × two transports.
     turn = render("turnserver.conf.in", BIND_IP=local, PUBLIC_IP=public,
+                  MAX_BPS="2250000" if args.ipv6 else "3000000",
                   SHARED=secret, NONCE=secrets.token_hex(32))
     if args.ipv6:
         turn += render("turnserver-ipv6.conf.in", IPV6=str(args.ipv6))

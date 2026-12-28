@@ -48,6 +48,39 @@ class NetworkTests(unittest.TestCase):
         self.assertNotIn("CROSSDESK_ICE_SERVERS", files["crossdesk.env"])
         self.assertEqual(files["turnserver.conf"].count("listening-ip="), 1)
         self.assertIn("bind 10.0.0.5\n", files["Caddyfile"])
+        self.assertIn("max-bps=3000000\n", files["turnserver.conf"])
+
+    def test_dual_stack_capacity_covers_two_concurrent_calls(self):
+        files = self.render("--ipv6", self.ipv6)
+        limits = dict(line.split("=", 1) for line in files["turnserver.conf"].splitlines()
+                      if "=" in line)
+        self.assertEqual(limits["bps-capacity"], "36000000")
+        self.assertEqual(limits["user-quota"], "8")
+        self.assertEqual(limits["total-quota"], "32")
+        self.assertEqual(int(limits["max-bps"]) * 2 * 2 * 2 * 2, int(limits["bps-capacity"]))
+
+    def test_ipv6_requires_single_static_global_address_across_all_interfaces(self):
+        static = dict(local=self.ipv6, scope="global", valid_life_time=0xffffffff,
+                      preferred_life_time=0xffffffff)
+
+        def verify(*entries):
+            links = [{"addr_info": [dict(local="fe80::1"), dict(local="fd00::1")]}]
+            links.extend({"addr_info": [entry]} for entry in entries)
+            with (patch.object(configure.subprocess, "check_output", return_value=json.dumps(links)),
+                  patch.object(configure.socket, "socket")):
+                configure.check_ipv6(ipaddress.IPv6Address(self.ipv6))
+
+        verify(static)
+        extra = dict(static, local="2600:ffff::2")
+        for entries in ([], [extra], [static, extra], [static, dict(extra, scope="host")],
+                        [dict(static, dynamic=True)], [dict(static, temporary=True)],
+                        [dict(static, valid_life_time=3600)], [dict(static, preferred_life_time=0)]):
+            with self.subTest(entries=entries), self.assertRaises(SystemExit):
+                verify(*entries)
+
+        with patch.object(configure.subprocess, "check_output") as inspect:
+            configure.check_ipv6(None)
+            inspect.assert_not_called()
 
     def test_verify_rejects_ipv4_only_certificate_for_dual_stack(self):
         with (patch.object(configure, "check_ipv6"),
