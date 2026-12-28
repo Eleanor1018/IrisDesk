@@ -234,14 +234,14 @@ def main(argv=None, root=Path("/etc/irisdesk")):
     mode.add_argument("--turn", action="store_true", help="only IPv6 STUN and TURN")
     mode.add_argument("--ice", action="store_true", help="check session ICE delivery separately")
     parser.add_argument("--ice-source", choices=("v4", "v6", "mixed"),
-                        help="signaling ingress (default v4). Mixed allows v4-only ICE on v4")
+                        help="signaling ingress (default v6). Mixed allows v4-only ICE on v4")
     args = parser.parse_args(argv)
     if args.ice_source and not args.ice:
         parser.error("--ice-source requires --ice")
     stage = "ICE" if args.ice else "WSS"
     try:
         if args.ice:
-            check_ice(root, args.ice_source or "v4")
+            check_ice(root, args.ice_source or "v6")
             return 0
         address = None if args.turn else check_wss(root)
         if not args.wss:

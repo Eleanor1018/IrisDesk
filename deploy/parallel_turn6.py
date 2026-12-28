@@ -43,6 +43,10 @@ def setting(lines, key):
 def existing_secret(root, args):
     turn = private_lines(root / "turnserver.conf")
     env = private_lines(root / "crossdesk.env")
+    # The v6 bridge recognizes the stock one-STUN/one-TURN issuer only.
+    # Refuse custom discovery settings before requesting a certificate.
+    if any(re.match(rb"\s*CROSSDESK_ICE_SERVERS\s*=", line) for line in env):
+        raise SystemExit("custom ICE list requires explicit dual-stack configuration")
     local = str(args.local).encode("ascii")
     if (b"use-auth-secret" not in turn or setting(turn, "realm") != b"irisdesk"
             or setting(turn, "listening-ip") != local or setting(turn, "relay-ip") != local

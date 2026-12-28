@@ -108,6 +108,11 @@ class ProbeTests(unittest.TestCase):
         for sender, target in [(first, b_id), (second, a_id)]:
             self.assertEqual(json.loads(sender.send.call_args.args[0])["to"], target)
 
+    def test_default_ice_mode_checks_the_new_ingress(self):
+        with patch.object(check, "check_ice") as probe:
+            self.assertEqual(check.main(["--ice"], self.root), 0)
+            probe.assert_called_once_with(self.root, "v6")
+
     def test_v6_uses_session_grants_for_actual_relay(self):
         self.put_gateways()
         replies = [(role, grant(role, [V4, V6])) for role in ("alice", "bob")]
@@ -143,7 +148,7 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(check.main(["--ice", "--ice-source", "mixed"], self.root), 0)
             self.assertEqual([args.args[1] for args in dial.call_args_list], [LOCAL, V6, V6, LOCAL])
             self.assertEqual(check.main(["--ice", "--ice-source", "v6"], self.root), 1)
-            self.assertEqual(check.main(["--ice"], self.root), 1)
+            self.assertEqual(check.main(["--ice", "--ice-source", "v4"], self.root), 1)
             self.assertEqual(check.main(["--ice", "--ice-source", "mixed"], self.root), 1)
 
     def test_wss_failures_never_print_credentials_or_endpoints(self):

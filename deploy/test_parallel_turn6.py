@@ -92,6 +92,18 @@ class ParallelTurnTests(unittest.TestCase):
                        "LoadCredential=turnserver6.conf:/etc/irisdesk/turnserver6.conf"]:
             self.assertIn(option, unit)
 
+    def test_custom_ice_list_is_rejected_before_host_changes(self):
+        original = self.env.read_text()
+        for prefix in ("CROSSDESK_ICE_SERVERS=", "   CROSSDESK_ICE_SERVERS ="):
+            self.env.write_text(original + prefix + "'[]'\n")
+            with self.assertRaisesRegex(SystemExit, "custom ICE list"):
+                overlay.main(["preflight", *self.addresses])
+            self.assertFalse(self.target.exists())
+            self.ip_check.assert_not_called()
+        self.env.write_text(original + "# CROSSDESK_ICE_SERVERS=example\n")
+        overlay.main(["preflight", *self.addresses])
+        self.assertFalse(self.target.exists())
+
     def test_fail_closed_for_mismatch_duplicate_or_public_credential(self):
         original = self.env.read_text()
         for content in ("", original * 2, "COTURN_AUTH_SECRET=" + secrets.token_hex(32)):

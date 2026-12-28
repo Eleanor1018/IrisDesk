@@ -13,7 +13,7 @@
 
 ## 预检、签发与安装
 
-已有安装须包含打过本机端口保护补丁的 coturn、Certbot 及其测试和正式账户。主机需有唯一静态全球单播 IPv6、默认路由和一致的服务器时钟。预检会绑定空闲端口后立即释放。请用受信的 root 专用部署目录，传入同一版本的整个 deploy 目录及制品包里的 websockets 纯 Python wheel。脚本会核对 wheel 摘要并打包，不需要开放 ACME 环境的权限。
+并行安装器要求原信令使用默认的 IPv4 ICE 列表。如果已有第二个 STUN 或自定义 `CROSSDESK_ICE_SERVERS`，预检会退出，保留原列表。已有安装须包含打过本机端口保护补丁的 coturn、Certbot 及其测试和正式账户。主机需有唯一静态全球单播 IPv6、默认路由和一致的服务器时钟。预检会绑定空闲端口后立即释放。请用受信的 root 专用部署目录，传入同一版本的整个 deploy 目录及制品包里的 websockets 纯 Python wheel。脚本会核对 wheel 摘要并打包，不需要开放 ACME 环境的权限。
 
 ```bash
 sudo ./deploy/install-parallel6.sh check "$PUBLIC_IP" "$LOCAL_IP" "$GLOBAL_IPV6" "$WHEEL"
@@ -37,7 +37,7 @@ sudo /opt/irisdesk/acme/bin/python -BI /opt/irisdesk/parallel6/check-parallel6.p
 sudo systemctl list-timers iris-renew6.timer
 ```
 
-`--ice` 使用一次性临时主机和访客，测试记录按原离线策略回收。使用 `--ice-source v6` 时，检查脚本还会用本次入会的两组临时凭证完成 UDP 与 TCP 分配、双向传包并释放资源。主机自测无法覆盖云端入站规则。还需在真实外部 IPv6 网络分别验证 WSS 登录、强制 TURN UDP 和 TCP 下的首帧及键鼠操作。
+`--ice` 默认检查新增 IPv6 入口，使用一次性临时主机和访客，测试记录按原离线策略回收。使用 `--ice-source v6` 时，检查脚本还会用本次入会的两组临时凭证完成 UDP 与 TCP 分配、双向传包并释放资源。主机自测无法覆盖云端入站规则。还需在真实外部 IPv6 网络分别验证 WSS 登录、强制 TURN UDP 和 TCP 下的首帧及键鼠操作。
 
 若需撤回，先移走使用新入口的会话。以下命令会中断 IPv6 会话。旧 IPv4 服务和已有证书保留。
 
