@@ -304,6 +304,7 @@ select:focus-visible {
   .status-dot.is-warn,
   .status-orb.is-warn,
   .reconnecting-icon,
+  .desk-spin,
   .share-progress-bar {
     animation: none;
   }
@@ -553,6 +554,170 @@ select:focus-visible {
   border-color: var(--primary);
 }
 
+.hero-card-share.is-desk-ready {
+  background:
+    radial-gradient(240px 180px at 84% 18%, var(--aura-a), transparent 72%),
+    var(--surface-card);
+}
+
+.desk-ready-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.desk-credential-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 18px;
+  background: var(--surface-low);
+  border: 1px solid var(--outline-soft);
+  min-width: 0;
+}
+
+.desk-credential-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+
+.desk-id-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.44em;
+  font-family: var(--font-mono);
+  font-size: clamp(20px, 2.7vw, 25px);
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: 0.05em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  user-select: text;
+  white-space: nowrap;
+}
+
+.desk-id-group,
+.desk-pin-group {
+  display: inline-block;
+}
+
+.desk-pin-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.desk-ttl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  margin-right: 2px;
+  border-radius: 999px;
+  background: var(--surface-card);
+  border: 1px solid var(--outline-soft);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.desk-pin-value {
+  display: flex;
+  align-items: center;
+  min-height: 26px;
+  font-family: var(--font-mono);
+  font-size: clamp(16px, 2.1vw, 19px);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0.09em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  user-select: text;
+}
+
+.desk-pin-groups {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.55em;
+  white-space: nowrap;
+}
+
+.desk-pin-masked {
+  color: var(--text-muted);
+  letter-spacing: 0.14em;
+  user-select: none;
+}
+
+.desk-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+}
+
+.desk-actions .btn {
+  white-space: nowrap;
+}
+
+.desk-state-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-width: 0;
+  text-align: center;
+}
+
+.desk-error-line {
+  max-width: 100%;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: var(--surface-low);
+  border: 1px solid var(--outline-soft);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+
+.desk-spin {
+  animation: spin 0.9s linear infinite;
+}
+
+.share-idle-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.share-settings-entry {
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.share-settings-entry:hover:not(:disabled) {
+  background: var(--surface-high);
+}
+
 .share-hosting-body {
   flex: 1;
   display: flex;
@@ -746,6 +911,12 @@ select:focus-visible {
   gap: 12px;
 }
 
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .field-caption {
   font-size: 12px;
   font-weight: 500;
@@ -776,6 +947,20 @@ select:focus-visible {
   font-family: var(--font-mono);
   font-size: 13px;
   user-select: text;
+}
+
+.invite-input.is-desk-id {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+}
+
+.invite-input.is-desk-pin {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  font-variant-numeric: tabular-nums;
 }
 
 .invite-input:focus-visible {
@@ -812,6 +997,16 @@ select:focus-visible {
   border-radius: 999px;
   background: var(--surface-low);
   box-shadow: 0 0 0 10px var(--outline-soft);
+}
+
+.share-halo.is-paused {
+  opacity: 0.68;
+  box-shadow: 0 0 0 8px var(--outline-soft);
+}
+
+.share-halo.is-muted {
+  color: var(--text-muted);
+  box-shadow: 0 0 0 8px var(--outline-soft);
 }
 
 .meta-pill {
@@ -877,6 +1072,16 @@ select:focus-visible {
 .btn-tonal {
   background: var(--primary-container);
   color: var(--on-primary-container);
+}
+
+.btn-tonal-subtle {
+  background: var(--surface-high);
+  color: var(--text-muted);
+}
+
+.btn-tonal-subtle:hover:not(:disabled) {
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
 }
 
 .btn-danger,
@@ -2037,6 +2242,39 @@ select:focus-visible {
   flex-shrink: 0;
 }
 
+.advanced-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.advanced-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 16px 22px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  transition: background-color 160ms var(--ease), color 160ms var(--ease);
+}
+
+.advanced-trigger:hover {
+  background: var(--outline-soft);
+  color: var(--text);
+}
+
+.advanced-trigger:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.advanced-body {
+  padding: 0 22px 10px;
+  border-top: 1px solid var(--outline-soft);
+}
+
 @media (max-width: 780px) {
   .peer-row-controls {
     width: 100%;
@@ -2075,6 +2313,18 @@ select:focus-visible {
   .directory-field {
     flex: 1 1 100%;
   }
+
+  .desk-actions {
+    grid-template-columns: 1fr auto;
+  }
+
+  .advanced-trigger {
+    padding: 14px 18px;
+  }
+
+  .advanced-body {
+    padding: 0 18px 8px;
+  }
 }
 
 @media (max-height: 620px) {
@@ -2094,6 +2344,36 @@ select:focus-visible {
     padding: 16px 18px;
     min-height: 248px;
     gap: 12px;
+  }
+
+  .card-fields {
+    gap: 8px;
+  }
+
+  .field-group {
+    gap: 4px;
+  }
+
+  .invite-field {
+    height: 42px;
+  }
+
+  .desk-ready-body {
+    gap: 8px;
+  }
+
+  .desk-credential-card {
+    padding: 9px 12px;
+    gap: 4px;
+  }
+
+  .desk-id-value {
+    font-size: 20px;
+  }
+
+  .desk-pin-value {
+    font-size: 16px;
+    min-height: 22px;
   }
 
   .recent-peers-section {
@@ -2116,6 +2396,10 @@ select:focus-visible {
 
   .panel-card {
     padding: 18px;
+  }
+
+  .advanced-card {
+    padding: 0;
   }
 
   .setting-row {

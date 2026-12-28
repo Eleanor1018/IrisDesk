@@ -28,7 +28,7 @@ import {
   formatShortPeerId,
   isValidPeerId,
   normalizePathDetail,
-  sanitizePrivateAlias,
+  sanitizeSensitiveText,
 } from '../api/backend';
 import type { Phase, RouteKind, Status } from '../api/backend';
 import {
@@ -98,11 +98,10 @@ export function SessionPanel({
   const sanitizeSessionText = (value: string): string => {
     const trimmed = value.trim();
     if (!trimmed) return '';
-    const masked =
-      invite.length >= 4 && trimmed.includes(invite)
-        ? trimmed.split(invite).join('***')
-        : trimmed;
-    return sanitizePrivateAlias(masked);
+    const secrets: string[] = [];
+    if (invite.length >= 4) secrets.push(invite);
+    if (status.deskPin.length >= 4) secrets.push(status.deskPin);
+    return sanitizeSensitiveText(trimmed, secrets);
   };
   const safeStatusMessage = sanitizeSessionText(status.message);
   const safeClipboardWarning = sanitizeSessionText(status.clipboardWarning);

@@ -9,6 +9,7 @@ export interface Preferences {
   pixelPerfect: boolean;
   clipboard: boolean;
   identity: boolean;
+  deskEnabled: boolean;
   theme: ThemeMode;
 }
 
@@ -21,6 +22,7 @@ export const DEFAULT_PREFS: Preferences = {
   pixelPerfect: false,
   clipboard: true,
   identity: false,
+  deskEnabled: true,
   theme: 'system',
 };
 
@@ -39,6 +41,8 @@ export function loadPreferences(): Preferences {
         typeof rec.pixelPerfect === 'boolean' ? rec.pixelPerfect : DEFAULT_PREFS.pixelPerfect,
       clipboard: typeof rec.clipboard === 'boolean' ? rec.clipboard : DEFAULT_PREFS.clipboard,
       identity: typeof rec.identity === 'boolean' ? rec.identity : DEFAULT_PREFS.identity,
+      deskEnabled:
+        typeof rec.deskEnabled === 'boolean' ? rec.deskEnabled : DEFAULT_PREFS.deskEnabled,
       theme:
         rec.theme === 'light' || rec.theme === 'dark' || rec.theme === 'system'
           ? rec.theme
@@ -60,6 +64,7 @@ export function savePreferences(prefs: Preferences): void {
         pixelPerfect: prefs.pixelPerfect,
         clipboard: prefs.clipboard,
         identity: prefs.identity,
+        deskEnabled: prefs.deskEnabled,
         theme: prefs.theme,
       }),
     );
