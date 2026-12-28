@@ -453,8 +453,8 @@ def main():
     if text_size and any((options.first_share, options.handover, options.fail_once, options.slow_turn)):
         parser.error("text tests use a healthy relay without additional fault injection")
     if options.first_share and any((options.handover, options.fail_once, options.stop_offline,
-                                    options.replacement_source, options.slow_turn)):
-        parser.error("--first-share is independent of fault and delay scenarios")
+                                    options.replacement_source)):
+        parser.error("--first-share is independent of fault scenarios")
     if options.handover in ("directory", "jitter") and (options.fail_once or options.replacement_source):
         parser.error("continuity tests require the original route and no additional failure")
     if options.stop_offline and (options.handover != "drop" or options.fail_once
