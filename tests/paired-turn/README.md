@@ -25,6 +25,34 @@ cargo fetch --locked --manifest-path server/Cargo.toml
 python3 tests/paired-turn/verify.py
 ```
 
+## 零配置短码验收
+
+从空的服务配置和 SQLite 地址簿启动两个合成桌面，调用桌面应用的 `desk::reconfigure` 和 `configure_desk`。两端分别取得自己的设备号、验证码和专属连接地址。测试依次检查错误码拒绝、首次批准控制、停止后旧码失效、反向短码仅观看，以及从设备列表再次拨号。三次会话都必须核对双方确认码、重新审批、解码画面并干净停止。只有第一次获准控制后可以接收合成键鼠和中文输入。首次展示之前，地址簿必须为空。
+
+### 本机回环
+
+按上文准备本地服务和原生库。使用装有网关依赖 `websockets`、`cryptography` 的 Python 3.11+ 环境。可参考 [部署用版本](../../deploy/acme-requirements.txt)。
+
+```sh
+python3 -B tests/paired-turn/desk.py --loopback --target-dir ./target/desk-loop
+```
+
+本机会启动真实的 TLS 网关、Unix 套接字转发、在线目录、CrossDesk 和 TURN/TCP。网关使用内存数据库，最后检查两个设备都已完成相互配对。临时 CA 只供本次构建的测试客户端使用。此模式强制两端走本机中继，忽略外部部署地址和持久测试身份。
+
+### 指定部署
+
+只在有权测试的独立部署上使用 `--live`。它会注册两台测试设备并发起三次会话，消耗注册和中继配额。先将环境变量 `IRISDESK_DESK_ORIGIN` 设为公开的 `wss://主机:端口`，不含路径、令牌或查询参数。该地址在构建时写入测试程序，连接使用系统证书验证。
+
+```sh
+export IRIS_DESK_TEST_DIR="$(mktemp -d)"
+python3 -B tests/paired-turn/desk.py --build-only --target-dir ./target/desk-live
+python3 -B tests/paired-turn/desk.py --live --no-build --target-dir ./target/desk-live
+```
+
+`--build-only` 只离线编译。省略 `--no-build` 可在运行前重建。默认由双方自动选路，添加 `--mode relay` 可强制双方走中继。更换地址、路由模式或源码后需要重建。回环与指定部署应使用不同的构建目录。
+
+重复运行时沿用同一个 `IRIS_DESK_TEST_DIR`。这个当前用户独占的目录（权限 `0700`）只保留 `iris-desk-test-seeds.bin` 中的两份随机测试密钥种子。种子通过标准输入传入，每次仍从空地址簿开始。未指定该变量时，每次运行都会生成新身份。结束后可删除专用种子文件和空目录，服务端的测试注册需另行管理。脚本只转述预定义的测试阶段及链路类型，不输出应用日志、地址、设备号、验证码和邀请。
+
 ## 点击到解码画面的延迟
 
 ```sh

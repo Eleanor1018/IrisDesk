@@ -28,12 +28,16 @@ impl AppHandle {
     }
 
     pub fn open(path: &std::path::Path) -> Self {
+        Self::open_seeded(path, rand::random())
+    }
+
+    pub fn open_seeded(path: &std::path::Path, seed: [u8; 32]) -> Self {
         Self(Arc::new(Context {
             devices: Devices::open(path).unwrap(),
             directory: Hub::default(),
             service: Controller::default(),
             viewer: Mutex::default(),
-            seed: rand::random(),
+            seed,
         }))
     }
 

@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod first_share;
+mod desk_live;
 mod detail;
 mod latency;
 
@@ -53,6 +54,9 @@ fn wait_state(
 
 fn main() -> Result<(), String> {
     let benchmark = std::env::args().nth(1);
+    if let Some(mode @ ("desk-auto" | "desk-relay")) = benchmark.as_deref() {
+        return desk_live::run(mode == "desk-relay").map_err(|_| "desk check failed".into());
+    }
     let force = benchmark.as_deref() != Some("auto");
     let server = if let Some(mode) = &benchmark {
         assert!(matches!(mode.as_str(), "auto" | "relay"));

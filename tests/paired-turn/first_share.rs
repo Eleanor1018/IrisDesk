@@ -16,7 +16,7 @@ fn device(dir: &Path, address: &str) -> Result<AppHandle, String> {
     Ok(app)
 }
 
-fn manual(role: Role, server: String, invite: String) -> Options {
+pub(super) fn manual(role: Role, server: String, invite: String) -> Options {
     Options {
         role,
         server,
@@ -31,7 +31,7 @@ fn manual(role: Role, server: String, invite: String) -> Options {
     }
 }
 
-fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), String> {
+pub(super) fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), String> {
     let (h, v) = (host.snapshot(), viewer.snapshot());
     assert!(h.phase == Phase::Approval && h.peer_id == viewer.id());
     assert!(!h.approval_id.is_empty() && h.check_code.len() == 6 && h.check_code == v.check_code);
@@ -41,7 +41,7 @@ fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), St
     approve(h.approval_id, control, false, host.state())
 }
 
-fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
+pub(super) fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
     let (local, remote) = match stopped_by {
         Role::Host => (host, viewer),
         Role::Viewer => (viewer, host),
