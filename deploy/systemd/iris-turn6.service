@@ -1,0 +1,34 @@
+[Unit]
+Description=IrisDesk parallel IPv6-only TURN and STUN
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/irisdesk/turnserver6.conf
+
+[Service]
+DynamicUser=yes
+RuntimeDirectory=iris-turn6
+RuntimeDirectoryMode=0700
+LoadCredential=turnserver6.conf:/etc/irisdesk/turnserver6.conf
+ExecStart=/opt/irisdesk/bin/turnserver -c %d/turnserver6.conf
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET6 AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=2000::/3
+SocketBindDeny=any
+SocketBindAllow=ipv6:3478
+SocketBindAllow=ipv6:udp:50000-50199
+CPUWeight=50
+LimitNOFILE=4096
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
