@@ -50,6 +50,7 @@ def prepare(desktop=True):
         apply_patches(name)
     if desktop and sys.platform == "darwin":
         apply_patches("relay-idr.patch", "macos-relay-text.patch")
+        apply_patches("macos-relay-probe.patch")
     else:
         apply_patches("relay-idr.patch")
     if not desktop:
