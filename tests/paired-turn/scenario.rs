@@ -135,8 +135,18 @@ fn main() -> Result<(), String> {
         );
         let expected: Vec<_> = (0..round).flat_map(|_| probe()).collect();
         assert_eq!(*RECEIVED.lock().unwrap(), expected);
+        for status in [&h, &v] {
+            match status.route.as_str() {
+                "P2P" => assert!(matches!(status.path_detail, "IPv4" | "IPv6")),
+                // The other end alone can be relaying in automatic mode.
+                "TURN" if !force && status.path_detail.is_empty() => {}
+                "TURN" => assert!(matches!(status.path_detail, "UDP" | "TCP" | "TLS")),
+                _ => unreachable!(),
+            }
+        }
         if benchmark.is_some() {
-            println!("MEASURE {} {} {}", h.route, v.route, v.timing.connect_ms);
+            println!("MEASURE {}/{} {}/{} {}", h.route, h.path_detail, v.route, v.path_detail,
+                     v.timing.connect_ms);
             break;
         }
         if round == 1 {

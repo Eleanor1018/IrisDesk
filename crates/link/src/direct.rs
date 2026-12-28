@@ -183,6 +183,7 @@ mod tests {
     struct Progress {
         connected: bool,
         secure: bool,
+        path: &'static str,
         reliable: bool,
         cursor: bool,
     }
@@ -205,12 +206,14 @@ mod tests {
                     remote,
                     relay,
                     secure,
+                    path_detail,
                     ..
                 } => {
                     assert_eq!(remote, expected);
                     assert!(!relay);
                     assert!(!progress.secure || secure, "SRTP lost");
                     progress.secure = secure;
+                    progress.path = path_detail;
                 }
                 Event::Data {
                     remote,
@@ -234,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "uses a private IPv4 interface and native SDP callbacks"]
+    #[ignore = "uses a private LAN interface and native SDP callbacks"]
     fn reject_video_only_srtp() -> Result<(), String> {
         let ip = iris_lan::local_ip()?.to_string();
         let host = Peer::new("", true, false, true, false)?;
@@ -279,13 +282,23 @@ mod tests {
     /// Uses a private NIC because MiniRTC rejects loopback ICE. All signaling
     /// stays in memory. No real capture, input injection or external servers.
     #[test]
-    #[ignore = "requires a private IPv4 interface and real MiniRTC codec/ICE threads"]
+    #[ignore = "requires a private LAN interface and real MiniRTC codec/ICE threads"]
     fn synthetic_media() -> Result<(), String> {
-        let ip = iris_lan::local_ip()?.to_string();
+        check_media(&iris_lan::local_ip()?.to_string())
+    }
+
+    #[test]
+    fn ipv6_loopback_is_not_a_lan_peer() -> Result<(), String> {
+        let host = Peer::new("", true, false, true, false)?;
+        assert!(host.direct(SID, "::1", "::1", false).is_err());
+        Ok(())
+    }
+
+    fn check_media(ip: &str) -> Result<(), String> {
         let host = Peer::new("", true, false, true, false)?;
         let viewer = Peer::new("", false, false, true, false)?;
-        host.direct(SID, &ip, &ip, false)?;
-        viewer.direct(SID, &ip, &ip, true)?;
+        host.direct(SID, ip, ip, false)?;
+        viewer.direct(SID, ip, ip, true)?;
         let mut h = Progress::default();
         let mut v = Progress::default();
         let start = Instant::now();
@@ -332,6 +345,8 @@ mod tests {
                 }
             }
             if h.secure && v.secure && h.reliable && v.cursor && decoded {
+                let family = if ip.contains(':') { "IPv6" } else { "IPv4" };
+                assert_eq!((h.path, v.path), (family, family));
                 eprintln!(
                     "P2P + SRTP, display switch, control and cursor verified in {:?}",
                     start.elapsed()

@@ -43,6 +43,32 @@ void data(const char *bytes, size_t size, const char *id, size_t len,
   if (name == "control" || name == "cursor")
     peer(p).emit(2, name == "cursor", id, len, bytes, size);
 }
+// Stats callback h: bit 0 is SRTP. Only attach a route to an authenticated
+// sample so older clients treating h as a bool cannot mistake it for SRTP.
+// Never pass endpoint addresses or ICE credentials through the callback.
+int media_path(MiniRtcTraversalMode mode, const MiniRtcNetTrafficStats &s) {
+  if (!s.srtp_active)
+    return 0;
+  if (mode == MiniRtcTraversalRelay) {
+    const std::string_view protocol(s.relay_protocol,
+                                    strnlen(s.relay_protocol, sizeof(s.relay_protocol)));
+    if (protocol == "UDP")
+      return 7;
+    if (protocol == "TCP")
+      return 9;
+    if (protocol == "TLS")
+      return 11;
+    return 1; // The other peer may be the only one relaying.
+  }
+  // MiniRTC formats direct endpoints as IPv4:port or [IPv6]:port.
+  if (s.local_endpoint[0] && s.remote_endpoint[0]) {
+    if (s.local_endpoint[0] == '[' && s.remote_endpoint[0] == '[')
+      return 5;
+    if (s.local_endpoint[0] != '[' && s.remote_endpoint[0] != '[')
+      return 3;
+  }
+  return 1;
+}
 void stats(const char *, size_t, MiniRtcTraversalMode mode,
            const MiniRtcNetTrafficStats *s, const char *id, size_t n, void *p) {
   // The local id from the login report may contain credentials.
@@ -52,7 +78,7 @@ void stats(const char *, size_t, MiniRtcTraversalMode mode,
       s->video_encoder[0] ? s->video_encoder : s->video_decoder;
   peer(p).emit(3, mode, id, n, backend, strnlen(backend, 128),
                static_cast<int>(std::clamp(s->rtt_ms, -1.0, 60000.0)),
-               s->srtp_active);
+               media_path(mode, *s));
 }
 } // namespace
 
