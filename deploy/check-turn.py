@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import hmac
+import ipaddress
 import logging
 from pathlib import Path
 import secrets
@@ -26,14 +27,22 @@ def credentials(secret):
     return user, base64.b64encode(digest).decode()
 
 
-async def test():
-    config = Path("/etc/irisdesk")
-    values = dict(line.split("=", 1) for line in (config / "turnserver.conf").read_text().splitlines()
-                  if "=" in line)
+async def test(config=Path("/etc/irisdesk")):
+    lines = (config / "turnserver.conf").read_text().splitlines()
+    values = dict(line.split("=", 1) for line in lines if "=" in line)
     secret = next(line.split("=", 1)[1] for line in (config / "crossdesk.env").read_text().splitlines()
                   if line.startswith("COTURN_AUTH_SECRET="))
-    server = (values["listening-ip"], int(values["listening-port"]))
-    public = values["external-ip"].split("/")[0]
+    addresses = [line.split("=", 1)[1] for line in lines if line.startswith("listening-ip=")]
+    if not addresses:
+        raise RuntimeError("missing TURN listener")
+    for address in addresses:
+        server = (address, int(values["listening-port"]))
+        public = address if ":" in address else values["external-ip"].split("/")[0]
+        await check_relay(server, public, secret, values)
+        print(f"IPv{ipaddress.ip_address(public).version} UDP/TCP relay passed; unrelated local port denied")
+
+
+async def check_relay(server, public, secret, values):
     loop = asyncio.get_running_loop()
     clients = []
     try:
@@ -50,7 +59,8 @@ async def test():
             clients.append(client)
             client.receiver = Inbox()
             host, port = await client.connect()
-            if host != public or not int(values["min-port"]) <= port <= int(values["max-port"]):
+            if (ipaddress.ip_address(host) != ipaddress.ip_address(public)
+                    or not int(values["min-port"]) <= port <= int(values["max-port"])):
                 raise RuntimeError("unexpected allocation")
         a, b = clients
         # Ask permission only. Never send test payloads to non-allocated ports.
@@ -78,8 +88,7 @@ async def test():
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     try:
-        asyncio.run(asyncio.wait_for(test(), timeout=15))
-        print("Authenticated UDP/TCP relay passed; unrelated local port denied")
+        asyncio.run(asyncio.wait_for(test(), timeout=30))
     except Exception as error:
         print("TURN check failed:", type(error).__name__, file=sys.stderr)
         sys.exit(1)

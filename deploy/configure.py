@@ -2,11 +2,14 @@
 """Provision one private deployment, keeping all credentials on this host."""
 import argparse
 import ipaddress
+import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import socket
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path("/etc/irisdesk")
@@ -56,31 +59,92 @@ def render(template, **values):
     text = (HERE / template).read_text()
     for key, value in values.items():
         text = text.replace(f"@{key}@", value)
-    if any(name in text for name in ["@BIND_IP@", "@PUBLIC_IP@", "@SHARED@", "@NONCE@", "@TOKEN@"]):
+    if any(name in text for name in ["@BIND_IP@", "@PUBLIC_IP@", "@IPV6@", "@SHARED@", "@NONCE@", "@TOKEN@"]):
         raise ValueError("unresolved template field")
     return text
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("public", type=ipaddress.IPv4Address)
+def public_ipv4(value):
+    address = ipaddress.IPv4Address(value)
+    if (not address.is_global or address.is_multicast or
+            address in ipaddress.IPv4Network("192.0.0.0/24") or
+            address in ipaddress.IPv4Network("192.88.99.0/24")):
+        raise ValueError("expected public unicast IPv4")
+    return address
+
+
+def stun_endpoint(value):
+    host, separator, raw_port = value.partition(":")
+    address = public_ipv4(host)
+    if separator and not (raw_port.isascii() and raw_port.isdecimal()
+                          and 0 < int(raw_port) <= 65535):
+        raise ValueError("invalid STUN port")
+    return address, int(raw_port) if separator else 3478
+
+
+def parse_network(argv):
+    parser = argparse.ArgumentParser(allow_abbrev=False, add_help=False)
+    parser.add_argument("public", type=public_ipv4)
     parser.add_argument("local", type=ipaddress.IPv4Address)
-    args = parser.parse_args()
-    if os.geteuid() != 0 or not args.public.is_global or args.local.is_unspecified:
-        parser.error("run as root with the public IPv4 and the interface IPv4")
+    parser.add_argument("--ipv6", type=ipaddress.IPv6Address, help="directly assigned global IPv6")
+    parser.add_argument("--stun2", type=stun_endpoint, metavar="IPV4[:PORT]")
+    args = parser.parse_args(argv)
+    if args.local.is_unspecified or args.local.is_multicast or args.local.is_loopback:
+        parser.error("expected a public IPv4 and a local interface IPv4")
+    if args.stun2 and args.stun2[0] in (args.public, args.local):
+        parser.error("the second STUN server requires a distinct public IPv4")
+    if args.ipv6 is not None and (
+            args.ipv6.scope_id or not args.ipv6.is_global or
+            args.ipv6 not in ipaddress.IPv6Network("2000::/3") or
+            args.ipv6 in ipaddress.IPv6Network("2001::/23") or
+            args.ipv6 in ipaddress.IPv6Network("2002::/16")):
+        parser.error("expected native global unicast IPv6 without a zone ID")
+    return args
+
+
+def ice_environment(args):
+    # CROSSDESK_ICE_SERVERS replaces the default list. Keep the legacy v4
+    # relay first. A secondary STUN server must never receive TURN credentials.
+    primary = f"{args.public}:3478"
+    stun, relays = [f"stun:{primary}"], [primary]
+    if args.stun2:
+        stun.append(f"stun:{args.stun2[0]}:{args.stun2[1]}")
+    if args.ipv6:
+        stun.append(f"stun:[{args.ipv6}]:3478")
+        relays.append(f"[{args.ipv6}]:3478")
+    servers = [{"urls": stun}]
+    for host in relays:
+        servers.append({"urls": [f"turn:{host}?transport={kind}" for kind in ("udp", "tcp")]})
+    # systemd EnvironmentFile removes the outer quotes and preserves JSON.
+    return "CROSSDESK_ICE_SERVERS='" + json.dumps(servers, separators=(",", ":")) + "'\n"
+
+
+def check_ipv6(address):
+    if address:
+        # Fail before provisioning if the host cannot bind this exact address.
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.bind((str(address), 0))
+
+
+def provision(args):
+    if os.geteuid() != 0:
+        raise SystemExit("run as root")
     os.umask(0o077)
-    for name in ("endpoint", "Caddyfile", "turnserver.conf", "crossdesk.env", "signal-ca.pem"):
+    for name in ("endpoint", "endpoint-v6", "Caddyfile", "turnserver.conf", "crossdesk.env", "signal-ca.pem"):
         if os.path.lexists(ROOT / name):
             raise SystemExit("Configuration already present. No credentials were replaced.")
     if any(CERTS.iterdir()):
         raise SystemExit("Signaling certificates already present.")
     token, secret = secrets.token_hex(32), secrets.token_hex(32)
     public, local = str(args.public), str(args.local)
+    gateway = f"{local} [{args.ipv6}]" if args.ipv6 else local
+    turn = render("turnserver.conf.in", BIND_IP=local, PUBLIC_IP=public,
+                  SHARED=secret, NONCE=secrets.token_hex(32))
+    if args.ipv6:
+        turn += render("turnserver-ipv6.conf.in", IPV6=str(args.ipv6))
     internal_tls()
-    store(ROOT / "Caddyfile", render("Caddyfile.in", TOKEN=token, BIND_IP=local, PUBLIC_IP=public))
-    store(ROOT / "turnserver.conf", render("turnserver.conf.in", BIND_IP=local,
-                                          PUBLIC_IP=public, SHARED=secret,
-                                          NONCE=secrets.token_hex(32)))
+    store(ROOT / "Caddyfile", render("Caddyfile.in", TOKEN=token, BIND_IP=gateway, PUBLIC_IP=public))
+    store(ROOT / "turnserver.conf", turn)
     store(ROOT / "crossdesk.env", f"""EXTERNAL_IP={public}
 COTURN_PUBLIC_HOST={public}
 COTURN_PORT=3478
@@ -91,9 +155,29 @@ CROSSDESK_MAX_HANDSHAKES=32
 CROSSDESK_LOG_RETENTION_DAYS=3
 CROSSDESK_OFFLINE_RETENTION_DAYS=1
 CROSSDESK_ADMIN_BIND=127.0.0.1
-""")
+""" + (ice_environment(args) if args.ipv6 or args.stun2 else ""))
     store(ROOT / "endpoint", f"wss://{public}/iris-{token}\n")
+    if args.ipv6:
+        store(ROOT / "endpoint-v6", f"wss://[{args.ipv6}]/iris-{token}\n")
+
+
+def main(argv):
+    mode = argv[0] if argv and argv[0] in ("print-ice", "preflight", "verify") else None
+    args = parse_network(argv[1:] if mode else argv)
+    if mode == "print-ice":
+        print(ice_environment(args), end="")
+        return
+    check_ipv6(args.ipv6)
+    if mode == "verify":
+        cert = ROOT / "acme/live/irisdesk/cert.pem"
+        for address in filter(None, (args.public, args.ipv6)):
+            check = subprocess.check_output(["openssl", "x509", "-in", cert, "-checkip",
+                                             str(address), "-noout"])
+            if b"does match" not in check:
+                raise SystemExit(f"Missing IPv{address.version} SAN in the WSS certificate")
+    elif mode is None:
+        provision(args)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

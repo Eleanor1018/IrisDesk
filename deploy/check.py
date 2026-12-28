@@ -10,10 +10,6 @@ import struct
 import sys
 from urllib.parse import urlsplit
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from websockets.exceptions import InvalidStatus
-from websockets.sync.client import connect
-
 
 def require(condition):
     if not condition:
@@ -34,6 +30,10 @@ def login(ws, private, peer, expected):
 
 
 def check_wss(public, local):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from websockets.exceptions import InvalidStatus
+    from websockets.sync.client import connect
+
     uri = urlsplit(public)
     require(uri.scheme == "wss" and uri.path.startswith("/iris-"))
 
@@ -80,11 +80,12 @@ def check_wss(public, local):
     print("Presence, mutual routing and disconnect passed")
 
 
-def check_turn(local):
+def check_turn(local, port=3478):
+    family = socket.AF_INET6 if ":" in local else socket.AF_INET
     for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as sock:
+        with socket.socket(family, kind) as sock:
             sock.settimeout(4)
-            sock.connect((local, 3478))
+            sock.connect((local, port))
             # RFC 8489 Binding and RFC 8656 Allocate requesting a UDP relay.
             for method, payload in [(1, b""), (3, struct.pack("!HHI", 25, 4, 17 << 24))]:
                 nonce = secrets.token_bytes(12)
@@ -110,18 +111,21 @@ def check_turn(local):
                         offset += (length + 3) & ~3
                     else:
                         raise RuntimeError("missing challenge")
-        print(kind.name, "STUN passed; unauthenticated TURN denied")
+        print(family.name, kind.name, "STUN passed; unauthenticated TURN denied")
 
 
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
     try:
         config = Path("/etc/irisdesk")
-        address = next(line.split("=", 1)[1] for line in
-                       (config / "turnserver.conf").read_text().splitlines()
-                       if line.startswith("listening-ip="))
-        check_wss((config / "endpoint").read_text().strip(), address)
-        check_turn(address)
+        addresses = [line.split("=", 1)[1] for line in
+                     (config / "turnserver.conf").read_text().splitlines()
+                     if line.startswith("listening-ip=")]
+        require(bool(addresses))
+        for address in addresses:
+            endpoint = "endpoint-v6" if ":" in address else "endpoint"
+            check_wss((config / endpoint).read_text().strip(), address)
+            check_turn(address)
     except Exception as error:
         # Never expose the WebSocket URL or login payload, even on failure.
         print("IrisDesk service check failed:", type(error).__name__, file=sys.stderr)

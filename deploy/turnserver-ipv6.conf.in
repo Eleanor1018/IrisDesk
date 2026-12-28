@@ -1,0 +1,13 @@
+listening-ip=@IPV6@
+relay-ip=@IPV6@
+# libnice does not send REQUESTED-ADDRESS-FAMILY. Keep the allocation
+# on the same family as the client socket for this private deployment.
+allocation-default-address-family=keep
+# Only native global unicast peers. Do not use :: as a range bound here,
+# coturn treats an unspecified lower bound as a wildcard across families.
+denied-peer-ip=::1-1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=2001::-2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=2001:db8::-2001:db8:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=3fff::-3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=4000::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
