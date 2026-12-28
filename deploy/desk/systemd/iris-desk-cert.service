@@ -1,0 +1,16 @@
+[Unit]
+Description=Check the IPv4 certificate loaded by the IrisDesk device gateway
+After=iris-desk.service
+ConditionPathExists=/etc/iris-desk/bind.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -BI /opt/irisdesk/desk/install-desk.py reconcile
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+LimitCORE=0

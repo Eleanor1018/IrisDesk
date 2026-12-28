@@ -1,0 +1,9 @@
+[Unit]
+Description=Compare the device gateway certificate with Certbot's IPv4 certificate
+
+[Timer]
+OnActiveSec=15min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target

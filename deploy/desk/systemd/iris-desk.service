@@ -1,0 +1,40 @@
+[Unit]
+Description=IrisDesk device gateway on IPv4 TCP 8443
+After=network-online.target iris-ice6.service iris-socket@presence.socket
+ConditionPathExists=/etc/iris-desk/bind.env
+
+[Service]
+User=iris-edge
+Group=iris-edge
+EnvironmentFile=/etc/iris-desk/bind.env
+LoadCredential=fullchain.pem:/etc/irisdesk/acme/live/irisdesk/fullchain.pem
+LoadCredential=privkey.pem:/etc/irisdesk/acme/live/irisdesk/privkey.pem
+LoadCredential=master.hex:/etc/iris-desk/master.hex
+ExecStart=/opt/irisdesk/desk/venv/bin/python -BI /opt/irisdesk/desk/desk_gateway.py --bind ${IRIS_DESK_BIND} --port 8443 --cert %d/fullchain.pem --key %d/privkey.pem --master %d/master.hex --db /var/lib/iris-desk/devices.db --signal /run/iris-ice6/signal.sock --presence /run/irisdesk/presence.sock
+StateDirectory=iris-desk
+StateDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+PrivatePIDs=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:8443
+InaccessiblePaths=-/run/iris-tls6 -/run/iris-edge -/run/iris-edge6 -/run/irisdesk/signal.sock
+InaccessiblePaths=-/run/credentials/iris-edge.service -/run/credentials/iris-edge6.service -/run/credentials/iris-ice6.service
+LimitNOFILE=1024
+MemoryMax=256M
+LimitCORE=0
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
