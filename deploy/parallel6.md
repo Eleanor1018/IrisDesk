@@ -37,7 +37,7 @@ sudo /opt/irisdesk/acme/bin/python -BI /opt/irisdesk/parallel6/check-parallel6.p
 sudo systemctl list-timers iris-renew6.timer
 ```
 
-`--ice` 使用一次性临时主机和访客，测试记录按原离线策略回收。主机自测无法覆盖云端入站规则。还需在真实外部 IPv6 网络分别验证 WSS 登录、强制 TURN UDP 和 TCP 下的首帧及键鼠操作。
+`--ice` 使用一次性临时主机和访客，测试记录按原离线策略回收。使用 `--ice-source v6` 时，检查脚本还会用本次入会的两组临时凭证完成 UDP 与 TCP 分配、双向传包并释放资源。主机自测无法覆盖云端入站规则。还需在真实外部 IPv6 网络分别验证 WSS 登录、强制 TURN UDP 和 TCP 下的首帧及键鼠操作。
 
 若需撤回，先移走使用新入口的会话。以下命令会中断 IPv6 会话。旧 IPv4 服务和已有证书保留。
 

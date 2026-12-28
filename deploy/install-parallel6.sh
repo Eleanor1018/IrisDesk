@@ -73,16 +73,27 @@ grep -Fxq "http01_address = $4" "$config/acme/renewal/irisdesk-v6.conf"
 published=()
 staged=()
 target_created=false
+edge_started=false
 rollback() {
     trap - ERR INT TERM
     set +e
     if (( ${#published[@]} )); then
         systemctl stop iris-renew6.timer iris-renew6.service iris-edge6.service iris-ice6.service iris-turn6.service
+        # The TLS helper stages files outside systemd's RuntimeDirectory.
+        # This path was absent at preflight. Never follow a link or remove
+        # files if stopping the new listener didn't actually succeed.
+        if $edge_started && [[ $(systemctl show -p ActiveState --value iris-edge6.service) =~ ^(inactive|failed)$ ]] &&
+                [[ -d /run/iris-tls6 && ! -L /run/iris-tls6 && -O /run/iris-tls6 ]]; then
+            rm -f -- /run/iris-tls6/{privkey.pem,fullchain.pem}
+            rmdir /run/iris-tls6
+        fi
         systemctl disable iris-renew6.timer iris-edge6.service iris-turn6.service
         for file in "${published[@]}"; do rm -f -- "$file"; done
         systemctl daemon-reload
     fi
-    for file in "${staged[@]}"; do rm -f -- "$config/$file"; done
+    if (( ${#staged[@]} )); then
+        for file in "${staged[@]}"; do rm -f -- "$config/$file"; done
+    fi
     if $target_created; then
         rm -f -- "$target"/{configure.py,parallel_edge6.py,parallel_turn6.py,ice6.pyz,check.py,check-turn.py,check-parallel6.py}
         rmdir "$target"
@@ -116,6 +127,7 @@ done
 systemctl start iris-ice6.service
 for _ in {1..50};do test ! -S /run/iris-ice6/signal.sock || break; sleep 0.1;done
 test -S /run/iris-ice6/signal.sock
+edge_started=true
 systemctl start iris-edge6.service
 for _ in {1..50}; do
     if ss -Hlnt6 'sport = :443' | grep -q .; then break;fi
