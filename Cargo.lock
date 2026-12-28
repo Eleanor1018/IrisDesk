@@ -2429,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "irisdesk"
-version = "0.3.12"
+version = "0.3.13"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2454,6 +2454,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tempfile",
+ "url",
  "wake-on-lan",
  "windows-sys 0.61.2",
  "zbus 5.19.0",
