@@ -171,7 +171,13 @@ impl Profile {
             || route(&self.address, &format!("{host}:443/iris-")))
     }
 
-    pub fn enroll(&mut self, base: &str, issued: &str, db: &crate::Devices) -> Result<(), String> {
+    pub fn enroll(
+        &mut self,
+        base: &str,
+        issued: &str,
+        db: &crate::Devices,
+        active: bool,
+    ) -> Result<(), String> {
         let prefix = format!("{}/d/", iris_directory::endpoint(base)?);
         if !self.supports_desk(base, db)? || !route(issued, &prefix) {
             return Err(MISSING.into());
@@ -185,9 +191,19 @@ impl Profile {
             private.persist_noclobber(&self.file).map_err(|_| STORAGE)?;
             self.assign(address);
         } else if self.address.starts_with(&prefix) && self.address != issued {
+            // Use the same canonical authority (including the default :443)
+            // for the active-session guard and for the actual replacement.
+            if active {
+                return Err("此设备的接入凭据将在会话结束后更新".into());
+            }
             // Only an authenticated login to the same built-in origin can
             // rotate a managed route. Revoke direct grants on any change.
             self.replace(issued, db)?;
+        }
+        // Bind before opening the directory socket. A failed credential lookup
+        // must not turn a subsequent explicit clear into a fresh installation.
+        if !db.directory_configured()? {
+            db.set_directory(self.name())?;
         }
         Ok(())
     }
@@ -377,17 +393,17 @@ mod tests {
             format!("{route}/"),
             format!("{base}/d/short"),
         ] {
-            assert!(profile.enroll(base, &invalid, &db).is_err());
+            assert!(profile.enroll(base, &invalid, &db, false).is_err());
             assert!(!profile.file.exists());
         }
-        profile.enroll(base, &route, &db).unwrap();
+        profile.enroll(base, &route, &db, false).unwrap();
         let mut status = Status::default();
         profile.fill(&mut status);
         assert!(Profile::reserved(&status.default_server));
         assert!(!status.default_server.contains(&token));
-        db.set_directory(profile.name()).unwrap();
+        assert_eq!(db.directory().unwrap(), profile.name());
         let mut restored = Profile::open(d.path());
-        restored.enroll(base, &route, &db).unwrap();
+        restored.enroll(base, &route, &db, false).unwrap();
         assert_eq!(restored.resolve(profile.name()).unwrap(), route);
         assert!(!restored
             .supports_desk("wss://other.test:8443", &db)
@@ -396,7 +412,7 @@ mod tests {
         db.pin(&peer, "Laptop", restored.name()).unwrap();
         db.set_access(&peer, crate::model::Access::Control).unwrap();
         restored
-            .enroll(base, &format!("{base}/d/{}", "e".repeat(64)), &db)
+            .enroll(base, &format!("{base}/d/{}", "e".repeat(64)), &db, false)
             .unwrap();
         assert_ne!(restored.name(), profile.name());
         assert_eq!(db.directory().unwrap(), restored.name());
@@ -420,7 +436,7 @@ mod tests {
         let route = format!("{base}/d/{}", "e".repeat(64));
         let original = format!("wss://desk.test:443/iris-{}", "b".repeat(64));
         std::fs::write(&profile.file, b"invalid").unwrap();
-        assert!(profile.enroll(base, &route, &db).is_err());
+        assert!(profile.enroll(base, &route, &db, false).is_err());
         assert_eq!(std::fs::read(&profile.file).unwrap(), b"invalid");
         assert!(!Profile::open(d.path()).supports_desk(base, &db).unwrap());
         profile.save("wss://my.test/other").unwrap();
@@ -431,12 +447,36 @@ mod tests {
         let id = "a".repeat(64);
         db.pin(&id, "Studio", &alias).unwrap();
         db.set_access(&id, Access::Control).unwrap();
-        profile.enroll(base, &route, &db).unwrap();
+        profile.enroll(base, &route, &db, false).unwrap();
         assert_eq!(profile.resolve(&alias).unwrap(), original);
         assert_eq!(db.access(&id).unwrap(), Access::Control);
         assert_eq!(db.directory().unwrap(), alias);
         db.set_directory("wss://other.test").unwrap();
         assert!(!profile.supports_desk(base, &db).unwrap());
+    }
+
+    #[test]
+    fn managed_profile_defers_rotation_and_remembers_clear_before_first_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("test.sqlite")).unwrap();
+        let mut profile = Profile::open(dir.path());
+        let base = "wss://desk.test";
+        let first = format!("{base}:443/d/{}", "a".repeat(64));
+        let second = format!("{base}:443/d/{}", "b".repeat(64));
+        profile.enroll(base, &first, &db, false).unwrap();
+        let original = profile.name().to_owned();
+        profile.enroll(base, &first, &db, true).unwrap();
+        assert!(profile.enroll(base, &second, &db, true).is_err());
+        assert_eq!(profile.resolve(&original).unwrap(), first);
+        assert_eq!(db.directory().unwrap(), original);
+        profile.enroll(base, &second, &db, false).unwrap();
+        assert_ne!(profile.name(), original);
+        assert_eq!(db.directory().unwrap(), profile.name());
+        profile.replace("", &db).unwrap();
+        let reopened = Profile::open(dir.path());
+        assert!(db.directory_configured().unwrap());
+        assert!(db.directory().unwrap().is_empty());
+        assert!(!reopened.supports_desk(base, &db).unwrap());
     }
 
     #[test]
@@ -446,13 +486,13 @@ mod tests {
         let mut p = Profile::open(dir.path());
         let base = "wss://desk.test:8443";
         let route = format!("{base}/d/{}", "e".repeat(64));
-        p.enroll(base, &route, &db).unwrap();
+        p.enroll(base, &route, &db, false).unwrap();
         db.set_directory(p.name()).unwrap();
         p.directory_error = "keyring locked".into();
         let mut status = Status::default();
         p.fill(&mut status);
         assert_eq!(status.service_error, "keyring locked");
-        p.enroll(base, &route, &db).unwrap();
+        p.enroll(base, &route, &db, false).unwrap();
         assert_eq!(p.resolve(p.name()).unwrap(), route);
         assert_eq!(db.directory().unwrap(), p.name());
         p.directory_error.clear();

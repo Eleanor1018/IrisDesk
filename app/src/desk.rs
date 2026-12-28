@@ -335,15 +335,9 @@ fn provision(app: &AppHandle, source: &Arc<()>, base: &str, address: &str) -> Re
     let server = {
         let current = controller.current.lock().unwrap();
         let mut profile = controller.profile.lock().unwrap();
-        let managed = profile.resolve(profile.name())?;
-        if managed.starts_with(&format!("{base}/d/"))
-            && managed != address
-            && current.as_ref().is_some_and(|run| !run.task.is_finished())
-        {
-            return Err("此设备的接入凭据将在会话结束后更新".into());
-        }
+        let active = current.as_ref().is_some_and(|run| !run.task.is_finished());
         let old = profile.name().to_owned();
-        profile.enroll(base, address, &db)?;
+        profile.enroll(base, address, &db, active)?;
         if !old.is_empty() && old != profile.name() {
             hub.clear();
         }
