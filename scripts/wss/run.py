@@ -48,7 +48,7 @@ def certificates(directory, wrong_host, untrusted):
     generate_ca("fixture")
     openssl("req", "-new", "-newkey", "rsa:2048", "-noenc", "-subj", "/CN=localhost",
             "-keyout", "api.crossdesk.cn.key", "-out", "localhost.csr")
-    san = "DNS:localhost" if wrong_host else "DNS:localhost,IP:127.0.0.1"
+    san = "DNS:localhost" if wrong_host else "DNS:localhost,IP:127.0.0.1,IP:::1"
     (directory / "extensions").write_text(
         "basicConstraints=critical,CA:FALSE\n"
         "keyUsage=critical,digitalSignature,keyEncipherment\n"

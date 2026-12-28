@@ -2,6 +2,8 @@
 
 本机运行两个临时客户端、IrisDesk 在线目录、CrossDesk 信令和 Pion TURN/TCP。默认测试从已配对状态开始，两个身份预先互存到独立的内存数据库。会话建立并完成首帧确认后，夹具关闭本次测试已经建立的中继 TCP 连接，保留监听端口与信令，等待双方自行恢复。全程使用真实 MiniRTC，不改动心跳、超时或重连状态。
 
+可加 `--ipv6-wss` 让两端通过 `[::1]` 建立信令及目录连接，证书同时包含两种回环地址。例如 `python3 tests/paired-turn/verify.py --ipv6-wss --slow-turn --handover drop` 可检查断线后能否重新登录和出画。测试中继仍使用 IPv4，公网 IPv6 媒体需要另行验收。
+
 ## 准备
 
 已在 Apple Silicon macOS 上实测。Linux 需另行实机验证。使用匹配源码的 IrisDesk 仓库、Rust、Python 3.10+ 和 OpenSSL 3。首次构建原生库及测试服务还需要项目构建工具、Xmake 和 Go 1.24+，详见仓库的 `scripts/wss/README.md`。

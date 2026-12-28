@@ -161,7 +161,8 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
     def __init__(self, handover, replacement, slow_turn, stop, fail_allocation,
-                 first_share=False, text_size=None, software_host=False, scroll=False):
+                 first_share=False, text_size=None, software_host=False, scroll=False, ipv6_wss=False):
+        self.wss_host = "::1" if ipv6_wss else IP
         self.text_size = text_size
         self.scroll = scroll
         self.software_host = software_host
@@ -297,7 +298,8 @@ def local_port(server):
 
 
 async def run_client(binary, repo, temp, ca, wss, network):
-    env = dict(os.environ, IRIS_WSS_URL=f"wss://{IP}:{local_port(wss)}",
+    host = f"[{network.wss_host}]" if ":" in network.wss_host else network.wss_host
+    env = dict(os.environ, IRIS_WSS_URL=f"wss://{host}:{local_port(wss)}",
                SSL_CERT_FILE=str(ca), RUST_BACKTRACE="0", HOME=str(temp), TMPDIR=str(temp))
     variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     env[variable] = str(repo / "native/out")
@@ -386,7 +388,7 @@ async def run(repo, temp, target, fixture, ice, network):
                                      "presence" if directory else "signal",
                                      header=request, tls=None if directory else outgoing)
 
-                    async with await asyncio.start_server(route, IP, 0, ssl=incoming) as wss:
+                    async with await asyncio.start_server(route, network.wss_host, 0, ssl=incoming) as wss:
                         await run_client(target / "debug/iris-turn-check", repo, temp, ca, wss, network)
                 finally:
                     if broker.returncode is None:
@@ -415,6 +417,8 @@ def main():
     parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
                                                 "initial-host", "initial-viewer", "allocation"],
                         help="simulate one failure during initial ICE or recovery")
+    parser.add_argument("--ipv6-wss", action="store_true",
+                        help="use IPv6 loopback for client WSS and presence; keep relay on IPv4")
     parser.add_argument("--handover", choices=["drop", "stall", "directory", "jitter"],
                         help="replace all routes, disconnect only presence, or briefly drop traffic")
     parser.add_argument("--replacement-source", type=ipaddress.IPv4Address,
@@ -466,7 +470,8 @@ def main():
               mobile=options.mobile)
         network = Network(options.handover, str(source) if source else None,
                           options.slow_turn, options.stop_offline, allocation, options.first_share,
-                          text_size, options.software_host, scroll=bool(options.scroll_text))
+                          text_size, options.software_host, scroll=bool(options.scroll_text),
+                          ipv6_wss=options.ipv6_wss)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():

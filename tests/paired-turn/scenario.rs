@@ -62,6 +62,7 @@ fn main() -> Result<(), String> {
         let server = std::env::var("IRIS_WSS_URL").unwrap();
         assert!(server
             .strip_prefix("wss://127.0.0.1:")
+            .or_else(|| server.strip_prefix("wss://[::1]:"))
             .unwrap()
             .parse::<u16>()
             .is_ok());
