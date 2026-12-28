@@ -3,7 +3,7 @@
 | 组件 | 采用的能力 | IrisDesk 的集成边界 |
 | --- | --- | --- |
 | [MiniRTC 6bda65e](https://github.com/kunkundi/minirtc/tree/6bda65efdcaf49f95e30c7b12147d963dcdfd1c6) | H.264、ICE、DTLS-SRTP、KCP、拥塞控制 | [版本固定和补丁](../scripts/native.py)，强制所有流加密及 WSS 主机名验证。[连接就绪统计](../native/secure-ready-stats.patch)提前报告实际路径。[关闭重试](../native/turn-drain.patch)只作用于旧连接 |
-| [libnice 0.1.24](https://gitlab.freedesktop.org/libnice/libnice/-/tree/0.1.24) | ICE 连接检查 | [高延迟双端中继补丁](../native/relay-nomination.patch)仅针对强制中继的单组件普通提名，仍要求合法提名和双方同意。[关闭时清理未确认的 UDP 分配](../native/pending-turn.patch)只针对已发鉴权请求的候选 |
+| [libnice 0.1.24](https://gitlab.freedesktop.org/libnice/libnice/-/tree/0.1.24) | ICE 连接检查 | [桌面双栈检查](../native/ice-dual-stack.patch)在另一地址族的 UDP 直连候选晚到时仍给它一次检查机会。[高延迟双端中继补丁](../native/relay-nomination.patch)仅针对强制中继的单组件普通提名，仍要求合法提名和双方同意。[关闭时清理未确认的 UDP 分配](../native/pending-turn.patch)只针对已发鉴权请求的候选 |
 | [CrossDesk Server v1.1.54](https://github.com/kunkundi/crossdesk-server/tree/v1.1.54) | WSS、设备签名验证、临时邀请和 ICE 配置 | 外部自托管服务，服务器书签只保存端点和别名 |
 | [Coturn](https://github.com/coturn/coturn) 与 [Pion TURN](https://github.com/pion/turn) | 标准 TURN | 正式部署参考 Coturn，本地测试用隔离的 Pion TURN |
 | [Tauri Dialog](https://docs.rs/tauri-plugin-dialog/latest/tauri_plugin_dialog/struct.FileDialogBuilder.html) 和 [tempfile](https://docs.rs/tempfile/latest/tempfile/struct.NamedTempFile.html) | 文件选择、临时写入和无覆盖保存 | 借鉴 [LocalSend 的传输流程](https://github.com/localsend/protocol)，通过现有认证会话发起请求与逐文件确认，不新增 HTTP 端口 |

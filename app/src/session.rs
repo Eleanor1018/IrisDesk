@@ -168,7 +168,8 @@ pub fn run(
             status.timing.start(Instant::now());
         }
         status.route.clear();
-        status.rtt = 0;
+        status.path_detail = "";
+        status.rtt = -1;
         status.fps = 0;
         status.set(Phase::Connecting, "正在重新连接");
         status.reconnecting = true;

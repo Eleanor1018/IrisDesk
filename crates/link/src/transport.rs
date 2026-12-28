@@ -538,6 +538,7 @@ impl Transport {
                     remote,
                     relay,
                     secure,
+                    path_detail,
                     rtt,
                     backend,
                 } if remote == self.remote => {
@@ -553,6 +554,7 @@ impl Transport {
                     }
                     let mut s = self.status.lock().unwrap();
                     s.route = if relay { "TURN" } else { "P2P" }.into();
+                    s.path_detail = path_detail;
                     s.rtt = rtt;
                     if !backend.is_empty() {
                         s.hardware = backend
@@ -681,7 +683,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "uses the selected private IPv4 interface for one local invitation"]
+    #[ignore = "uses the selected private LAN interface for one local invitation"]
     fn encrypted_lan_roundtrip() -> Result<(), String> {
         roundtrip("", false, Scene::Solid)
     }
@@ -698,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "local dense desktop through private IPv4 or the isolated WSS fixture"]
+    #[ignore = "local dense desktop through private LAN or the isolated WSS fixture"]
     fn dense_desktop_roundtrip() -> Result<(), String> {
         let server = std::env::var("IRIS_WSS_URL")
             .ok()
@@ -883,7 +885,12 @@ mod tests {
             let s = s.lock().unwrap();
             assert!(s.invite.is_empty());
             assert_eq!(s.route, if relay { "TURN" } else { "P2P" });
-            eprintln!("Media backend: {}", s.hardware);
+            if relay {
+                assert!(matches!(s.path_detail, "UDP" | "TCP"));
+            } else {
+                assert!(matches!(s.path_detail, "IPv4" | "IPv6"));
+            }
+            eprintln!("Media backend: {}, path: {}", s.hardware, s.path_detail);
         }
         Ok(())
     }

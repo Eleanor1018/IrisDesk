@@ -171,6 +171,7 @@ pub struct Status {
     pub peer: String,
     pub message: String,
     pub route: String,
+    pub path_detail: &'static str,
     pub fps: u32,
     pub rtt: i32,
     pub width: i32,

@@ -49,7 +49,8 @@ def main():
                 print(f"{i} timeout", flush=True)
                 continue
             # Never forward signaling logs, raw exceptions, credentials or device IDs.
-            result = re.search(rb"^MEASURE (TURN|P2P) (TURN|P2P) (\d+)$", child.stdout, re.M)
+            path = rb"(TURN/(?:UDP|TCP|TLS)?|P2P/IPv[46])"
+            result = re.search(rb"^MEASURE " + path + b" " + path + rb" (\d+)$", child.stdout, re.M)
             if child.returncode or not result:
                 print(f"{i} failed", flush=True)
                 continue

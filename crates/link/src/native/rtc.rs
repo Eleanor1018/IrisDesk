@@ -67,6 +67,7 @@ pub enum Event {
         remote: String,
         relay: bool,
         secure: bool,
+        path_detail: &'static str,
         rtt: i32,
         backend: String,
     },
@@ -87,6 +88,19 @@ unsafe fn borrow<'a>(p: *const u8, n: usize) -> &'a [u8] {
         &[]
     } else {
         std::slice::from_raw_parts(p, n)
+    }
+}
+
+// native/rtc.cpp emits only a coarse path tag, never a peer address.
+// Unknown (including older native libraries) and remote-only relays stay blank.
+fn path_detail(relay: bool, flags: i32) -> &'static str {
+    match (relay, flags) {
+        (false, 3) => "IPv4",
+        (false, 5) => "IPv6",
+        (true, 7) => "UDP",
+        (true, 9) => "TCP",
+        (true, 11) => "TLS",
+        _ => "",
     }
 }
 
@@ -123,7 +137,8 @@ unsafe extern "C" fn notify(
             3 => Event::Stats {
                 remote: remote.into(),
                 relay: code == 1,
-                secure: h != 0,
+                secure: h & 1 != 0,
+                path_detail: path_detail(code == 1, h),
                 rtt: w,
                 backend: String::from_utf8_lossy(bytes).into_owned(),
             },
@@ -323,6 +338,25 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn path_requires_a_matching_selected_pair() {
+        for (flags, relay, detail) in [
+            (3, false, "IPv4"),
+            (5, false, "IPv6"),
+            (7, true, "UDP"),
+            (9, true, "TCP"),
+            (11, true, "TLS"),
+        ] {
+            assert_eq!(path_detail(relay, flags), detail);
+            assert_eq!(path_detail(!relay, flags), "");
+            assert_eq!(path_detail(relay, flags & !1), "");
+        }
+        for flags in [0, 1, 13] {
+            assert_eq!(path_detail(true, flags), "");
+            assert_eq!(path_detail(false, flags), "");
+        }
+    }
+
     #[test]
     fn reset_video_rejects_missing_peer() {
         let peer = Peer::new("", false, false, true, false).unwrap();

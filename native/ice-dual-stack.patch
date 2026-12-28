@@ -1,0 +1,78 @@
+diff --git a/thirdparty/libnice/patches/iris_dual_stack.patch b/thirdparty/libnice/patches/iris_dual_stack.patch
+new file mode 100644
+index 0000000..db7f6ce
+--- /dev/null
++++ b/thirdparty/libnice/patches/iris_dual_stack.patch
+@@ -0,0 +1,55 @@
++--- a/agent/conncheck.c
+++++ b/agent/conncheck.c
++@@ -797,9 +797,13 @@
++ }
++
+++static gboolean priv_is_ordinary_exit_slot (const CandidateCheckPair *p);
+++
++ static gboolean
++-priv_is_udp_host_pair (const CandidateCheckPair *pair)
++-{
++-  return pair->local->type == NICE_CANDIDATE_TYPE_HOST &&
++-      pair->remote->type == NICE_CANDIDATE_TYPE_HOST &&
+++priv_is_direct_udp_slot (const CandidateCheckPair *pair)
+++{
+++  return priv_is_ordinary_exit_slot (pair) &&
+++      pair->local->type == NICE_CANDIDATE_TYPE_HOST &&
+++      (pair->remote->type == NICE_CANDIDATE_TYPE_HOST ||
+++       pair->remote->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE) &&
++       pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++       pair->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++@@ -808,6 +812,7 @@
++ }
++
++-/* Use only the second ordinary host check. Never unfreeze extra pairs,
++- * override a reconnect hint or consume a triggered check's pacing slot. */
+++/* Keep the highest-priority first check. A second family may trickle
+++ * in later: let it use one ordinary slot as soon as it is waiting.
+++ * Never unfreeze a pair or displace a reconnect hint or nomination. */
++ static CandidateCheckPair *
++ priv_interleave_host_checks (NiceAgent *agent, NiceStream *stream,
++@@ -819,5 +824,7 @@
++   if (!component || component->host_checks_interleaved ||
++       component->selected_pair.local || agent->reliable || agent->force_relay ||
++-      agent->direct_peer_ip || !priv_is_udp_host_pair (pair))
+++      agent->compatibility != NICE_COMPATIBILITY_RFC5245 ||
+++      agent->direct_peer_ip || agent->proxy_type != NICE_PROXY_TYPE_NONE ||
+++      !priv_is_direct_udp_slot (pair))
++     return pair;
++
++@@ -830,6 +837,5 @@
++     for (item = stream->conncheck_list; item; item = item->next) {
++       CandidateCheckPair *other = item->data;
++-      if (other->state == NICE_CHECK_WAITING &&
++-          other->component_id == component->id && priv_is_udp_host_pair (other) &&
+++      if (other->component_id == component->id && priv_is_direct_udp_slot (other) &&
++           nice_address_ip_version (&other->local->addr) != family) {
++         pair = other;
++@@ -838,5 +844,6 @@
++     }
++   }
++-  component->host_checks_interleaved = TRUE;
+++  component->host_checks_interleaved =
+++      component->first_host_family != nice_address_ip_version (&pair->local->addr);
++   return pair;
++ }
+diff --git a/thirdparty/libnice/xmake.lua b/thirdparty/libnice/xmake.lua
+index 2fecde4..42ec80e 100644
+--- a/thirdparty/libnice/xmake.lua
++++ b/thirdparty/libnice/xmake.lua
+@@ -81,6 +81,12 @@ package("libnice")
+     add_configs("direct_peer", {description = "Pinned LAN peer address boundary", default = true, type = "boolean", readonly = true})
+     add_configs("udp_punch_revision", {description = "MiniRTC bounded UDP punch backend", default = "1", type = "string", readonly = true})
+     add_configs("turn_close_receive", {description = "Receive TURN replies while closing streams", default = true, type = "boolean", readonly = true})
++    if is_plat("windows", "linux", "macosx") then
++        add_patches("0.1.24", path.join(os.scriptdir(), "patches", "iris_dual_stack.patch"),
++            "734d11156443666bead264530bbd15dae772d0fee820aeaeadcf31fd00e66916")
++        add_configs("iris_dual_stack", {description = "Interleave late IPv4 and IPv6 checks",
++            default = "734d11156443", type = "string", readonly = true})
++    end
+     -- Include the extension in the package identity to invalidate old binaries.
+     add_configs("relay_upgrade", {description = "MiniRTC negotiated relay upgrade extension", default = true, type = "boolean", readonly = true})
+     add_configs("multi_stun", {description = "Same-socket multi-endpoint STUN discovery", default = true, type = "boolean", readonly = true})

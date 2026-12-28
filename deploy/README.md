@@ -52,7 +52,35 @@ sudo ./deploy/install.sh "$PUBLIC_IP" "$LOCAL_IP" ./iris-artifacts
 
 私密入口保存在服务器 `/etc/irisdesk/endpoint`，由 root 持有，权限为 0600。授权管理员可以在私密终端执行 `sudo cat /etc/irisdesk/endpoint`，将完整地址保存到客户端。地址格式为 `wss://公网IPv4/iris-<64位随机小写十六进制>`。在线目录在同一路径后追加 `/iris/presence`。代理会将它们分别重写到 `/` 和 `/iris/presence`。
 
+### 可选的第二个 STUN 与双栈入口
+
+默认使用单一 IPv4 服务。下列两个选项可独立使用。脚本不会修改网卡、路由或安全组。
+
+- `--stun2 IPV4[:PORT]` 仅用于安装。填写另一台受信、已授权的公网 STUN 服务，默认端口为 UDP 3478。客户端会向它发送 Binding 请求，服务方能看到客户端的出口地址和端口。它不参与 TURN。MiniRTC 的 IPv4 映射分析需要同一套接字从不同公网 IPv4 获得样本，同一 IP 的另一端口或 IPv6 地址无法满足此条件。多样本也无法保证打洞成功。
+- `--ipv6 GLOBAL_IPV6` 须同时用于签发和安装。主机需安装 iproute2，所有接口合计只能有一个静态全球单播 IPv6 地址，并有可用的默认路由和双栈入站规则。Certbot 双栈验证和续期期间临时在所有接口监听 TCP 80，为两个 IP 申请同一张证书。Caddy 和 coturn 只绑定指定的 IPv4 和 IPv6。保持访问控制，勿在未经授权的网卡上启用。
+
+全新主机同时启用两个选项时，可用下列命令替换前面的签发和安装步骤。预先将 `GLOBAL_IPV6` 与 `SECOND_STUN` 设为自己的地址。
+
+```sh
+sudo ./deploy/issue.sh "$PUBLIC_IP" "$LOCAL_IP" ./iris-artifacts --accept-lets-encrypt-tos --ipv6 "$GLOBAL_IPV6"
+sudo ./deploy/install.sh "$PUBLIC_IP" "$LOCAL_IP" ./iris-artifacts --ipv6 "$GLOBAL_IPV6" --stun2 "$SECOND_STUN"
+```
+
+IPv4 私密入口保留原格式。双栈安装另存 `/etc/irisdesk/endpoint-v6`，使用带方括号的 IPv6 和同一条私密路径。已配对设备可以沿用原入口，信令经 IPv4 时也能协商 IPv6 媒体。切换入口会改变客户端保存的服务器标识。安装器仅为双栈网关和中继追加 [IPv6 套接字权限](ipv6.conf)。私有中继按[双栈配置](turnserver-ipv6.conf.in)为未指定地址族的分配沿用客户端连接的地址族，此行为与 RFC 默认分配 IPv4 有差异。两端若完全没有共同可用的地址族，此设置不提供跨族转换。
+
+本机端口保护只覆盖配置的中继地址。部署预检会拒绝额外的全球单播地址、临时地址和动态租约。它不会持续监控网卡。增添网卡、地址或启用自动地址分配前先停止中继，重新执行 `python3 -I deploy/configure.py preflight "$PUBLIC_IP" "$LOCAL_IP" --ipv6 "$GLOBAL_IPV6"`，仅在通过后恢复服务。
+
+coturn 为每个分配预留带宽。本机回环实测，四端各并行申请两种地址族和两种传输，原每分配 3,000,000 B/s 的设置仅接受 12 个分配。双栈部署调整为 2,250,000 B/s（18 Mbps），16 个均成功，第 17 个返回 486。总额仍为 36,000,000 B/s，单用户和全局数量配额仍为 8 和 32。该测试验证分配容量，实际吞吐还取决于线路及已有分配。
+
+已有 IPv4 部署仅增加第二个 STUN 时，在本机生成一行无密钥的 [CrossDesk 环境变量](https://github.com/kunkundi/crossdesk-server/blob/v1.1.54/src/admin/runtime_settings.cpp)。先备份 `/etc/irisdesk/crossdesk.env` 并确认数据库没有覆盖 `ice_servers`，在维护窗口仅添加或替换对应一行，保留权限和凭据，重启 `iris-signal`。此操作会中断信令。回滚时恢复原文件并再次重启信令。原有定制 ICE 列表需手动合并。
+
+```sh
+python3 -I deploy/configure.py print-ice "$PUBLIC_IP" "$LOCAL_IP" --stun2 "$SECOND_STUN"
+```
+
 ## 验收和维护
+
+仓库内可执行 `python3 -B deploy/test_configure.py`，离线检查配置、安全限制及 IPv4 兼容性。部署后在服务器运行以下检查。
 
 ```sh
 sudo /opt/irisdesk/acme/bin/python -BI /opt/irisdesk/bin/check.py
@@ -66,7 +94,7 @@ sudo /opt/irisdesk/acme/bin/certbot renew --dry-run --no-random-sleep-on-renew \
 
 第一个脚本连接本机网卡，同时校验公网 IP 证书、拒绝未授权路径，执行一次临时信令登录、两个临时设备的互认和消息转发，并检查 STUN 与匿名 TURN 拒绝。第二个脚本签发两组仅 60 秒的测试凭据，检查 UDP 和 TCP 分配、双向数据包及本机未分配端口拒绝。检查脚本不会打印 URL、签名或临时口令。
 
-这些测试不经过云侧入站规则。还需从外网的两个受信客户端验证连接、首帧确认、关闭重连及强制 TURN。若服务器内检查正常而外部失败，优先核对公网映射、云安全组和客户端网络出口。不要关闭 TLS 验证。
+双栈部署逐一检查两种地址族。这些测试不经过云侧入站规则，也不会联系第二个 STUN。还需从外网的两个受信客户端验证连接、首帧确认、关闭重连及强制 TURN。若服务器内检查正常而外部失败，优先核对公网映射、云安全组和客户端网络出口。不要关闭 TLS 验证。
 
 [续期定时器](systemd/iris-renew.timer)只在实际换证成功时通过部署钩子重启网关，现有连接会断开。通过 `sudo openssl x509 -noout -enddate -in /etc/irisdesk/acme/live/irisdesk/cert.pem` 检查到期时间。若到期前两天仍未更新，立即检查 `iris-renew.service` 和 HTTP-01 可达性。ACME 日志仅供管理员本机查阅。私有 CA 签发的内部证书有效期约十年，应在到期前同步更新信令证书和网关信任文件。
 
@@ -90,4 +118,4 @@ sudo systemctl enable --now iris-socket@signal.socket iris-socket@presence.socke
 sudo systemctl enable --now iris-edge.service iris-renew.timer
 ```
 
-重新运行两项验收。若接入地址泄露，先停网关，使用系统随机数在服务器生成新的 32 字节十六进制路径，同时替换 `/etc/irisdesk/endpoint` 与 `/etc/irisdesk/Caddyfile` 中的旧值，保持 0600 权限，再重启网关并逐台更新设备。若 TURN 共享密钥也泄露，需要同步轮换 `crossdesk.env` 和 `turnserver.conf` 中的共享值，重启信令与 TURN 服务。
+重新运行两项验收。若接入地址泄露，先停网关，使用系统随机数在服务器生成新的 32 字节十六进制路径，同时替换 `/etc/irisdesk/endpoint`、`/etc/irisdesk/endpoint-v6`（如有）与 `/etc/irisdesk/Caddyfile` 中的旧值，保持 0600 权限，再重启网关并逐台更新设备。若 TURN 共享密钥也泄露，需要同步轮换 `crossdesk.env` 和 `turnserver.conf` 中的共享值，重启信令与 TURN 服务。
