@@ -1,5 +1,6 @@
 use super::{Frame, Latest};
 use crossbeam_channel::{bounded, Receiver, Select, Sender};
+use iris_protocol::Lane;
 use iris_wan::Login;
 use std::{
     ffi::{c_char, c_void, CString},
@@ -39,7 +40,7 @@ extern "C" {
         offer: i32,
     ) -> i32;
     fn iris_signal(p: Handle, msg: *const u8, n: usize) -> i32;
-    fn iris_send(p: Handle, id: *const u8, n: usize, msg: *const u8, len: usize, fast: i32) -> i32;
+    fn iris_send(p: Handle, id: *const u8, n: usize, msg: *const u8, len: usize, lane: i32) -> i32;
     fn iris_reset_video(p: Handle, id: *const u8, n: usize) -> i32;
     fn iris_frame(
         p: Handle,
@@ -61,13 +62,14 @@ pub enum Event {
     Outbound(Vec<u8>),
     Data {
         remote: String,
-        fast: bool,
+        lane: Lane,
         bytes: Vec<u8>,
     },
     Stats {
         remote: String,
         relay: bool,
         secure: bool,
+        file_stream: bool,
         path_detail: &'static str,
         rtt: i32,
         backend: String,
@@ -132,14 +134,20 @@ unsafe extern "C" fn notify(
             }
             2 => Event::Data {
                 remote: remote.into(),
-                fast: code != 0,
+                lane: match code {
+                    0 => Lane::Control,
+                    1 => Lane::Motion,
+                    2 => Lane::File,
+                    _ => return None,
+                },
                 bytes: bytes.into(),
             },
             3 => Event::Stats {
                 remote: remote.into(),
                 relay: code == 1,
                 secure: h & 1 != 0,
-                path_detail: path_detail(code == 1, h),
+                file_stream: h & 0x10 != 0,
+                path_detail: path_detail(code == 1, h & 0xf),
                 rtt: w,
                 backend: String::from_utf8_lossy(bytes).into_owned(),
             },
@@ -312,7 +320,7 @@ impl Peer {
     pub fn text_quality(&self, id: &str) -> Result<(), String> {
         check(unsafe { iris_minimums(self.raw(), id.as_ptr(), id.len()) })
     }
-    pub fn send(&self, id: &str, msg: &[u8], fast: bool) -> Result<bool, String> {
+    pub fn send(&self, id: &str, msg: &[u8], lane: Lane) -> Result<bool, String> {
         let rc = unsafe {
             iris_send(
                 self.raw(),
@@ -320,7 +328,7 @@ impl Peer {
                 id.len(),
                 msg.as_ptr(),
                 msg.len(),
-                fast.into(),
+                lane as i32,
             )
         };
         if rc == -3 {

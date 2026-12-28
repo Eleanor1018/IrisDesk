@@ -50,6 +50,8 @@ pub enum Message {
         // Negotiated per transport. Older/mobile peers never see new messages.
         #[serde(default)]
         desktop_tools: bool,
+        #[serde(default)]
+        file_stream: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce: Option<[u8; 32]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +67,8 @@ pub enum Message {
         // Negotiated per transport. Older/mobile peers never see new messages.
         #[serde(default)]
         desktop_tools: bool,
+        #[serde(default)]
+        file_stream: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<Proof>,
     },
@@ -112,6 +116,7 @@ impl Message {
             report_end: false,
             nonce: None,
             desktop_tools: false,
+            file_stream: false,
             proof: None,
         }
     }
@@ -130,17 +135,69 @@ impl Message {
             screen,
             report_size: true,
             desktop_tools: false,
+            file_stream: false,
             proof: None,
         }
     }
 }
 
+/// The discriminants are part of both the packet authentication domain
+/// and the MiniRTC bridge. Existing control and motion bytes stay unchanged.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lane {
+    Control = 0,
+    Motion = 1,
+    File = 2,
+}
+
+#[derive(Default)]
+struct FileStream {
+    supported: bool,
+    offered: bool,
+    active: bool,
+    pending: Option<Vec<u8>>,
+}
+
+impl FileStream {
+    fn observe(&mut self, msg: &Message) {
+        match msg {
+            Message::Request {
+                desktop_tools,
+                file_stream,
+                ..
+            } => {
+                self.offered = *desktop_tools && *file_stream;
+            }
+            Message::Grant {
+                desktop_tools,
+                file_stream,
+                ..
+            } => {
+                self.active = self.supported && self.offered && *desktop_tools && *file_stream;
+            }
+            _ => {}
+        }
+    }
+
+    fn lane(&self, msg: &Message) -> Lane {
+        match msg {
+            Message::Input(_, Action::Move(..)) | Message::Audio(..) => Lane::Motion,
+            // Only data moves. Offers, acceptance, acknowledgements and
+            // cancellation stay on control. Finish already waits for all ACKs.
+            Message::File(Transfer::Data { .. }) if self.active => Lane::File,
+            _ => Lane::Control,
+        }
+    }
+}
+
 pub struct Wire {
+    files: FileStream,
     identity: identity::Identity,
     host: bool,
     key: [u8; 32],
-    tx: [u64; 2],
-    rx: [u64; 2],
+    tx: [u64; 3],
+    rx: [u64; 3],
     reliable: VecDeque<Vec<u8>>,
     motion: Option<Vec<u8>>,
 }
@@ -152,8 +209,9 @@ impl Wire {
             identity: Default::default(),
             host,
             key,
-            tx: [0; 2],
-            rx: [0; 2],
+            files: FileStream::default(),
+            tx: [0; 3],
+            rx: [0; 3],
             reliable: VecDeque::new(),
             motion: None,
         }
@@ -166,34 +224,60 @@ impl Wire {
         let bytes = B64.decode(key).map_err(|_| INVALID)?;
         Ok((code, bytes.try_into().map_err(|_| INVALID)?))
     }
-    fn mac(&self, host: bool, fast: bool, body: &[u8]) -> Hmac<Sha256> {
+    fn mac(&self, host: bool, lane: Lane, body: &[u8]) -> Hmac<Sha256> {
         let mut h = Hmac::new_from_slice(&self.key).expect("32 byte key");
         h.update(b"IrisDesk/1");
-        h.update(&[host as u8, fast as u8]);
+        h.update(&[host as u8, lane as u8]);
         h.update(body);
         h
     }
     pub fn congested(&self) -> bool {
         self.reliable.len() >= 8
     }
+    pub fn enable_file_stream(&mut self) {
+        self.files.supported = true;
+    }
+    pub fn file_ready(&self) -> bool {
+        self.reliable.is_empty() && self.files.pending.is_none()
+    }
     pub fn enqueue(&mut self, mut message: Message) -> Result<(), String> {
-        let fast = matches!(
-            message,
-            Message::Input(_, Action::Move(..)) | Message::Audio(..)
-        );
+        match &mut message {
+            Message::Request {
+                desktop_tools,
+                file_stream,
+                ..
+            } => {
+                *file_stream = self.files.supported && *desktop_tools;
+            }
+            Message::Grant {
+                desktop_tools,
+                file_stream,
+                ..
+            } => {
+                *file_stream = self.files.supported && self.files.offered && *desktop_tools;
+            }
+            _ => {}
+        }
+        let lane = self.files.lane(&message);
+        if lane == Lane::File && self.files.pending.is_some() {
+            return Err("文件通道繁忙".into());
+        }
         if self.reliable.len() >= 256 {
             return Err("控制通道阻塞，已停止会话".into());
         }
         self.sign_handshake(&mut message)?;
-        let i = fast as usize;
+        let i = lane as usize;
         self.tx[i] += 1;
         let mut packet = self.tx[i].to_be_bytes().to_vec();
         serde_json::to_writer(&mut packet, &message).map_err(|_| INVALID)?;
         if packet.len() > 8 + MAX_JSON {
             return Err("消息过长".into());
         }
-        packet.extend_from_slice(&self.mac(self.host, fast, &packet).finalize().into_bytes());
-        if fast {
+        packet.extend_from_slice(&self.mac(self.host, lane, &packet).finalize().into_bytes());
+        self.files.observe(&message);
+        if lane == Lane::File {
+            self.files.pending = Some(packet)
+        } else if lane == Lane::Motion {
             self.motion = Some(packet)
         } else {
             if matches!(
@@ -210,48 +294,53 @@ impl Wire {
         // WouldBlock accepts no bytes, so unsent sequence numbers can be reclaimed.
         self.tx[0] -= self.reliable.len() as u64;
         self.reliable.clear();
+        if self.files.pending.take().is_some() {
+            self.tx[Lane::File as usize] -= 1;
+        }
         self.motion = None;
     }
     pub fn flush(
         &mut self,
-        mut send: impl FnMut(&[u8], bool) -> Result<bool, String>,
+        mut send: impl FnMut(&[u8], Lane) -> Result<bool, String>,
     ) -> Result<(), String> {
         while let Some(msg) = self.reliable.front() {
-            if !send(msg, false)? {
+            if !send(msg, Lane::Control)? {
                 return Ok(());
             }
             self.reliable.pop_front();
         }
         if let Some(msg) = self.motion.take() {
-            send(&msg, true)?;
+            send(&msg, Lane::Motion)?;
+        }
+        if let Some(msg) = &self.files.pending {
+            if send(msg, Lane::File)? {
+                self.files.pending = None;
+            }
         }
         Ok(())
     }
-    pub fn read(&mut self, packet: &[u8], fast: bool) -> Result<Option<Message>, String> {
+    pub fn read(&mut self, packet: &[u8], lane: Lane) -> Result<Option<Message>, String> {
         if !(41..=MAX_PACKET).contains(&packet.len()) {
             return Err(INVALID.into());
         }
         let (body, tag) = packet.split_at(packet.len() - 32);
-        self.mac(!self.host, fast, body)
+        self.mac(!self.host, lane, body)
             .verify_slice(tag)
             .map_err(|_| INVALID)?;
         let seq = u64::from_be_bytes(body[..8].try_into().unwrap());
-        let index = fast as usize;
+        let index = lane as usize;
         if seq <= self.rx[index] {
             return Ok(None);
         }
-        if !fast && seq != self.rx[index] + 1 {
+        if lane != Lane::Motion && seq != self.rx[index] + 1 {
             return Err(INVALID.into());
         }
         let msg = serde_json::from_slice(&body[8..]).map_err(|_| INVALID)?;
-        if matches!(
-            msg,
-            Message::Input(_, Action::Move(..)) | Message::Audio(..)
-        ) != fast
-        {
+        if self.files.lane(&msg) != lane {
             return Err(INVALID.into());
         }
         self.verify_handshake(&msg)?;
+        self.files.observe(&msg);
         self.rx[index] = seq;
         Ok(Some(msg))
     }
@@ -259,6 +348,115 @@ impl Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn negotiate(host_support: bool, viewer_support: bool, tools: bool) -> (Wire, Wire) {
+        let mut host = Wire::new(true, [7; 32]);
+        let mut viewer = Wire::new(false, [7; 32]);
+        if host_support {
+            host.enable_file_stream();
+        }
+        if viewer_support {
+            viewer.enable_file_stream();
+        }
+        let mut request = Message::request(false, false, 123);
+        let mut grant = Message::grant(true, false, 42);
+        if let Message::Request { desktop_tools, .. } = &mut request {
+            *desktop_tools = tools;
+        }
+        viewer.enqueue(request).unwrap();
+        deliver(&mut viewer, &mut host, Lane::Control);
+        if let Message::Grant { desktop_tools, .. } = &mut grant {
+            *desktop_tools = tools;
+        }
+        host.enqueue(grant).unwrap();
+        deliver(&mut host, &mut viewer, Lane::Control);
+        (host, viewer)
+    }
+
+    fn deliver(sender: &mut Wire, receiver: &mut Wire, expected: Lane) {
+        let mut count = 0;
+        sender
+            .flush(|bytes, lane| {
+                assert_eq!(lane, expected);
+                assert!(receiver.read(bytes, lane)?.is_some());
+                count += 1;
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    fn data() -> Message {
+        Message::File(Transfer::Data {
+            id: 12,
+            offset: 0,
+            chunk: transfer::Chunk::encode(&[1; 128]),
+        })
+    }
+
+    #[test]
+    fn file_data_requires_mutual_opt_in_on_each_transport() {
+        for (h, v, tools, expected) in [
+            (true, true, true, Lane::File),
+            (false, true, true, Lane::Control),
+            (true, false, true, Lane::Control),
+            (true, true, false, Lane::Control),
+        ] {
+            let (mut host, mut viewer) = negotiate(h, v, tools);
+            host.enqueue(data()).unwrap();
+            deliver(&mut host, &mut viewer, expected);
+            viewer.enqueue(data()).unwrap();
+            deliver(&mut viewer, &mut host, expected);
+            viewer
+                .enqueue(Message::File(Transfer::Ack {
+                    id: 12,
+                    through: 128,
+                }))
+                .unwrap();
+            deliver(&mut viewer, &mut host, Lane::Control);
+        }
+    }
+
+    #[test]
+    fn blocked_bulk_does_not_block_input_or_share_its_sequence() {
+        let (mut host, mut viewer) = negotiate(true, true, true);
+        viewer.enqueue(data()).unwrap();
+        viewer
+            .flush(|_, lane| {
+                assert_eq!(lane, Lane::File);
+                Ok(false)
+            })
+            .unwrap();
+        assert!(!viewer.file_ready());
+        assert!(viewer.enqueue(data()).is_err());
+        viewer
+            .enqueue(Message::Input(42, Action::Key(4, false)))
+            .unwrap();
+        let mut keys = 0;
+        viewer
+            .flush(|packet, lane| {
+                if lane == Lane::File {
+                    return Ok(false);
+                }
+                assert_eq!(
+                    host.read(packet, lane)?,
+                    Some(Message::Input(42, Action::Key(4, false)))
+                );
+                keys += 1;
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(keys, 1);
+        let bytes = viewer.files.pending.as_ref().unwrap().clone();
+        assert!(host.read(&bytes, Lane::Control).is_err());
+        deliver(&mut viewer, &mut host, Lane::File);
+        assert!(viewer.file_ready());
+        assert_eq!(host.read(&bytes, Lane::File).unwrap(), None);
+        viewer.enqueue(data()).unwrap();
+        viewer.cancel();
+        viewer.enqueue(Message::Bye).unwrap();
+        deliver(&mut viewer, &mut host, Lane::Control);
+    }
 
     #[test]
     fn clipboard_checks_the_encoded_packet_before_enqueue() {
@@ -327,16 +525,16 @@ mod tests {
         a.enqueue(Message::Audio(1, "recent".into())).unwrap();
         a.enqueue(Message::Alive).unwrap();
         let mut received = Vec::new();
-        a.flush(|packet, fast| {
-            received.push((b.read(packet, fast)?.unwrap(), fast));
+        a.flush(|packet, lane| {
+            received.push((b.read(packet, lane)?.unwrap(), lane));
             Ok(true)
         })
         .unwrap();
         assert_eq!(
             received,
             [
-                (Message::Alive, false),
-                (Message::Audio(1, "recent".into()), true)
+                (Message::Alive, Lane::Control),
+                (Message::Audio(1, "recent".into()), Lane::Motion)
             ]
         );
     }
@@ -347,13 +545,13 @@ mod tests {
         let mut b = Wire::new(false, [2; 32]);
         a.enqueue(Message::Alive).unwrap();
         let mut p = a.reliable[0].clone();
-        assert!(a.read(&p, false).is_err());
-        assert!(b.read(&p, true).is_err());
-        assert!(Wire::new(false, [3; 32]).read(&p, false).is_err());
-        assert_eq!(b.read(&p, false).unwrap(), Some(Message::Alive));
-        assert_eq!(b.read(&p, false).unwrap(), None);
+        assert!(a.read(&p, Lane::Control).is_err());
+        assert!(b.read(&p, Lane::Motion).is_err());
+        assert!(Wire::new(false, [3; 32]).read(&p, Lane::Control).is_err());
+        assert_eq!(b.read(&p, Lane::Control).unwrap(), Some(Message::Alive));
+        assert_eq!(b.read(&p, Lane::Control).unwrap(), None);
         p[8] ^= 1;
-        assert!(b.read(&p, false).is_err());
+        assert!(b.read(&p, Lane::Control).is_err());
     }
     #[test]
     fn stop_discards_unsent_keys_and_movement() {
@@ -365,8 +563,8 @@ mod tests {
         a.cancel();
         a.enqueue(Message::Bye).unwrap();
         let mut messages = vec![];
-        a.flush(|packet, fast| {
-            messages.push(b.read(packet, fast)?);
+        a.flush(|packet, lane| {
+            messages.push(b.read(packet, lane)?);
             Ok(true)
         })
         .unwrap();

@@ -40,8 +40,10 @@ void data(const char *bytes, size_t size, const char *id, size_t len,
   if (!stream)
     return;
   const std::string_view name(stream, n);
-  if (name == "control" || name == "cursor")
-    peer(p).emit(2, name == "cursor", id, len, bytes, size);
+  if (name == "control" || name == "cursor" || name == "file") {
+    const int lane = name == "file" ? 2 : (name == "cursor" ? 1 : 0);
+    peer(p).emit(2, lane, id, len, bytes, size);
+  }
 }
 // Stats callback h: bit 0 is SRTP. Only attach a route to an authenticated
 // sample so older clients treating h as a bool cannot mistake it for SRTP.
@@ -78,7 +80,9 @@ void stats(const char *, size_t, MiniRtcTraversalMode mode,
       s->video_encoder[0] ? s->video_encoder : s->video_decoder;
   peer(p).emit(3, mode, id, n, backend, strnlen(backend, 128),
                static_cast<int>(std::clamp(s->rtt_ms, -1.0, 60000.0)),
-               media_path(mode, *s));
+               // Older libraries expose only control and cursor. Advertise
+               // the file stream only after the secure-ready callback.
+               media_path(mode, *s) | (s->srtp_active ? 0x10 : 0));
 }
 } // namespace
 
@@ -130,6 +134,7 @@ Peer *iris_create(void *user, decltype(Peer::notify) notify,
       MiniRtcCreatePeerWithVideoCodec(&c, nullptr, MiniRtcVideoCodecH264Only);
   if (!p->rtc || MiniRtcAddVideoStream(p->rtc, "desktop") ||
       MiniRtcAddDataStream(p->rtc, "control", true) ||
+      MiniRtcAddDataStream(p->rtc, "file", true) ||
       MiniRtcAddDataStream(p->rtc, "cursor", false)) {
     delete p;
     return nullptr;
@@ -192,10 +197,13 @@ int iris_frame(Peer *p, const char *id, size_t n, const char *bytes,
   return MiniRtcSendVideoFrameToPeer(p->rtc, &f, "desktop", id, n);
 }
 int iris_send(Peer *p, const char *id, size_t n, const char *msg, size_t size,
-              int fast) {
-  if (fast)
+              int lane) {
+  if (lane == 1)
     return MiniRtcSendDataFrameToPeer(p->rtc, msg, size, "cursor", id, n);
-  return MiniRtcSendReliableDataFrameToPeer(p->rtc, msg, size, "control", id,
-                                            n);
+  if (lane != 0 && lane != 2)
+    return -1;
+  // MiniRTC paces the reliable "file" KCP stream independently of control.
+  const char *stream = lane == 2 ? "file" : "control";
+  return MiniRtcSendReliableDataFrameToPeer(p->rtc, msg, size, stream, id, n);
 }
 }
