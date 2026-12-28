@@ -6,6 +6,7 @@ use std::{
 };
 mod first_share;
 mod detail;
+mod latency;
 
 fn wait(
     name: &str,
@@ -92,10 +93,13 @@ fn main() -> Result<(), String> {
         println!("DETAIL host hardware preference={hw}");
     }
     detail::ENABLED.store(text_test, SeqCst);
+    let latency_mode = std::env::var("IRIS_FIXTURE_LATENCY").unwrap_or_default();
+    let measuring = benchmark.is_none() && !latency_mode.is_empty();
+    latency::ENABLED.store(measuring, SeqCst);
     calls::dial_peer(
         viewer.clone(),
         hid.clone(),
-        Quality::Text,
+        if measuring { Quality::Smooth } else { Quality::Text },
         true,
         force,
         false,
@@ -148,6 +152,13 @@ fn main() -> Result<(), String> {
         if benchmark.is_some() {
             println!("MEASURE {}/{} {}/{} {}", h.route, h.path_detail, v.route, v.path_detail,
                      v.timing.connect_ms);
+            break;
+        }
+        if measuring {
+            assert_eq!((h.path_detail, v.path_detail), ("TCP", "TCP"));
+            latency::run(latency_mode == "slow");
+            assert_eq!(STARTS.load(SeqCst), 1);
+            assert_eq!(PRESENTED.load(SeqCst), 1);
             break;
         }
         if round == 1 {

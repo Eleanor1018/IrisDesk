@@ -25,6 +25,27 @@ cargo fetch --locked --manifest-path server/Cargo.toml
 python3 tests/paired-turn/verify.py
 ```
 
+## 点击到解码画面的延迟
+
+```sh
+python3 -B tests/paired-turn/verify.py --interaction-latency
+python3 -B tests/paired-turn/verify.py --interaction-latency --slow-turn
+```
+
+两端使用流畅模式并强制 TURN/TCP。测试源以 60 Hz 节奏生成 960 × 540 的移动画面。首帧和控制权限确认后，主控向窗口事件队列发送合成点击，被控输入替身收到按下事件后，在后续采集帧绘制互补亮度条码。条码包含点击序号、采集帧序号和校验字节。主控在 `View::tick` 收到匹配的真实解码像素才算完成。每次只保留一个未完成的点击，4 秒内未匹配即失败。此场景单独运行，不触发断线。
+
+同一进程的单调时钟记录各阶段。预热 4 次，再测 40 次。`LATENCY` 分别输出各列的 p50 和 p95，单位为毫秒。
+
+| 字段 | 计时区间 |
+| --- | --- |
+| `input` | 主控点击入队到被控输入替身应用 |
+| `capture` | 应用到首次采集含该点击的画面 |
+| `skipped` | 首次采集到主控最先识别出的那一帧的采集时刻 |
+| `video` | 该帧采集完成到主控识别，包含编码、中继、解码和窗口取帧 |
+| `total` | 主控点击入队到匹配画面到达，按每次操作直接计时 |
+
+慢中继给两个下行方向各加入 290 毫秒延迟，检查 `input` 和 `video` 的中位数各至少达到 280 毫秒。各列独立排序，分位数不能直接相加。结果覆盖本机回环，不采集真实输入，不包含系统注入、真实应用绘制、屏幕采集及显示器刷新。
+
 ## 手机主控回环
 
 ```sh

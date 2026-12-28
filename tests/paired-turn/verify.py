@@ -68,6 +68,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     shutil.copy(HERE / "mock.rs", src)
     shutil.copy(HERE / "first_share.rs", src)
     shutil.copy(HERE / "detail.rs", src)
+    shutil.copy(HERE / "latency.rs", src)
     for name in ("refresh.rs", "service.rs", "tools.rs", "transfer.rs"):
         shutil.copy(app / name, src)
     wake = (app / "wake.rs").read_text().replace("#[tauri::command]", "")
@@ -161,8 +162,10 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
     def __init__(self, handover, replacement, slow_turn, stop, fail_allocation,
-                 first_share=False, text_size=None, software_host=False, scroll=False, ipv6_wss=False):
+                 first_share=False, text_size=None, software_host=False, scroll=False, ipv6_wss=False,
+                 interaction_latency=False):
         self.wss_host = "::1" if ipv6_wss else IP
+        self.interaction_latency = interaction_latency
         self.text_size = text_size
         self.scroll = scroll
         self.software_host = software_host
@@ -309,9 +312,15 @@ async def run_client(binary, repo, temp, ca, wss, network):
     env["IRIS_FIXTURE_SOFTWARE_HOST"] = "1" if network.software_host else "0"
     env["IRIS_FIXTURE_TEXT_SIZE"] = network.text_size or ""
     env["IRIS_FIXTURE_SCROLL"] = "1" if network.scroll else "0"
+    env["IRIS_FIXTURE_LATENCY"] = (
+        ("slow" if network.slow_turn else "normal") if network.interaction_latency else "")
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
+            if network.interaction_latency:
+                if await child.wait() != 0:
+                    raise RuntimeError("Interaction latency assertions failed")
+                return
             marker = temp / "cut-turn"
             while child.returncode is None and not marker.exists():
                 await asyncio.sleep(.01)
@@ -425,10 +434,15 @@ def main():
                         help="a second local IPv4 source to bind on new loopback upstream sockets")
     parser.add_argument("--slow-turn", action="store_true",
                         help="force both peers through TURN with 290 ms per downstream leg")
+    parser.add_argument("--interaction-latency", action="store_true",
+                        help="measure synthetic click to decoded pixels via TURN/TCP, optionally with --slow-turn")
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
     text_size = options.static_text or options.scroll_text
+    if options.interaction_latency and any((options.mobile, options.first_share, text_size,
+                                            options.fail_once, options.handover)):
+        parser.error("--interaction-latency requires a dedicated desktop session without interruption")
     if options.software_host and not options.static_text:
         parser.error("--software-host requires --static-text")
     if options.mobile:
@@ -466,12 +480,12 @@ def main():
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
         allocation = options.fail_once == "allocation"
-        build(repo, temp, target, options.fail_once, options.slow_turn or allocation or text_size or options.mobile,
-              mobile=options.mobile)
+        force_both = options.slow_turn or allocation or text_size or options.mobile or options.interaction_latency
+        build(repo, temp, target, options.fail_once, force_both, mobile=options.mobile)
         network = Network(options.handover, str(source) if source else None,
                           options.slow_turn, options.stop_offline, allocation, options.first_share,
                           text_size, options.software_host, scroll=bool(options.scroll_text),
-                          ipv6_wss=options.ipv6_wss)
+                          ipv6_wss=options.ipv6_wss, interaction_latency=options.interaction_latency)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():
@@ -480,7 +494,9 @@ def main():
             if not network.rejected:
                 raise RuntimeError("No initial TURN connections were rejected")
             print(f"PASS retried after {network.rejected} rejected TURN connections")
-    if options.first_share:
+    if options.interaction_latency:
+        print("PASS paired TURN click to decoded pixels")
+    elif options.first_share:
         print("PASS first share and confirmed directory redial")
     elif options.handover in ("directory", "jitter"):
         print("PASS paired TURN stream continuity")

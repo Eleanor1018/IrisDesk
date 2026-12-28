@@ -1,5 +1,5 @@
 //! Only the platform boundary is synthetic. No window, device, keychain or clipboard APIs.
-use crate::{calls::Hub, protocol::Action, Controller, Devices, Status};
+use crate::{calls::Hub, latency, protocol::Action, Controller, Devices, Status};
 use std::{
     any::Any,
     sync::{
@@ -146,6 +146,9 @@ impl Input {
         self.record(Action::Key(k, d))
     }
     pub fn button(&mut self, x: u16, y: u16, b: u8, d: bool) -> Result<(), String> {
+        if latency::ENABLED.load(SeqCst) {
+            latency::applied(x, y, b, d);
+        }
         self.record(Action::Button(x, y, b, d))
     }
     pub fn motion(&mut self, x: u16, y: u16) -> Result<(), String> {
@@ -274,7 +277,8 @@ pub mod native {
         pub fn portal_input(&self, _: Action, _: bool) -> Result<(), String> {
             panic!("paired fixture must not dispatch desktop input")
         }
-        pub fn start(_: bool, portal_control: Option<bool>) -> Result<Self, String> {
+        pub fn start(text: bool, portal_control: Option<bool>) -> Result<Self, String> {
+            assert!(!latency::ENABLED.load(SeqCst) || !text, "expected Smooth on host");
             assert!(portal_control.is_none());
             assert_eq!(CAPTURES.fetch_add(1, SeqCst), 0);
             STARTS.fetch_add(1, SeqCst);
@@ -293,7 +297,12 @@ pub mod native {
             if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
                 return crate::detail::capture(&self.1);
             }
-            let tick = (self.0.elapsed().as_millis() / 33) as u64;
+            let measuring = latency::ENABLED.load(SeqCst);
+            let tick = if measuring {
+                (self.0.elapsed().as_micros() * 60 / 1_000_000) as u64
+            } else {
+                (self.0.elapsed().as_millis() / 33) as u64
+            };
             if self.1.replace(Some(tick)) == Some(tick) {
                 return None;
             }
@@ -303,6 +312,9 @@ pub mod native {
             let x = (tick as usize * 9) % (w - 192);
             for line in pixels[..w * h].chunks_mut(w).skip(40).take(180) {
                 line[x..x + 192].fill(42);
+            }
+            if measuring {
+                latency::paint(&mut pixels[..w * h], w, h);
             }
             Some(Frame {
                 width: w as i32,
@@ -332,6 +344,9 @@ pub mod native {
     impl View {
         pub fn new(_: AppHandle, _: bool) -> Self {
             let (tx, events) = bounded(16);
+            if latency::ENABLED.load(SeqCst) {
+                assert!(latency::VIEW.set(tx.clone()).is_ok());
+            }
             Self {
                 events,
                 tx,
@@ -349,6 +364,9 @@ pub mod native {
             }
             if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
                 crate::detail::observe(&frame);
+            }
+            if latency::ENABLED.load(SeqCst) {
+                latency::observe(&frame);
             }
             if frame.width * 3 == frame.height * 4 {
                 SECOND.store(true, SeqCst);
