@@ -54,6 +54,8 @@ sudo ./deploy/install.sh "$PUBLIC_IP" "$LOCAL_IP" ./iris-artifacts
 
 ### 可选的第二个 STUN 与双栈入口
 
+已运行的 IPv4 实例可以[并行增加 IPv6 信令和 TURN](parallel6.md)，沿用原有信令和设备目录。以下双栈安装命令适用于全新部署。
+
 默认使用单一 IPv4 服务。下列两个选项可独立使用。脚本不会修改网卡、路由或安全组。
 
 - `--stun2 IPV4[:PORT]` 仅用于安装。填写另一台受信、已授权的公网 STUN 服务，默认端口为 UDP 3478。客户端会向它发送 Binding 请求，服务方能看到客户端的出口地址和端口。它不参与 TURN。MiniRTC 的 IPv4 映射分析需要同一套接字从不同公网 IPv4 获得样本，同一 IP 的另一端口或 IPv6 地址无法满足此条件。多样本也无法保证打洞成功。
