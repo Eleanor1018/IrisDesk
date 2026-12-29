@@ -51,6 +51,7 @@ def prepare(desktop=True):
     if desktop and sys.platform == "darwin":
         apply_patches("relay-idr.patch", "macos-relay-text.patch")
         apply_patches("macos-relay-probe.patch")
+        apply_patches("macos-h264-references.patch")
     else:
         apply_patches("relay-idr.patch")
     if not desktop:

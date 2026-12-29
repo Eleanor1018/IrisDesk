@@ -1,0 +1,20 @@
+--- a/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
++++ b/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
+@@ -415,4 +415,17 @@
+   CFRelease(maxFrameDelayCountRef);
+
++#if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 120000
++  // MiniRTC does not return VideoToolbox LTR acknowledgement tokens.
++  // Explicitly disable long-term references: low-latency H.264 can
++  // otherwise leave stale regions on OpenH264 even after a good decode.
++  if (@available(macOS 12.0, *)) {
++    if (low_latency && !hevc_) {
++      const OSStatus result = VTSessionSetProperty(
++          new_session, kVTCompressionPropertyKey_EnableLTR, kCFBooleanFalse);
++      if (result != noErr && result != kVTPropertyNotSupportedErr)
++        LOG_WARN("Could not disable H.264 long-term references: {}", result);
++    }
++  }
++#endif
+   bool temporal_layers = false;
+ #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 110300
