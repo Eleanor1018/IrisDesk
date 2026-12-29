@@ -25,6 +25,20 @@ cargo fetch --locked --manifest-path server/Cargo.toml
 python3 tests/paired-turn/verify.py
 ```
 
+## 自动选路回环
+
+使用 Python 3.11+ 和 websockets 15+，按上文准备本机服务。两端都采用自动模式，每次启动独立的测试身份和临时 TLS 信令。
+
+```sh
+python3 -B tests/paired-turn/parallel.py --target-dir ./target/parallel
+python3 -B tests/paired-turn/parallel.py --target-dir ./target/parallel --dual-stack
+python3 -B tests/paired-turn/parallel.py --target-dir ./target/parallel --fallback
+```
+
+- 默认测试在交付首次 Offer 前等待发起端的 STUN Binding 和 TURN/UDP Allocate。测试端点不回复，两端仍要通过直连解码首帧。
+- `--dual-stack` 额外监听 IPv6 回环，要求收到 Answer 前 IPv4、IPv6 两个中继都已收到分配请求。需要本机支持 `::1`，不能替代公网 IPv6 直连测试。
+- `--fallback` 将测试信令中的主机候选指向一个静默的回环 UDP 端口。必须实际收到直连探测，双方仍须在第一次呼叫中自动选到 TURN/TCP，并收到真实解码帧。
+
 ## 零配置短码验收
 
 从空的服务配置和 SQLite 地址簿启动两个合成桌面，调用桌面应用的 `desk::reconfigure` 和 `configure_desk`。登录前尝试拨号须提示稍后重试。两端分别取得自己的设备号和专属连接地址。主控端启动时暂停临时协助，必须能主动连接且不发布验证码，随后开启临时协助验证反向连接。测试依次检查错误码拒绝、首次批准控制、停止后旧码失效、反向短码仅观看，以及从设备列表再次拨号。三次会话都必须核对双方确认码、重新审批、解码画面并干净停止。只有第一次获准控制后可以接收合成键鼠和中文输入。首次展示之前，地址簿必须为空。
