@@ -1,0 +1,192 @@
+--- a/src/qos/probe_controller.h
++++ b/src/qos/probe_controller.h
+@@ -187,6 +187,7 @@
+   int loss_recovery_probe_id_ = -1;
+   double last_probe_received_fraction_ = 0;
+   DataSize direct_media_received_ = DataSize::Zero();
++  Timestamp media_window_start_ = Timestamp::MinusInfinity();
+   bool relay_path_ = false;
+   Timestamp initial_retry_deadline_ = Timestamp::MinusInfinity();
+   DataRate initial_probe_rate_ = DataRate::Zero();
+--- a/src/qos/probe_controller.cc
++++ b/src/qos/probe_controller.cc
+@@ -37,6 +37,9 @@
+ constexpr TimeDelta kAlrEndedTimeout = TimeDelta::Seconds(3);
+ constexpr TimeDelta kMinTimeBetweenAlrProbes = TimeDelta::Seconds(5);
+ constexpr double kProbeUncertainty = 0.05;
++constexpr double kDesktopFirstProbeScale = 1.5;
++constexpr TimeDelta kDirectFeedbackAge = TimeDelta::Millis(250);
++constexpr TimeDelta kDirectProbeRttLimit = TimeDelta::Millis(250);
+ }  // namespace
+
+ ProbeController::ProbeController(bool require_video, RelayQosConfig relay_config)
+@@ -89,6 +92,10 @@
+     NetworkAvailability msg) {
+   network_available_ = msg.network_available;
+   if (!network_available_) {
++    if (require_video_ && !relay_path_) {
++      last_feedback_time_ = Timestamp::MinusInfinity();
++      direct_media_received_ = DataSize::Zero();
++    }
+     direct_recovery_target_ = DataRate::Zero();
+     initial_retry_deadline_ = Timestamp::MinusInfinity();
+     probe_episode_.reset();
+@@ -128,14 +135,17 @@
+   assert(state_ == State::kInit);
+   assert(start_bitrate_ > DataRate::Zero());
+
+-  // Feedback can lower the estimate while the first picture drains.
+-  // Base both startup clusters on the reduced estimate in that case.
++  // A direct desktop has no measured capacity at first paint. Start with
++  // one small step and let delivered media authorize further increases.
+   const DataRate base =
+       require_video_ && !relay_path_ && estimated_bitrate_ > DataRate::Zero()
+           ? std::min(start_bitrate_, estimated_bitrate_)
+           : start_bitrate_;
+-  std::vector<DataRate> probes = {config_.first_exponential_probe_scale * base};
+-  if (config_.second_exponential_probe_scale > 0) {
++  const bool direct_video = require_video_ && !relay_path_;
++  const double scale = direct_video ? kDesktopFirstProbeScale
++                                     : config_.first_exponential_probe_scale;
++  std::vector<DataRate> probes = {scale * base};
++  if (!direct_video && config_.second_exponential_probe_scale > 0) {
+     probes.push_back(config_.second_exponential_probe_scale * base);
+   }
+   auto result = InitiateProbing(at_time, probes, true);
+@@ -268,15 +278,22 @@
+     Timestamp at_time, Timestamp latest_send_time, DataRate bitrate,
+     bool delay_overuse, bool in_alr, DataSize non_probe_received) {
+   if (!relay_path_) {
++    if (require_video_ && (!network_available_ || video_paused_ || !video_started_))
++      return;
+     // Single-step recovery probes enter kProbingComplete immediately.
+     // Their ordinary media receipts still have to validate the result.
+     if (state_ == State::kWaitingForProbingResult ||
+-        (require_video_ && state_ == State::kProbingComplete &&
+-         at_time - time_last_probing_initiated_ <= TimeDelta::Seconds(3))) {
++        (require_video_ && state_ == State::kProbingComplete)) {
+       if (delay_overuse)
+         direct_media_received_ = DataSize::Zero();
+-      else
++      else {
++        // Expire old delivery evidence even if the next probe never ran.
++        if (at_time - media_window_start_ >= TimeDelta::Seconds(1)) {
++          media_window_start_ = at_time;
++          direct_media_received_ = DataSize::Zero();
++        }
+         direct_media_received_ += non_probe_received;
++      }
+     }
+     return;
+   }
+@@ -406,9 +423,11 @@
+     return "recovery_single_step";
+   if (const char* reason = ProbeResultBlockReason(at_time, true)) return reason;
+   if (!relay_path_) {
+-    // Keep the first useful estimate. Continue doubling with fresh feedback
+-    // once the cluster has settled without loss, even if the desktop is
+-    // currently idle/ALR so high-bandwidth direct links ramp up quickly.
++    // Padding alone must not authorize another burst on an idle desktop.
++    // Sparse screens still have periodic single-step discovery.
++    if (require_video_ &&
++        direct_media_received_ < estimated_bitrate_ * config_.min_probe_duration)
++      return "waiting_for_media";
+     const TimeDelta settle = std::max(
+         TimeDelta::Millis(100),
+         feedback_rtt_ + PacketLossTracker::GracePeriod(feedback_rtt_));
+@@ -785,6 +804,13 @@
+   if (!network_available_ || (require_video_ && !video_started_) ||
+       video_paused_ || now < probe_hold_until_)
+     return {};
++  // Gate every direct desktop probe, including the five-second ALR timer
++  // and retries. Ordinary media, retransmits and control stay enabled.
++  if (require_video_ && !relay_path_ &&
++      (now < last_feedback_time_ ||
++       now - last_feedback_time_ > kDirectFeedbackAge ||
++       feedback_rtt_ >= kDirectProbeRttLimit))
++    return {};
+   if (HasSignificantSettledLoss(now)) return {};
+   const bool recovering = IsRecoveringProbeRisk();
+   // Keep the final recovery interval even after its observation clears risk.
+@@ -803,6 +829,15 @@
+   DataRate max_probe_bitrate = max_bitrate_;
+   if (max_total_allocated_bitrate_ > DataRate::Zero())
+     max_probe_bitrate = std::min(max_probe_bitrate, max_total_allocated_bitrate_);
++  // An idle desktop should never double its padding rate each period.
++  // Permit discovery up to the first step, within the application cap.
++  if (require_video_ && !relay_path_ && state_ == State::kProbingComplete &&
++      (now - media_window_start_ >= TimeDelta::Seconds(1) ||
++       direct_media_received_ < estimated_bitrate_ * TimeDelta::Millis(100))) {
++    max_probe_bitrate = std::min(max_probe_bitrate,
++                                 start_bitrate_ * kDesktopFirstProbeScale);
++    if (estimated_bitrate_ >= max_probe_bitrate * 0.9) return {};
++  }
+   // A short burst can measure the AP's buffering rate even while sustained
+   // media is being lost. Do not chain exponential probes on such a path.
+   if (!relay_path_ && settled_packets_ >= 40 &&
+@@ -847,6 +882,7 @@
+     probe_episode_->first_id = next_probe_cluster_id_;
+   }
+   current_probe_start_id_ = next_probe_cluster_id_;
++  media_window_start_ = now;
+   direct_media_received_ = DataSize::Zero();
+   last_probe_received_fraction_ = 0;
+   std::vector<ProbeClusterConfig> pending_probes;
+@@ -909,6 +945,10 @@
+ void ProbeController::OnVideoSendPaused(bool paused) {
+   if (video_paused_ == paused) return;
+   video_paused_ = paused;
++  if (require_video_ && !relay_path_) {
++    last_feedback_time_ = Timestamp::MinusInfinity();
++    direct_media_received_ = DataSize::Zero();
++  }
+   direct_recovery_target_ = DataRate::Zero();
+   probe_episode_.reset();
+   video_started_ = false;
+@@ -983,8 +1023,20 @@
+ }
+
+ void ProbeController::OnTransportFeedback(Timestamp at_time, TimeDelta rtt) {
++  const bool direct_video = require_video_ && !relay_path_;
++  if (direct_video) {
++    if (!network_available_ || video_paused_ || !video_started_ ||
++        !rtt.IsFinite() || rtt < TimeDelta::Zero()) {
++      last_feedback_time_ = Timestamp::MinusInfinity();
++      direct_media_received_ = DataSize::Zero();
++      return;
++    }
++    // A lone low sample during queue drain is not a clean observation window.
++    if (rtt >= kDirectProbeRttLimit)
++      HoldProbesUntil(at_time + TimeDelta::Millis(500));
++  }
+   last_feedback_time_ = at_time;
+-  if (rtt.IsFinite() && rtt > TimeDelta::Zero())
++  if (rtt.IsFinite() && (rtt > TimeDelta::Zero() || direct_video))
+     feedback_rtt_ = std::min(rtt, TimeDelta::Seconds(1));
+ }
+
+--- a/src/qos/congestion_control.cpp
++++ b/src/qos/congestion_control.cpp
+@@ -489,8 +489,12 @@
+   }
+   // Process ticks may settle pending losses, but only an actual transport
+   // report refreshes the evidence required for relay probe continuation.
++  // A loss-only report has no new RTT. Do not recycle a previous good
++  // sample to authorize padding. Relay probing keeps its own loss policy.
+   probe_controller_->OnTransportFeedback(
+-      report.feedback_time, bandwidth_estimation_->round_trip_time());
++      report.feedback_time, wait_for_video_ && !relay_path_
++                                ? min_wire_rtt
++                                : bandwidth_estimation_->round_trip_time());
+   std::optional<int64_t> alr_start_time =
+       ApplicationLimitedStart();
+
+@@ -591,6 +595,8 @@
+   if (direct_video) direct_min_rtt_ = std::min(direct_min_rtt_, min_wire_rtt);
+   const bool queue_growing = direct_video && min_wire_rtt.IsFinite() &&
+       min_wire_rtt > direct_min_rtt_ + kDirectRttHeadroom;
++  if (queue_growing && wait_for_video_)
++    probe_controller_->HoldProbesUntil(report.feedback_time + TimeDelta::Millis(250));
+   if (queue_growing)
+     burst_hold_until_ = std::max(burst_hold_until_,
+                                   report.feedback_time + TimeDelta::Millis(250));
