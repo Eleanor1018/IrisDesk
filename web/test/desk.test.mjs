@@ -107,9 +107,73 @@ test('a code is found inside a chat message, but never guessed', () => {
   ]) {
     assert.equal(parseDeskInvite(input), null, input);
   }
-  assert.equal(extractLegacyInvite('共享码：WAN1-device01-ABCDEFGH 请查收'), 'WAN1-device01-ABCDEFGH');
+  assert.equal(extractLegacyInvite('共享码：WAN1-123456789-ABCDEFGH 请查收'), '');
   assert.equal(extractLegacyInvite('共享码 iris-lan-v1.localtoken12345'), 'iris-lan-v1.localtoken12345');
   assert.equal(extractLegacyInvite('WAN1-a-ABCDEFGH WAN1-b-ABCDEFGH'), '');
+});
+
+test('WAN1 paste preserves the complete 32-byte Wire key, including URL-safe symbols', () => {
+  const key = Buffer.alloc(32, 0xfb).toString('base64url');
+  const invite = `WAN1-123456789-A2CD3FGH.${key}`;
+  for (const input of [invite, `共享码：${invite}，请查收`, `${invite}\n${invite}`]) {
+    assert.equal(extractLegacyInvite(input), invite);
+  }
+  for (const invalid of [
+    invite.slice(0, -1),
+    invite.slice(0, -43),
+    invite.split('.')[0],
+    invite + '_',
+    invite + '=',
+    invite + '.extra',
+    invite.replace('-', '-0'),
+    invite.replace('A2CD', 'A0CD'),
+    invite.replace('_', '/'),
+    'x' + invite,
+  ]) {
+    assert.equal(extractLegacyInvite(invalid), '');
+  }
+});
+
+test('a truncated WAN1 code cannot be submitted through the raw input fallback', () => {
+  const wan = `WAN1-123456789-ABCDEFGH.${Buffer.alloc(32).toString('base64url')}`;
+  for (const rawTarget of [wan.split('.')[0], wan.slice(0, -1), wan + '_']) {
+    const result = resolveConnectSubmission({
+      rawTarget,
+      rawPin: '',
+      networkMode: 'public',
+      activePublicServer: 'wss://relay.irisdesk.invalid',
+      hasValidPublicServer: true,
+      deskAvailable: true,
+      effectiveIdentity: false,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.focus, 'target');
+  }
+});
+
+test('different targets in one paste cannot select a connection by order or format', () => {
+  const wan = `WAN1-123456789-ABCDEFGH.${Buffer.alloc(32).toString('base64url')}`;
+  const desk = 'IRIS1-123456789-ABCDEFGHJK';
+  const lan = 'iris-lan-v1.localtoken12345';
+  for (const rawTarget of [
+    `${desk} ${wan}`,
+    `${wan} ${desk}`,
+    `${wan} ${lan}`,
+    `连接：${lan} ${desk}`,
+    `${wan} ${wan.replace('123456789', '987654321')}`,
+  ]) {
+    assert.equal(parseDeskInvite(rawTarget), null);
+    assert.equal(extractLegacyInvite(rawTarget), '');
+    assert.equal(resolveConnectSubmission({
+      rawTarget,
+      rawPin: '',
+      networkMode: 'public',
+      activePublicServer: 'wss://relay.irisdesk.invalid',
+      hasValidPublicServer: true,
+      deskAvailable: true,
+      effectiveIdentity: false,
+    }).ok, false);
+  }
 });
 
 test('overlong replacements reach validation even when the old ID or PIN was complete', () => {
@@ -211,8 +275,9 @@ test('left card classifies inputs and resolves startSession params for new and l
     secrets: ['IRIS1-123456789-ABCDEFGHJK', 'ABCDEFGHJK'],
   });
 
+  const wan = `WAN1-123456789-ABCDEFGH.${Buffer.alloc(32, 0xfb).toString('base64url')}`;
   const legacyWan = resolveConnectSubmission({
-    rawTarget: 'WAN1-oldlonginvite12345',
+    rawTarget: extractLegacyInvite(`共享码：${wan}，请查收`),
     rawPin: '',
     networkMode: 'public',
     activePublicServer: server,
@@ -223,10 +288,10 @@ test('left card classifies inputs and resolves startSession params for new and l
   assert.deepEqual(legacyWan, {
     ok: true,
     kind: 'legacy',
-    invite: 'WAN1-oldlonginvite12345',
+    invite: wan,
     server,
     identity: false,
-    secrets: ['WAN1-oldlonginvite12345'],
+    secrets: [wan],
   });
 
   const legacyLan = resolveConnectSubmission({

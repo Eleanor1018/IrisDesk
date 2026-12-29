@@ -11,8 +11,12 @@ const DESK_INVITE_PREFIX_PATTERN = /^iris1(?:[\s\-－—]|$)/i;
 // in the text. A longer alphanumeric run on either side is a different token.
 const DESK_INVITE_PATTERN =
   /(?<![0-9a-z])iris1[\s\-－—]+(\d{3}[\s\-－—]?\d{3}[\s\-－—]?\d{3})[\s\-－—]+([2-9a-hj-np-z]{5}[\s\-－—]?[2-9a-hj-np-z]{5})(?![0-9a-z])/gi;
+// Capture the entire token before validating it. A malformed Wire key must
+// never turn into a shorter, apparently valid keyless invite.
 const EMBEDDED_LEGACY_PATTERN =
-  /(?<![0-9A-Za-z])(?:WAN1-[0-9A-Za-z_]+-[2-9A-HJ-NP-Z]{8}|iris-lan-v1\.[A-Za-z0-9+/=._-]{8,})(?![0-9A-Za-z])/g;
+  /(?<![0-9A-Za-z_])(?:WAN1-|iris-lan-v1\.)[A-Za-z0-9+/=._-]{8,}/g;
+const WAN_INVITE_PATTERN =
+  /^WAN1-\d{9}-[2-9A-HJ-NP-Z]{8}\.[A-Za-z0-9_-]{43}$/;
 
 const IRIS_TOKEN_PATTERN = /\bIRIS1[-－—]\d{9}[-－—][0-9A-Za-z]{4,}\b/gi;
 const WAN_TOKEN_PATTERN = /\bWAN1-[A-Za-z0-9+/=._-]{8,}/g;
@@ -94,6 +98,7 @@ export function formatDeskInvite(deskNumber: string, deskPin: string): string {
 export function parseDeskInvite(raw: string): ParsedDeskInvite | null {
   const trimmed = raw.trim();
   if (!trimmed || isLanInvite(trimmed) || isWanInvite(trimmed)) return null;
+  if (trimmed.match(EMBEDDED_LEGACY_PATTERN)) return null;
   const found = new Map<string, ParsedDeskInvite>();
   for (const match of trimmed.matchAll(DESK_INVITE_PATTERN)) {
     const deskNumber = normalizeDeskNumber(match[1] ?? '');
@@ -110,7 +115,9 @@ export function parseDeskInvite(raw: string): ParsedDeskInvite | null {
 /** Returns the only legacy share code in a pasted message, without its caption. */
 export function extractLegacyInvite(raw: string): string {
   const found = new Set(raw.match(EMBEDDED_LEGACY_PATTERN) ?? []);
-  return found.size === 1 ? ([...found][0] ?? '') : '';
+  if (found.size !== 1 || raw.match(DESK_INVITE_PATTERN)) return '';
+  const [invite] = found;
+  return invite && (isLanInvite(invite) || WAN_INVITE_PATTERN.test(invite)) ? invite : '';
 }
 
 /** Explains what is already wrong with a draft. Incomplete input is not an error yet. */
@@ -291,6 +298,12 @@ export function resolveConnectSubmission(
       identity: true,
       secrets: [invite, deskPin],
     };
+  }
+
+  // A rejected paste can still reach the field as plain text. Only submit
+  // one complete token, even when the message starts with a legacy prefix.
+  if (isLegacyConnectKind(kind) && extractLegacyInvite(trimmedTarget) !== trimmedTarget) {
+    return { ok: false, error: '请只输入一个完整的共享码。', focus: 'target' };
   }
 
   if (kind === 'legacy-lan') {
