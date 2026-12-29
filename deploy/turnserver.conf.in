@@ -11,7 +11,7 @@ static-auth-secret=@SHARED@
 stateless-nonce-secret=@NONCE@
 user-quota=8
 total-quota=32
-max-bps=3000000
+max-bps=@MAX_BPS@
 bps-capacity=36000000
 no-tls
 no-dtls

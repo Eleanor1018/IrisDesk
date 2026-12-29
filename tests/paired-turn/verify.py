@@ -23,7 +23,7 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False):
+def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False, local_desk_origin=None):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
@@ -67,14 +67,16 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
     shutil.copy(HERE / "first_share.rs", src)
+    shutil.copy(HERE / "desk_live.rs", src)
     shutil.copy(HERE / "detail.rs", src)
+    shutil.copy(HERE / "latency.rs", src)
     for name in ("refresh.rs", "service.rs", "tools.rs", "transfer.rs"):
         shutil.copy(app / name, src)
     wake = (app / "wake.rs").read_text().replace("#[tauri::command]", "")
     # Even a regression in relay authorization cannot send a LAN broadcast.
     wake = replace_once(wake.split("#[cfg(test)]")[0], "MagicPacket::new(&mac)", "crate::mock::capture_wake(mac)")
     (src / "wake.rs").write_text(wake)
-    for file in ("session.rs", "calls.rs", "devices.rs"):
+    for file in ("session.rs", "calls.rs", "devices.rs", "desk.rs"):
         body = (app / file).read_text().replace("#[tauri::command]", "")
         if force_both and file == "calls.rs":
             # Match the viewer's forced policy on the fixture's host as well.
@@ -116,6 +118,13 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
         subprocess.run(cargo, check=True, cwd=temp, env=env)
         return
 
+    # The loopback build cannot inherit a live deployment from the shell.
+    env.pop("IRISDESK_DESK_ORIGIN", None)
+    if local_desk_origin:
+        if not re.fullmatch(r"wss://127\.0\.0\.1:[0-9]+", local_desk_origin):
+            raise ValueError("Expected a loopback desk origin")
+        env["IRISDESK_DESK_ORIGIN"] = local_desk_origin
+
     # Both the app and shared call state must use the same fixture directory
     # client. Keep every other library linked to its real checkout.
     shared = repo / "crates/session"
@@ -143,16 +152,25 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     manifest = (directory / "Cargo.toml").read_text()
     manifest = manifest.replace('path = "../', 'path = ' + crates)
     (copy / "Cargo.toml").write_text(manifest + '\nnative-tls = "0.2"\n')
-    client = (directory / "src/lib.rs").read_text()
-    client = replace_once(client, "connect_async_with_config,", "connect_async_tls_with_config,")
-    client = replace_once(client, "let (mut socket, _) = connect_async_with_config(url, Some(config), true)", """
-        let ca = std::fs::read(std::env::var("SSL_CERT_FILE").unwrap()).unwrap();
-        let tls = native_tls::TlsConnector::builder()
-            .add_root_certificate(native_tls::Certificate::from_pem(&ca).unwrap())
-            .build().unwrap();
-        let connector = tokio_tungstenite::Connector::NativeTls(tls);
-        let (mut socket, _) = connect_async_tls_with_config(url, Some(config), true, Some(connector))""")
-    (copy / "src/lib.rs").write_text(client)
+
+    def trust_fixture(file, address):
+        client = (directory / "src" / file).read_text()
+        client = replace_once(client, "connect_async_with_config,", "connect_async_tls_with_config,")
+        client = replace_once(client, f"connect_async_with_config({address}, Some(config), true)", """{
+            let ca = std::fs::read(std::env::var("SSL_CERT_FILE").unwrap()).unwrap();
+            let tls = native_tls::TlsConnector::builder()
+                .add_root_certificate(native_tls::Certificate::from_pem(&ca).unwrap())
+                .build().unwrap();
+            let connector = tokio_tungstenite::Connector::NativeTls(tls);
+            connect_async_tls_with_config(ADDRESS, Some(config), true, Some(connector))
+        }""".replace("ADDRESS", address))
+        (copy / "src" / file).write_text(client)
+
+    trust_fixture("lib.rs", "url")
+    if local_desk_origin:
+        trust_fixture("desk.rs", 'format!("{base}/desk-v1")')
+    else:
+        shutil.copy(directory / "src/desk.rs", copy / "src")
     subprocess.run(cargo, check=True, cwd=temp, env=env)
     subprocess.run(cargo + ["--locked", "--manifest-path", str(repo / "server/Cargo.toml")],
                    check=True, cwd=temp, env=env)
@@ -161,7 +179,10 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
 class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
     def __init__(self, handover, replacement, slow_turn, stop, fail_allocation,
-                 first_share=False, text_size=None, software_host=False, scroll=False):
+                 first_share=False, text_size=None, software_host=False, scroll=False, ipv6_wss=False,
+                 interaction_latency=False):
+        self.wss_host = "::1" if ipv6_wss else IP
+        self.interaction_latency = interaction_latency
         self.text_size = text_size
         self.scroll = scroll
         self.software_host = software_host
@@ -297,7 +318,8 @@ def local_port(server):
 
 
 async def run_client(binary, repo, temp, ca, wss, network):
-    env = dict(os.environ, IRIS_WSS_URL=f"wss://{IP}:{local_port(wss)}",
+    host = f"[{network.wss_host}]" if ":" in network.wss_host else network.wss_host
+    env = dict(os.environ, IRIS_WSS_URL=f"wss://{host}:{local_port(wss)}",
                SSL_CERT_FILE=str(ca), RUST_BACKTRACE="0", HOME=str(temp), TMPDIR=str(temp))
     variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     env[variable] = str(repo / "native/out")
@@ -307,9 +329,15 @@ async def run_client(binary, repo, temp, ca, wss, network):
     env["IRIS_FIXTURE_SOFTWARE_HOST"] = "1" if network.software_host else "0"
     env["IRIS_FIXTURE_TEXT_SIZE"] = network.text_size or ""
     env["IRIS_FIXTURE_SCROLL"] = "1" if network.scroll else "0"
+    env["IRIS_FIXTURE_LATENCY"] = (
+        ("slow" if network.slow_turn else "normal") if network.interaction_latency else "")
     child = await asyncio.create_subprocess_exec(str(binary), cwd=temp, env=env)
     try:
         async def exercise():
+            if network.interaction_latency:
+                if await child.wait() != 0:
+                    raise RuntimeError("Interaction latency assertions failed")
+                return
             marker = temp / "cut-turn"
             while child.returncode is None and not marker.exists():
                 await asyncio.sleep(.01)
@@ -329,7 +357,7 @@ async def run_client(binary, repo, temp, ca, wss, network):
             await child.wait()
 
 
-async def run(repo, temp, target, fixture, ice, network):
+async def run(repo, temp, target, fixture, ice, network, *, ca=None, client=run_client):
     # Only the relay address advertised by this isolated CrossDesk is changed.
     original = json.loads(ice["CROSSDESK_ICE_SERVERS"])[0]["urls"][0]
     turn_port = int(re.fullmatch(r"turn:127\.0\.0\.1:(\d+)\?transport=tcp", original)[1])
@@ -345,7 +373,7 @@ async def run(repo, temp, target, fixture, ice, network):
     async with gate:
         address = f"turn:{IP}:{local_port(gate)}?transport=tcp"
         ice["CROSSDESK_ICE_SERVERS"] = json.dumps([{"urls": [address]}])
-        ca = fixture.certificates(temp, False, False)
+        ca = ca or fixture.certificates(temp, False, False)
         signal_env = dict(ice, HOME=str(temp), TMPDIR=str(temp), PATH="/usr/bin:/bin",
                           CROSSDESK_MAX_CONNECTIONS="128", CROSSDESK_AUTH_WORKERS="2",
                           CROSSDESK_AUTH_TIMEOUT_SECONDS="60")
@@ -386,8 +414,8 @@ async def run(repo, temp, target, fixture, ice, network):
                                      "presence" if directory else "signal",
                                      header=request, tls=None if directory else outgoing)
 
-                    async with await asyncio.start_server(route, IP, 0, ssl=incoming) as wss:
-                        await run_client(target / "debug/iris-turn-check", repo, temp, ca, wss, network)
+                    async with await asyncio.start_server(route, network.wss_host, 0, ssl=incoming) as wss:
+                        await client(target / "debug/iris-turn-check", repo, temp, ca, wss, network)
                 finally:
                     if broker.returncode is None:
                         broker.terminate()
@@ -415,16 +443,23 @@ def main():
     parser.add_argument("--fail-once", choices=["host", "viewer", "host-after-offer",
                                                 "initial-host", "initial-viewer", "allocation"],
                         help="simulate one failure during initial ICE or recovery")
+    parser.add_argument("--ipv6-wss", action="store_true",
+                        help="use IPv6 loopback for client WSS and presence; keep relay on IPv4")
     parser.add_argument("--handover", choices=["drop", "stall", "directory", "jitter"],
                         help="replace all routes, disconnect only presence, or briefly drop traffic")
     parser.add_argument("--replacement-source", type=ipaddress.IPv4Address,
                         help="a second local IPv4 source to bind on new loopback upstream sockets")
     parser.add_argument("--slow-turn", action="store_true",
                         help="force both peers through TURN with 290 ms per downstream leg")
+    parser.add_argument("--interaction-latency", action="store_true",
+                        help="measure synthetic click to decoded pixels via TURN/TCP, optionally with --slow-turn")
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
                         help="stop one side during --handover drop and verify no reactivation")
     options = parser.parse_args()
     text_size = options.static_text or options.scroll_text
+    if options.interaction_latency and any((options.mobile, options.first_share, text_size,
+                                            options.fail_once, options.handover)):
+        parser.error("--interaction-latency requires a dedicated desktop session without interruption")
     if options.software_host and not options.static_text:
         parser.error("--software-host requires --static-text")
     if options.mobile:
@@ -435,8 +470,8 @@ def main():
     if text_size and any((options.first_share, options.handover, options.fail_once, options.slow_turn)):
         parser.error("text tests use a healthy relay without additional fault injection")
     if options.first_share and any((options.handover, options.fail_once, options.stop_offline,
-                                    options.replacement_source, options.slow_turn)):
-        parser.error("--first-share is independent of fault and delay scenarios")
+                                    options.replacement_source)):
+        parser.error("--first-share is independent of fault scenarios")
     if options.handover in ("directory", "jitter") and (options.fail_once or options.replacement_source):
         parser.error("continuity tests require the original route and no additional failure")
     if options.stop_offline and (options.handover != "drop" or options.fail_once
@@ -462,11 +497,12 @@ def main():
         temp = Path(work).resolve()
         target = (options.target_dir or temp / "target").resolve()
         allocation = options.fail_once == "allocation"
-        build(repo, temp, target, options.fail_once, options.slow_turn or allocation or text_size or options.mobile,
-              mobile=options.mobile)
+        force_both = options.slow_turn or allocation or text_size or options.mobile or options.interaction_latency
+        build(repo, temp, target, options.fail_once, force_both, mobile=options.mobile)
         network = Network(options.handover, str(source) if source else None,
                           options.slow_turn, options.stop_offline, allocation, options.first_share,
-                          text_size, options.software_host, scroll=bool(options.scroll_text))
+                          text_size, options.software_host, scroll=bool(options.scroll_text),
+                          ipv6_wss=options.ipv6_wss, interaction_latency=options.interaction_latency)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.fail_once and not (temp / "failed-once").exists():
@@ -475,7 +511,9 @@ def main():
             if not network.rejected:
                 raise RuntimeError("No initial TURN connections were rejected")
             print(f"PASS retried after {network.rejected} rejected TURN connections")
-    if options.first_share:
+    if options.interaction_latency:
+        print("PASS paired TURN click to decoded pixels")
+    elif options.first_share:
         print("PASS first share and confirmed directory redial")
     elif options.handover in ("directory", "jitter"):
         print("PASS paired TURN stream continuity")

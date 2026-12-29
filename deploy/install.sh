@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run as root on a fresh Linux host, after issuing the public certificate.
 set -euo pipefail
-if [[ $EUID != 0 || $# != 3 ]]; then
-  echo "Usage: sudo ./install.sh PUBLIC_IPV4 LOCAL_IPV4 ARTIFACT_DIR" >&2
+if [[ $EUID != 0 || $# -lt 3 ]]; then
+  echo "Usage: sudo ./install.sh PUBLIC_IPV4 LOCAL_IPV4 ARTIFACT_DIR [--ipv6 GLOBAL_IPV6] [--stun2 IPV4[:PORT]]" >&2
   exit 2
 fi
 here=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -11,8 +11,9 @@ test -x /usr/lib/systemd/systemd-socket-proxyd
 test -x /opt/irisdesk/acme/bin/certbot
 test -s /etc/irisdesk/acme/live/irisdesk/fullchain.pem
 test -s /etc/irisdesk/acme/live/irisdesk/privkey.pem
-openssl x509 -in /etc/irisdesk/acme/live/irisdesk/cert.pem -checkip "$1" -noout | grep -q 'does match'
-for path in /var/lib/crossdesk /var/log/crossdesk /etc/irisdesk/endpoint /opt/irisdesk/bin/{turnserver,caddy,crossdesk_server,iris-presence}; do
+python3 -I "$here/configure.py" verify "$1" "$2" "${@:4}"
+for path in /var/lib/crossdesk /var/log/crossdesk /etc/irisdesk/endpoint{,-v6} \
+  /etc/systemd/system/iris-{edge,turn}.service.d /opt/irisdesk/bin/{turnserver,caddy,crossdesk_server,iris-presence}; do
   if [[ -e $path || -L $path ]]; then echo "Existing installation, stopping" >&2; exit 1; fi
 done
 for unit in "$here"/systemd/*; do
@@ -41,8 +42,13 @@ install -d -m 700 /etc/irisdesk
 install -d -o root -g iris-signal -m 750 /var/lib/crossdesk /var/lib/crossdesk/certs
 install -d -o iris-signal -g iris-signal -m 700 /var/lib/crossdesk/db /var/log/crossdesk
 install -m 700 "$here"/{check.py,check-turn.py} /opt/irisdesk/bin/
-python3 -I "$here/configure.py" "$1" "$2"
+python3 -I "$here/configure.py" "$1" "$2" "${@:4}"
 install -m 644 "$here"/systemd/* /etc/systemd/system/
+if [[ -f /etc/irisdesk/endpoint-v6 ]]; then
+  for service in iris-edge iris-turn; do
+    install -D -m 644 "$here/ipv6.conf" "/etc/systemd/system/$service.service.d/ipv6.conf"
+  done
+fi
 systemctl daemon-reload
 systemd-analyze verify iris-edge.service iris-signal.service iris-turn.service \
   iris-presence.service iris-socket@signal.socket iris-socket@presence.socket \

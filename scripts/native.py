@@ -46,7 +46,7 @@ def prepare(desktop=True):
         sys.exit("Unexpected checkout in .native/minirtc. Move it aside before building.")
     for name in ("require-srtp.patch", "verify-channel.patch", "relay-startup.patch",
                  "relay-nomination.patch", "secure-ready-stats.patch", "turn-drain.patch",
-                 "pending-turn.patch"):
+                 "pending-turn.patch", "ice-dual-stack.patch"):
         apply_patches(name)
     if desktop and sys.platform == "darwin":
         apply_patches("relay-idr.patch", "macos-relay-text.patch")
@@ -55,6 +55,7 @@ def prepare(desktop=True):
         apply_patches("relay-idr.patch")
     if not desktop:
         return
+    apply_patches("smooth-latency.patch")
     original = subprocess.check_output(["git", "show", "HEAD:xmake.lua"], cwd=TREE)
     recipe = original + (NATIVE / "bridge.lua").read_bytes()
     config = TREE / "xmake.lua"

@@ -3,7 +3,7 @@ use crate::{
     direct,
     model::{Options, Phase, Shared},
     native::{Event, Peer},
-    protocol::{Message, Wire},
+    protocol::{Lane, Message, Wire},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -69,7 +69,7 @@ impl Prelude {
     ) -> Result<(), String> {
         for (remote, bytes) in self.0.drain(..) {
             if remote == peer {
-                if let Some(msg) = wire.read(&bytes, false)? {
+                if let Some(msg) = wire.read(&bytes, Lane::Control)? {
                     inbox.push(msg);
                 }
             }
@@ -377,9 +377,9 @@ impl Transport {
             match self.peer.events.recv_timeout(timeout) {
                 Ok(Event::Data {
                     remote,
-                    fast: false,
+                    lane: Lane::Control,
                     bytes,
-                }) if remote == self.remote => match self.wire.read(&bytes, false) {
+                }) if remote == self.remote => match self.wire.read(&bytes, Lane::Control) {
                     Ok(Some(Message::Bye)) | Err(_) => break,
                     _ => {}
                 },
@@ -394,7 +394,7 @@ impl Transport {
     }
     pub fn flush(&mut self) -> Result<(), String> {
         self.wire
-            .flush(|bytes, fast| self.peer.send(&self.remote, bytes, fast))
+            .flush(|bytes, lane| self.peer.send(&self.remote, bytes, lane))
     }
     fn login(&mut self, code: i32, id: &str) -> Result<(), String> {
         if code == 1 {
@@ -538,6 +538,8 @@ impl Transport {
                     remote,
                     relay,
                     secure,
+                    file_stream,
+                    path_detail,
                     rtt,
                     backend,
                 } if remote == self.remote => {
@@ -548,11 +550,15 @@ impl Transport {
                         return Err("加密状态异常，已断开".into());
                     }
                     if secure && !self.secure {
+                        if file_stream {
+                            self.wire.enable_file_stream();
+                        }
                         self.secure = true;
                         self.status.lock().unwrap().message = "加密通道已建立，等待对方确认".into();
                     }
                     let mut s = self.status.lock().unwrap();
                     s.route = if relay { "TURN" } else { "P2P" }.into();
+                    s.path_detail = path_detail;
                     s.rtt = rtt;
                     if !backend.is_empty() {
                         s.hardware = backend
@@ -560,7 +566,7 @@ impl Transport {
                 }
                 Event::Data {
                     remote,
-                    fast: false,
+                    lane: Lane::Control,
                     bytes,
                 } if !self.connected => {
                     self.prelude.push(remote, bytes)?;
@@ -569,10 +575,10 @@ impl Transport {
                 // request can precede the receiver's first network stats sample.
                 Event::Data {
                     remote,
-                    fast,
+                    lane,
                     bytes,
                 } if self.connected && remote == self.remote => {
-                    if let Some(msg) = self.wire.read(&bytes, fast)? {
+                    if let Some(msg) = self.wire.read(&bytes, lane)? {
                         let ended = msg.end_reason().is_some();
                         inbox.push(msg);
                         if ended {
@@ -645,12 +651,12 @@ mod tests {
                 ..
             }]
         ));
-        assert_eq!(host.read(&packets[1], false)?, Some(Message::Alive));
+        assert_eq!(host.read(&packets[1], Lane::Control)?, Some(Message::Alive));
         assert!(early.0.is_empty());
 
         // No relaxed sequencing and no bypass for unauthenticated data.
         let mut fresh = Wire::new(true, [1; 32]);
-        assert!(fresh.read(&packets[1], false).is_err());
+        assert!(fresh.read(&packets[1], Lane::Control).is_err());
         early.push("viewer".into(), vec![0; 64])?;
         assert!(early.drain("viewer", &mut fresh, &mut inbox).is_err());
         Ok(())
@@ -681,7 +687,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "uses the selected private IPv4 interface for one local invitation"]
+    #[ignore = "uses the selected private LAN interface for one local invitation"]
     fn encrypted_lan_roundtrip() -> Result<(), String> {
         roundtrip("", false, Scene::Solid)
     }
@@ -698,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "local dense desktop through private IPv4 or the isolated WSS fixture"]
+    #[ignore = "local dense desktop through private LAN or the isolated WSS fixture"]
     fn dense_desktop_roundtrip() -> Result<(), String> {
         let server = std::env::var("IRIS_WSS_URL")
             .ok()
@@ -883,7 +889,12 @@ mod tests {
             let s = s.lock().unwrap();
             assert!(s.invite.is_empty());
             assert_eq!(s.route, if relay { "TURN" } else { "P2P" });
-            eprintln!("Media backend: {}", s.hardware);
+            if relay {
+                assert!(matches!(s.path_detail, "UDP" | "TCP"));
+            } else {
+                assert!(matches!(s.path_detail, "IPv4" | "IPv6"));
+            }
+            eprintln!("Media backend: {}, path: {}", s.hardware, s.path_detail);
         }
         Ok(())
     }

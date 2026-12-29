@@ -1,6 +1,11 @@
 name: Desktop builds
 on:
   workflow_dispatch:
+    inputs:
+      desk_origin:
+        description: 'Optional public device gateway origin (wss://host:port, no private path)'
+        type: string
+        required: false
   push:
     branches: [main]
     paths:
@@ -35,6 +40,8 @@ jobs:
             bundle: app
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      IRISDESK_DESK_ORIGIN: ${{ inputs.desk_origin || vars.IRISDESK_DESK_ORIGIN }}
     steps:
       - uses: actions/checkout@v5
         with:

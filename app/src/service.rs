@@ -14,7 +14,9 @@ pub struct Profile {
     file: PathBuf,
     address: String,
     alias: String,
-    pub error: String,
+    load_error: String,
+    // A locked keyring is recoverable without changing a valid profile.
+    pub directory_error: String,
 }
 
 impl Profile {
@@ -24,7 +26,7 @@ impl Profile {
             ..Self::default()
         };
         if let Err(err) = profile.load() {
-            profile.error = err;
+            profile.load_error = err;
         }
         profile
     }
@@ -83,7 +85,8 @@ impl Profile {
             format!("wss://{}{SUFFIX}:443", &fingerprint[..32])
         };
         self.address = address;
-        self.error.clear();
+        self.load_error.clear();
+        self.directory_error.clear();
     }
 
     pub fn save(&mut self, input: &str) -> Result<(), String> {
@@ -145,6 +148,66 @@ impl Profile {
         Ok(saved)
     }
 
+    /// A custom route, an explicit opt-out or a damaged profile always wins.
+    /// Recognize the old personal deployment ONLY on the same authority.
+    pub fn supports_desk(&self, base: &str, db: &crate::Devices) -> Result<bool, String> {
+        if !self.load_error.is_empty() || !base.starts_with("wss://") || base[6..].contains('/') {
+            return Ok(false);
+        }
+        let saved = db.directory()?;
+        if db.directory_configured()? && (saved.is_empty() || saved != self.alias) {
+            return Ok(false);
+        }
+        if self.address.is_empty() {
+            return Ok(db.list()?.is_empty()
+                && db.peers()?.is_empty()
+                && matches!(self.file.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound));
+        }
+        let base = iris_directory::endpoint(base)?;
+        let Some((host, _)) = base.rsplit_once(':') else {
+            return Ok(false);
+        };
+        Ok(route(&self.address, &format!("{base}/d/"))
+            || route(&self.address, &format!("{host}:443/iris-")))
+    }
+
+    pub fn enroll(
+        &mut self,
+        base: &str,
+        issued: &str,
+        db: &crate::Devices,
+        active: bool,
+    ) -> Result<(), String> {
+        let prefix = format!("{}/d/", iris_directory::endpoint(base)?);
+        if !self.supports_desk(base, db)? || !route(issued, &prefix) {
+            return Err(MISSING.into());
+        }
+        if self.address.is_empty() {
+            let address = Self::validate(issued)?;
+            let mut private = tempfile::NamedTempFile::new_in(self.file.parent().ok_or(STORAGE)?)
+                .map_err(|_| STORAGE)?;
+            private.write_all(address.as_bytes()).map_err(|_| STORAGE)?;
+            private.as_file().sync_all().map_err(|_| STORAGE)?;
+            private.persist_noclobber(&self.file).map_err(|_| STORAGE)?;
+            self.assign(address);
+        } else if self.address.starts_with(&prefix) && self.address != issued {
+            // Use the same canonical authority (including the default :443)
+            // for the active-session guard and for the actual replacement.
+            if active {
+                return Err("此设备的接入凭据将在会话结束后更新".into());
+            }
+            // Only an authenticated login to the same built-in origin can
+            // rotate a managed route. Revoke direct grants on any change.
+            self.replace(issued, db)?;
+        }
+        // Bind before opening the directory socket. A failed credential lookup
+        // must not turn a subsequent explicit clear into a fresh installation.
+        if !db.directory_configured()? {
+            db.set_directory(self.name())?;
+        }
+        Ok(())
+    }
+
     pub fn name(&self) -> &str {
         &self.alias
     }
@@ -167,7 +230,13 @@ impl Profile {
                 peer.endpoint.clear();
             }
         }
-        status.service_error.clone_from(&self.error);
+        status
+            .service_error
+            .clone_from(if self.load_error.is_empty() {
+                &self.directory_error
+            } else {
+                &self.load_error
+            });
         status.default_server = if !self.alias.is_empty() {
             self.alias.clone()
         } else if !status.directory.is_empty() && !Self::reserved(&status.directory) {
@@ -182,6 +251,12 @@ impl Profile {
             String::new()
         };
     }
+}
+
+fn route(value: &str, prefix: &str) -> bool {
+    value
+        .strip_prefix(prefix)
+        .is_some_and(iris_protocol::valid_peer_id)
 }
 
 #[cfg(test)]
@@ -305,6 +380,127 @@ mod tests {
     }
 
     #[test]
+    fn new_install_enrolls_once_and_does_not_send_private_routes_to_ipc() {
+        let d = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&d.path().join("test.sqlite")).unwrap();
+        let mut profile = Profile::open(d.path());
+        let base = "wss://desk.test:8443";
+        let token = "d".repeat(64);
+        let route = format!("{base}/d/{token}");
+        assert!(profile.supports_desk(base, &db).unwrap());
+        for invalid in [
+            format!("wss://other.test/d/{token}"),
+            format!("{route}/"),
+            format!("{base}/d/short"),
+        ] {
+            assert!(profile.enroll(base, &invalid, &db, false).is_err());
+            assert!(!profile.file.exists());
+        }
+        profile.enroll(base, &route, &db, false).unwrap();
+        let mut status = Status::default();
+        profile.fill(&mut status);
+        assert!(Profile::reserved(&status.default_server));
+        assert!(!status.default_server.contains(&token));
+        assert_eq!(db.directory().unwrap(), profile.name());
+        let mut restored = Profile::open(d.path());
+        restored.enroll(base, &route, &db, false).unwrap();
+        assert_eq!(restored.resolve(profile.name()).unwrap(), route);
+        assert!(!restored
+            .supports_desk("wss://other.test:8443", &db)
+            .unwrap());
+        let peer = "a".repeat(64);
+        db.pin(&peer, "Laptop", restored.name()).unwrap();
+        db.set_access(&peer, crate::model::Access::Control).unwrap();
+        restored
+            .enroll(base, &format!("{base}/d/{}", "e".repeat(64)), &db, false)
+            .unwrap();
+        assert_ne!(restored.name(), profile.name());
+        assert_eq!(db.directory().unwrap(), restored.name());
+        assert_eq!(db.access(&peer).unwrap(), crate::model::Access::Ask);
+        assert_eq!(db.peers().unwrap()[0].endpoint, restored.name());
+        assert!(restored.resolve(profile.name()).is_err());
+        db.set_directory("").unwrap();
+        assert!(!restored.supports_desk(base, &db).unwrap());
+        db.set_directory(restored.name()).unwrap();
+        restored.replace("", &db).unwrap();
+        assert!(!Profile::open(d.path()).supports_desk(base, &db).unwrap());
+    }
+
+    #[test]
+    fn automatic_enrollment_keeps_private_routes_grants_and_manual_choices() {
+        use crate::model::Access;
+        let d = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&d.path().join("test.sqlite")).unwrap();
+        let mut profile = Profile::open(d.path());
+        let base = "wss://desk.test:8443";
+        let route = format!("{base}/d/{}", "e".repeat(64));
+        let original = format!("wss://desk.test:443/iris-{}", "b".repeat(64));
+        std::fs::write(&profile.file, b"invalid").unwrap();
+        assert!(profile.enroll(base, &route, &db, false).is_err());
+        assert_eq!(std::fs::read(&profile.file).unwrap(), b"invalid");
+        assert!(!Profile::open(d.path()).supports_desk(base, &db).unwrap());
+        profile.save("wss://my.test/other").unwrap();
+        assert!(!profile.supports_desk(base, &db).unwrap());
+        profile.save(&original).unwrap();
+        let alias = profile.name().to_owned();
+        db.set_directory(&alias).unwrap();
+        let id = "a".repeat(64);
+        db.pin(&id, "Studio", &alias).unwrap();
+        db.set_access(&id, Access::Control).unwrap();
+        profile.enroll(base, &route, &db, false).unwrap();
+        assert_eq!(profile.resolve(&alias).unwrap(), original);
+        assert_eq!(db.access(&id).unwrap(), Access::Control);
+        assert_eq!(db.directory().unwrap(), alias);
+        db.set_directory("wss://other.test").unwrap();
+        assert!(!profile.supports_desk(base, &db).unwrap());
+    }
+
+    #[test]
+    fn managed_profile_defers_rotation_and_remembers_clear_before_first_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("test.sqlite")).unwrap();
+        let mut profile = Profile::open(dir.path());
+        let base = "wss://desk.test";
+        let first = format!("{base}:443/d/{}", "a".repeat(64));
+        let second = format!("{base}:443/d/{}", "b".repeat(64));
+        profile.enroll(base, &first, &db, false).unwrap();
+        let original = profile.name().to_owned();
+        profile.enroll(base, &first, &db, true).unwrap();
+        assert!(profile.enroll(base, &second, &db, true).is_err());
+        assert_eq!(profile.resolve(&original).unwrap(), first);
+        assert_eq!(db.directory().unwrap(), original);
+        profile.enroll(base, &second, &db, false).unwrap();
+        assert_ne!(profile.name(), original);
+        assert_eq!(db.directory().unwrap(), profile.name());
+        profile.replace("", &db).unwrap();
+        let reopened = Profile::open(dir.path());
+        assert!(db.directory_configured().unwrap());
+        assert!(db.directory().unwrap().is_empty());
+        assert!(!reopened.supports_desk(base, &db).unwrap());
+    }
+
+    #[test]
+    fn retry_directory_login_without_mutating_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Devices::open(&dir.path().join("test.sqlite")).unwrap();
+        let mut p = Profile::open(dir.path());
+        let base = "wss://desk.test:8443";
+        let route = format!("{base}/d/{}", "e".repeat(64));
+        p.enroll(base, &route, &db, false).unwrap();
+        db.set_directory(p.name()).unwrap();
+        p.directory_error = "keyring locked".into();
+        let mut status = Status::default();
+        p.fill(&mut status);
+        assert_eq!(status.service_error, "keyring locked");
+        p.enroll(base, &route, &db, false).unwrap();
+        assert_eq!(p.resolve(p.name()).unwrap(), route);
+        assert_eq!(db.directory().unwrap(), p.name());
+        p.directory_error.clear();
+        p.fill(&mut status);
+        assert!(status.service_error.is_empty());
+    }
+
+    #[test]
     fn prefer_directory_over_a_single_saved_server() {
         let p = Profile::default();
         let mut status = Status::default();
@@ -328,6 +524,6 @@ mod tests {
         p.save("wss://test.invalid").unwrap();
         std::fs::set_permissions(&p.file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let p = Profile::open(dir.path());
-        assert!(p.name().is_empty() && !p.error.is_empty());
+        assert!(p.name().is_empty() && !p.load_error.is_empty());
     }
 }

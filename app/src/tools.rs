@@ -118,6 +118,7 @@ pub struct Tools {
     ids: Vec<u64>,
     switch: Option<u8>,
     publish_at: Instant,
+    next_file: Instant,
     notify_after: Instant,
 }
 
@@ -171,6 +172,7 @@ impl Tools {
             ids,
             switch: None,
             publish_at: Instant::now(),
+            next_file: Instant::now(),
             notify_after: Instant::now(),
         }
     }
@@ -306,6 +308,18 @@ impl Tools {
         self.player.as_mut().unwrap().push(&packet)
     }
 
+    // Preserve the former polling ceiling even when input wakes the session
+    // more frequently. Never consume a second chunk behind a blocked send.
+    pub fn queue_file(&mut self, transport: &mut Transport, now: Instant) -> Result<(), String> {
+        if now >= self.next_file && transport.wire.file_ready() {
+            if let Some(packet) = self.files.poll() {
+                transport.send(Message::File(packet))?;
+                self.next_file = now + Duration::from_millis(if self.state.host { 4 } else { 6 });
+            }
+        }
+        Ok(())
+    }
+
     pub fn tick(&mut self, transport: &mut Transport, now: Instant) -> Result<bool, String> {
         let mut notify = false;
         if let (Some(sender), Some(id)) = (&mut self.sender, self.audio_id) {
@@ -321,11 +335,6 @@ impl Tools {
                     self.state.audio = false;
                     transport.send(Message::Sound(None))?;
                 }
-            }
-        }
-        if !transport.wire.congested() {
-            if let Some(packet) = self.files.poll() {
-                transport.send(Message::File(packet))?;
             }
         }
         if now >= self.publish_at {

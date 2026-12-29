@@ -1,0 +1,8 @@
+			header_up Host iris-signal.internal
+			header_up -Referer
+			transport http {
+				versions 1.1
+				tls
+				tls_server_name iris-signal.internal
+				tls_trust_pool file {$CREDENTIALS_DIRECTORY}/signal-ca.pem
+			}

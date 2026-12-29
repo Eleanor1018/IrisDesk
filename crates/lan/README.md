@@ -1,6 +1,6 @@
 # iris-lan
 
-为 MiniRTC 的 IP 直连提供一次性信令通道。主机用 [if-addrs](https://docs.rs/if-addrs/) 选择处于运行状态的私有 IPv4 网卡，也可通过 `Listener::bind(ip)` 指定。监听使用系统分配的临时 TCP 端口。默认不扫描网段。
+为 MiniRTC 的 IP 直连提供一次性信令通道。主机用 [if-addrs](https://docs.rs/if-addrs/) 选择处于运行状态的网卡，支持私有 IPv4 和 IPv6 唯一本地地址（ULA）。双栈网卡优先使用 IPv4，方便旧客户端接入。也可通过 `Listener::bind(ip)` 指定。监听使用系统分配的临时 TCP 端口。默认不扫描网段。
 
 ## 生命周期
 
@@ -11,6 +11,8 @@
 
 ## 线路约定
 
+共享码沿用 `iris-lan-v1.` 前缀，依次编码 4 或 16 字节地址、两字节大端端口及 32 字节密钥。无填充 Base64URL 负载分别固定为 51 或 67 字符。旧客户端保持原有 IPv4 格式，IPv6 共享码需要两端都支持。拒绝公网地址、IPv6 回环、链路本地及 IPv4 映射地址。
+
 [Snow](https://docs.rs/snow/) 实现 [Noise NNpsk0](https://noiseprotocol.org/noise.html#pre-shared-symmetric-keys) 握手。两个空载荷握手消息之后，双方各发送一个空载荷加密记录以确认本次传输密钥。会话标识取自本次握手摘要的前 16 字节。后续记录以两字节大端密文长度开头，该长度也参与认证。
 
-回环测试使用显式的 `127.0.0.1`，覆盖信令层。MiniRTC 的媒体直连需要实际网卡地址。
+回环测试使用显式的 `127.0.0.1`，另在 `::1` 套接字上测试 Noise 握手和信令收发。MiniRTC 的媒体直连需要实际网卡地址。

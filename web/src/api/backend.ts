@@ -4,6 +4,8 @@
  */
 import { invoke, isTauri } from '@tauri-apps/api/core';
 
+import type { DeskMode } from '../lib/desk';
+
 export type Phase =
   | 'idle'
   | 'starting'
@@ -57,6 +59,7 @@ export interface Status {
   peerId: string;
   message: string;
   route: string;
+  pathDetail?: string;
   fps: number;
   rtt: number;
   width: number;
@@ -64,6 +67,12 @@ export interface Status {
   connectMs: number;
   recoveryMs: number;
   hardware: string;
+  deskAvailable: boolean;
+  deskConnected: boolean;
+  deskNumber: string;
+  deskPin: string;
+  deskRemainingSecs: number;
+  deskError: string;
   devices: SavedDevice[];
   peers: SavedPeer[];
 }
@@ -117,13 +126,20 @@ export const INITIAL_IDLE_STATUS: Status = {
   peerId: '',
   message: '',
   route: '',
+  pathDetail: '',
   fps: 0,
-  rtt: 0,
+  rtt: -1,
   width: 0,
   height: 0,
   connectMs: 0,
   recoveryMs: 0,
   hardware: '',
+  deskAvailable: false,
+  deskConnected: false,
+  deskNumber: '',
+  deskPin: '',
+  deskRemainingSecs: 0,
+  deskError: '',
   devices: [],
   peers: [],
 };
@@ -218,9 +234,40 @@ export function isValidServiceUrl(value: string): boolean {
 
 const PRIVATE_ALIAS_PATTERN =
   /(?:wss:\/\/)?[^\s/:]*\.irisdesk\.invalid(?::\d+)?(?:\/[^\s]*)?/gi;
+const DESK_NUMBER_PATTERN = /^\d{9}$/;
+const DESK_PIN_PATTERN = /^[2-9A-HJ-NP-Z]{10}$/;
+const IRIS_TOKEN_PATTERN = /\bIRIS1[-－—]\d{9}[-－—][0-9A-Za-z]{4,}\b/gi;
+const WAN_TOKEN_PATTERN = /\bWAN1-[A-Za-z0-9+/=._-]{8,}/g;
+const LAN_TOKEN_PATTERN = /\biris-lan-v1\.[A-Za-z0-9+/=._-]{8,}/g;
 
 export function sanitizePrivateAlias(text: string): string {
   return text.replace(PRIVATE_ALIAS_PATTERN, '公网服务');
+}
+
+export function sanitizeSensitiveText(
+  text: string,
+  sensitiveSecret?: string | readonly string[],
+): string {
+  let out = text
+    .replace(IRIS_TOKEN_PATTERN, '***')
+    .replace(WAN_TOKEN_PATTERN, '***')
+    .replace(LAN_TOKEN_PATTERN, '***');
+  const secrets = (
+    typeof sensitiveSecret === 'string'
+      ? [sensitiveSecret]
+      : Array.isArray(sensitiveSecret)
+        ? [...sensitiveSecret]
+        : []
+  )
+    .map((item) => item.trim())
+    .filter((item) => item.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  for (const secret of secrets) {
+    if (out.includes(secret)) {
+      out = out.split(secret).join('***');
+    }
+  }
+  return sanitizePrivateAlias(out);
 }
 
 export function formatShortPeerId(peerId: string): string {
@@ -290,6 +337,39 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
         }))
     : [];
 
+  const route = typeof raw.route === 'string' ? raw.route : '';
+  const deskAvailable = raw.deskAvailable === true;
+  const deskConnected = deskAvailable && raw.deskConnected === true;
+  const rawDeskNumber =
+    deskConnected && typeof raw.deskNumber === 'string'
+      ? raw.deskNumber.replace(/[\s\-－—]/g, '')
+      : '';
+  const deskNumber = DESK_NUMBER_PATTERN.test(rawDeskNumber) ? rawDeskNumber : '';
+  const rawDeskPinSource = typeof raw.deskPin === 'string' ? raw.deskPin.trim() : '';
+  const rawDeskPin = rawDeskPinSource.replace(/[\s\-－—]/g, '').toUpperCase();
+  const rawDeskRemainingSecs =
+    deskConnected &&
+    typeof raw.deskRemainingSecs === 'number' &&
+    Number.isFinite(raw.deskRemainingSecs) &&
+    raw.deskRemainingSecs > 0
+      ? Math.floor(raw.deskRemainingSecs)
+      : 0;
+  const deskPin =
+    deskConnected && rawDeskRemainingSecs > 0 && DESK_PIN_PATTERN.test(rawDeskPin)
+      ? rawDeskPin
+      : '';
+  const deskRemainingSecs = deskPin ? rawDeskRemainingSecs : 0;
+  const deskErrorSecrets: string[] = [];
+  if (rawDeskPinSource.length >= 4) deskErrorSecrets.push(rawDeskPinSource);
+  if (rawDeskPin.length >= 4 && rawDeskPin !== rawDeskPinSource) deskErrorSecrets.push(rawDeskPin);
+  const deskError =
+    deskAvailable && typeof raw.deskError === 'string'
+      ? sanitizeSensitiveText(
+          raw.deskError.trim(),
+          deskErrorSecrets.length > 0 ? deskErrorSecrets : undefined,
+        )
+      : '';
+
   return {
     phase,
     role,
@@ -322,17 +402,78 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     peer: typeof raw.peer === 'string' ? raw.peer : '',
     peerId,
     message: typeof raw.message === 'string' ? raw.message : '',
-    route: typeof raw.route === 'string' ? raw.route : '',
+    route,
+    pathDetail: normalizePathDetail(route, raw.pathDetail),
     fps: typeof raw.fps === 'number' && Number.isFinite(raw.fps) ? raw.fps : 0,
-    rtt: typeof raw.rtt === 'number' && Number.isFinite(raw.rtt) ? raw.rtt : 0,
+    rtt: normalizeRttMs(raw.rtt, route),
     width: typeof raw.width === 'number' && Number.isFinite(raw.width) ? raw.width : 0,
     height: typeof raw.height === 'number' && Number.isFinite(raw.height) ? raw.height : 0,
     connectMs: normalizeDurationMs(raw.connectMs),
     recoveryMs: normalizeDurationMs(raw.recoveryMs),
     hardware: typeof raw.hardware === 'string' ? raw.hardware : '',
+    deskAvailable,
+    deskConnected,
+    deskNumber,
+    deskPin,
+    deskRemainingSecs,
+    deskError,
     devices,
     peers,
   };
+}
+
+export type RouteKind = 'p2p' | 'turn' | 'other' | 'none';
+
+export function classifyRoute(route: string): RouteKind {
+  const trimmed = route.trim();
+  if (!trimmed) return 'none';
+  const lower = trimmed.toLowerCase();
+  if (
+    lower === 'p2p' ||
+    lower === 'direct' ||
+    lower === 'p2p direct' ||
+    lower === 'direct (p2p)' ||
+    lower === 'p2p 直连'
+  ) {
+    return 'p2p';
+  }
+  if (
+    lower === 'turn' ||
+    lower === 'relay' ||
+    lower === 'turn relay' ||
+    lower === 'relay (turn)' ||
+    lower === 'turn 中继'
+  ) {
+    return 'turn';
+  }
+  if (/\bp2p\b/i.test(trimmed)) return 'p2p';
+  if (/\bturn\b/i.test(trimmed)) return 'turn';
+  return 'other';
+}
+
+export function normalizePathDetail(route: string, pathDetail: unknown): string {
+  if (typeof pathDetail !== 'string') return '';
+  const detail = pathDetail.trim().toLowerCase();
+  if (!detail) return '';
+  const kind = classifyRoute(route);
+  if (kind === 'p2p') {
+    if (detail === 'ipv4') return 'IPv4';
+    if (detail === 'ipv6') return 'IPv6';
+    return '';
+  }
+  if (kind === 'turn') {
+    if (detail === 'udp') return 'UDP';
+    if (detail === 'tcp') return 'TCP';
+    if (detail === 'tls') return 'TLS';
+    return '';
+  }
+  return '';
+}
+
+function normalizeRttMs(value: unknown, route: string): number {
+  if (classifyRoute(route) === 'none') return -1;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return -1;
+  return value === 0 ? 0 : value;
 }
 
 function normalizeDurationMs(value: unknown): number {
@@ -344,7 +485,10 @@ function normalizeDurationMs(value: unknown): number {
 /**
  * Formats an error for UI display while stripping any sensitive single-use invite token.
  */
-export function formatBackendError(error: unknown, sensitiveSecret?: string): string {
+export function formatBackendError(
+  error: unknown,
+  sensitiveSecret?: string | readonly string[],
+): string {
   let raw = '操作失败，请稍后重试。';
   if (error instanceof Error && error.message.trim()) {
     raw = error.message.trim();
@@ -362,11 +506,7 @@ export function formatBackendError(error: unknown, sensitiveSecret?: string): st
     }
   }
 
-  const secret = sensitiveSecret?.trim();
-  if (secret && secret.length >= 4 && raw.includes(secret)) {
-    raw = raw.split(secret).join('***');
-  }
-  return sanitizePrivateAlias(raw);
+  return sanitizeSensitiveText(raw, sensitiveSecret);
 }
 
 function assertDesktop(): void {
@@ -481,6 +621,16 @@ export async function setHostMedia(quality: QualityMode, hardware: boolean): Pro
     quality: mode,
     hardware: hardware === true,
   });
+}
+
+export async function configureDesk(mode: DeskMode): Promise<void> {
+  assertDesktop();
+  await invoke<void>('configure_desk', { mode });
+}
+
+export async function rotateDesk(): Promise<void> {
+  assertDesktop();
+  await invoke<void>('rotate_desk');
 }
 
 export type DesktopSetting = 'background' | 'autostart' | 'notifications' | 'keepAwake';

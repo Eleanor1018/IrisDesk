@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { ClipboardEvent, FormEvent } from 'react';
 import { useDesktopSettings } from './lib/useDesktopSettings';
 import {
   AlertCircle,
   Check,
   ChevronDown,
+  ChevronUp,
   ClipboardPaste,
+  Clock,
   Copy,
   Eye,
   EyeOff,
@@ -13,21 +15,26 @@ import {
   Info,
   Laptop,
   Monitor,
+  Pause,
   Pencil,
+  Play,
   Plus,
   Radio,
+  RefreshCw,
   Server,
   Settings,
   ShieldCheck,
   Square,
   Trash2,
   Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
   INITIAL_IDLE_STATUS,
   PREVIEW_ACTION_MESSAGE,
   approveConnection,
+  configureDesk,
   dialPeer,
   dismissResult,
   fetchStatus,
@@ -41,6 +48,7 @@ import {
   pinPeer,
   rememberDevice,
   renamePeer,
+  rotateDesk,
   setDirectory,
   setHostMedia,
   setPeerAccess,
@@ -68,6 +76,22 @@ import { WakeButton } from './components/WakeButton';
 import { SessionPanel } from './components/SessionPanel';
 import { IrisMark, Segmented, Switch } from './components/UiParts';
 import {
+  classifyConnectInput,
+  decideDeskSync,
+  formatDeskInvite,
+  formatDeskNumber,
+  formatDeskNumberDraft,
+  formatDeskRemaining,
+  formatDeskRemainingAria,
+  isLegacyConnectKind,
+  parseDeskInvite,
+  resolveConnectSubmission,
+  resolveRightCardState,
+  sanitizeDeskPinDraft,
+  shouldShowPinField,
+} from './lib/desk';
+import type { DeskMode, NetworkMode } from './lib/desk';
+import {
   applyTheme,
   copyText,
   formatServerHost,
@@ -83,7 +107,6 @@ import {
 import type { Preferences, ThemeMode } from './lib/storage';
 
 type TabKey = 'connect' | 'devices' | 'settings';
-type NetworkMode = 'public' | 'lan';
 
 const NETWORK_MODE_STORAGE_KEY = 'irisdesk.networkMode';
 
@@ -109,14 +132,6 @@ function formatInviteRemaining(seconds: number): string {
   const mins = Math.floor(total / 60);
   const secs = total % 60;
   return `${mins}:${String(secs).padStart(2, '0')}`;
-}
-
-function isLanInvite(invite: string): boolean {
-  return invite.startsWith('iris-lan-v1.');
-}
-
-function isWanInvite(invite: string): boolean {
-  return invite.startsWith('WAN1-');
 }
 
 function formatEditableDirectoryUrl(value: string): string {
@@ -195,9 +210,18 @@ export function App() {
 
   const [viewerInvite, setViewerInvite] = useState('');
   const [viewerInviteShown, setViewerInviteShown] = useState(false);
+  const [viewerPin, setViewerPin] = useState('');
+  const [viewerPinShown, setViewerPinShown] = useState(false);
   const [selectedPeerId, setSelectedPeerId] = useState('');
   const [startingShare, setStartingShare] = useState(false);
   const [copiedShareInvite, setCopiedShareInvite] = useState('');
+  const [deskSyncing, setDeskSyncing] = useState(false);
+  const [deskRotating, setDeskRotating] = useState(false);
+  const [deskSyncError, setDeskSyncError] = useState('');
+  const [deskPinHidden, setDeskPinHidden] = useState(false);
+  const [copiedDeskInvite, setCopiedDeskInvite] = useState('');
+  const [copiedDeskId, setCopiedDeskId] = useState('');
+  const [advancedNetworkOpen, setAdvancedNetworkOpen] = useState(false);
   const [newDeviceName, setNewDeviceName] = useState('');
   const [newDeviceEndpoint, setNewDeviceEndpoint] = useState('');
   const [editingPeer, setEditingPeer] = useState<{ id: string; name: string } | null>(null);
@@ -229,8 +253,13 @@ export function App() {
   const mountedRef = useRef(true);
   const lastSyncedDirectoryRef = useRef('');
   const hostMediaErrorRef = useRef('');
+  const deskSyncSeqRef = useRef(0);
+  const deskRotateSeqRef = useRef(0);
   const shareCopyTimerRef = useRef<number | null>(null);
+  const deskCopyTimerRef = useRef<number | null>(null);
+  const deskIdCopyTimerRef = useRef<number | null>(null);
   const inviteInputRef = useRef<HTMLInputElement | null>(null);
+  const pinInputRef = useRef<HTMLInputElement | null>(null);
   const serviceInputRef = useRef<HTMLInputElement | null>(null);
   const directoryInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
@@ -335,8 +364,55 @@ export function App() {
       if (shareCopyTimerRef.current !== null) {
         window.clearTimeout(shareCopyTimerRef.current);
       }
+      if (deskCopyTimerRef.current !== null) {
+        window.clearTimeout(deskCopyTimerRef.current);
+      }
+      if (deskIdCopyTimerRef.current !== null) {
+        window.clearTimeout(deskIdCopyTimerRef.current);
+      }
     };
   }, []);
+
+  const syncDeskMode = useCallback(
+    async (mode: DeskMode) => {
+      if (!desktop) return;
+      const seq = ++deskSyncSeqRef.current;
+      setDeskSyncing(true);
+      setDeskSyncError('');
+      try {
+        await configureDesk(mode);
+        if (!mountedRef.current || seq !== deskSyncSeqRef.current) return;
+        await refreshStatus(true);
+      } catch (err) {
+        if (!mountedRef.current || seq !== deskSyncSeqRef.current) return;
+        if (mode === 'share') {
+          setDeskSyncError(formatBackendError(err));
+        }
+      } finally {
+        if (mountedRef.current && seq === deskSyncSeqRef.current) {
+          setDeskSyncing(false);
+        }
+      }
+    },
+    [desktop, refreshStatus],
+  );
+
+  const deskMode = decideDeskSync({
+    desktop,
+    hasStatus,
+    deskAvailable: status.deskAvailable,
+    networkMode,
+    deskEnabled: prefs.deskEnabled,
+  });
+  useEffect(() => {
+    if (deskMode) void syncDeskMode(deskMode);
+  }, [deskMode, syncDeskMode]);
+
+  useEffect(() => {
+    if (status.deskConnected || !prefs.deskEnabled || networkMode !== 'public') {
+      setDeskSyncError('');
+    }
+  }, [status.deskConnected, prefs.deskEnabled, networkMode]);
 
   useEffect(() => {
     setEditingPeer(null);
@@ -462,6 +538,44 @@ export function App() {
     isInlineHostWaiting && !statusStale ? formatInviteRemaining(status.inviteRemainingSecs) : '';
   const shareCopied = Boolean(liveShareInvite) && copiedShareInvite === liveShareInvite;
   const canMutateDesktop = desktop && hasStatus && !statusStale;
+  const rightCard = resolveRightCardState({
+    desktop,
+    hasStatus,
+    statusStale,
+    networkMode,
+    deskEnabled: prefs.deskEnabled,
+    deskSyncing,
+    deskSyncError,
+    pollError,
+    activePublicServer,
+    isInlineHostStarting,
+    isInlineHostWaiting,
+    startingShare,
+    deskAvailable: status.deskAvailable,
+    deskConnected: status.deskConnected,
+    deskNumber: status.deskNumber,
+    deskPin: status.deskPin,
+    deskRemainingSecs: status.deskRemainingSecs,
+    deskError: status.deskError,
+  });
+  const liveDeskInvite =
+    rightCard.mode === 'desk-ready' && !statusStale && !deskRotating && !deskSyncing
+      ? formatDeskInvite(status.deskNumber, status.deskPin)
+      : '';
+  const liveDeskNumber =
+    rightCard.mode === 'desk-ready' && !statusStale && !deskSyncing ? status.deskNumber : '';
+  const deskInviteCopied = Boolean(liveDeskInvite) && copiedDeskInvite === liveDeskInvite;
+  const deskIdCopied = Boolean(liveDeskNumber) && copiedDeskId === liveDeskNumber;
+  const deskInviteRemaining =
+    rightCard.mode === 'desk-ready' && !statusStale
+      ? formatDeskRemaining(status.deskRemainingSecs)
+      : '';
+  const deskInviteRemainingAria =
+    rightCard.mode === 'desk-ready' && !statusStale
+      ? formatDeskRemainingAria(status.deskRemainingSecs)
+      : '';
+  const deskBusy = deskSyncing || deskRotating;
+  const deskOfflineMessage = status.deskError || deskSyncError;
 
   useEffect(() => {
     if (shareCopyTimerRef.current !== null) {
@@ -470,6 +584,22 @@ export function App() {
     }
     setCopiedShareInvite('');
   }, [liveShareInvite]);
+
+  useEffect(() => {
+    if (deskCopyTimerRef.current !== null) {
+      window.clearTimeout(deskCopyTimerRef.current);
+      deskCopyTimerRef.current = null;
+    }
+    setCopiedDeskInvite('');
+  }, [liveDeskInvite]);
+
+  useEffect(() => {
+    if (deskIdCopyTimerRef.current !== null) {
+      window.clearTimeout(deskIdCopyTimerRef.current);
+      deskIdCopyTimerRef.current = null;
+    }
+    setCopiedDeskId('');
+  }, [liveDeskNumber]);
 
   const handleStop = useCallback(async () => {
     if (!desktop) {
@@ -545,6 +675,182 @@ export function App() {
     }, 0);
   }
 
+  function applyPrimaryInput(raw: string, inputEl?: HTMLInputElement | null) {
+    const parsed = parseDeskInvite(raw);
+    if (parsed) {
+      setViewerInvite(formatDeskNumber(parsed.deskNumber));
+      setViewerPin(parsed.deskPin);
+      setViewerInviteShown(false);
+      setActionError('');
+      return;
+    }
+    const nextKind = classifyConnectInput(raw);
+    if (isLegacyConnectKind(nextKind)) {
+      setViewerInvite(raw);
+      setViewerPin('');
+      return;
+    }
+    if (nextKind === 'desk-id') {
+      const prevCaret = inputEl?.selectionStart ?? null;
+      const digitsBeforeCaret =
+        prevCaret !== null ? raw.slice(0, prevCaret).replace(/\D/g, '').length : null;
+      const formatted = formatDeskNumberDraft(raw);
+      setViewerInvite(formatted);
+      if (inputEl && digitsBeforeCaret !== null) {
+        let nextCaret = formatted.length;
+        if (digitsBeforeCaret === 0) {
+          nextCaret = 0;
+        } else {
+          let seen = 0;
+          for (let i = 0; i < formatted.length; i++) {
+            if (/\d/.test(formatted[i] ?? '')) {
+              seen++;
+              if (seen === digitsBeforeCaret) {
+                nextCaret = i + 1;
+                break;
+              }
+            }
+          }
+        }
+        window.requestAnimationFrame(() => {
+          if (document.activeElement === inputEl) {
+            inputEl.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+      }
+      return;
+    }
+    setViewerInvite(raw);
+  }
+
+  function applyPinInput(raw: string) {
+    const parsed = parseDeskInvite(raw);
+    if (parsed) {
+      setViewerInvite(formatDeskNumber(parsed.deskNumber));
+      setViewerPin(parsed.deskPin);
+      setViewerInviteShown(false);
+      setActionError('');
+      return;
+    }
+    setViewerPin(sanitizeDeskPinDraft(raw));
+  }
+
+  function handleConnectFieldPaste(ev: ClipboardEvent<HTMLInputElement>) {
+    const pasted = ev.clipboardData?.getData('text') ?? '';
+    const parsed = parseDeskInvite(pasted);
+    if (parsed) {
+      ev.preventDefault();
+      setViewerInvite(formatDeskNumber(parsed.deskNumber));
+      setViewerPin(parsed.deskPin);
+      setViewerInviteShown(false);
+      setActionError('');
+      return;
+    }
+    const trimmed = pasted.trim();
+    if (isLegacyConnectKind(classifyConnectInput(trimmed))) {
+      ev.preventDefault();
+      setViewerInvite(trimmed);
+      setViewerPin('');
+      setActionError('');
+    }
+  }
+
+  function handleSetDeskEnabled(next: boolean) {
+    setDeskSyncError('');
+    if (!next) {
+      setCopiedDeskInvite('');
+      setCopiedDeskId('');
+      setDeskPinHidden(false);
+    }
+    updatePrefs({ deskEnabled: next });
+  }
+
+  async function handleRetryDesk() {
+    if (!desktop || deskBusy) return;
+    setActionError('');
+    if (!hasStatus) {
+      await refreshStatus(false);
+      return;
+    }
+    if (!status.deskAvailable || networkMode !== 'public' || !prefs.deskEnabled) {
+      await refreshStatus(false);
+      return;
+    }
+    await syncDeskMode('share');
+  }
+
+  async function handleRotateDesk() {
+    if (!desktop) {
+      setActionError(PREVIEW_ACTION_MESSAGE);
+      return;
+    }
+    if (
+      !hasStatus ||
+      statusStale ||
+      !status.deskAvailable ||
+      networkMode !== 'public' ||
+      !prefs.deskEnabled
+    ) {
+      return;
+    }
+    if (deskBusy) return;
+    const seq = ++deskRotateSeqRef.current;
+    setDeskRotating(true);
+    setActionError('');
+    setDeskSyncError('');
+    setCopiedDeskInvite('');
+    try {
+      await rotateDesk();
+      if (!mountedRef.current || seq !== deskRotateSeqRef.current) return;
+      await refreshStatus(false);
+    } catch (err) {
+      if (!mountedRef.current || seq !== deskRotateSeqRef.current) return;
+      setActionError(formatBackendError(err, status.deskPin ? [status.deskPin] : undefined));
+    } finally {
+      if (mountedRef.current && seq === deskRotateSeqRef.current) {
+        setDeskRotating(false);
+      }
+    }
+  }
+
+  async function handleCopyDeskInvite() {
+    const code = liveDeskInvite;
+    if (!code || statusStale || deskBusy) return;
+    const ok = await copyText(code);
+    if (!mountedRef.current) return;
+    if (!ok) {
+      setActionError('无法复制到剪贴板，请手动复制。');
+      return;
+    }
+    setCopiedDeskInvite(code);
+    if (deskCopyTimerRef.current !== null) {
+      window.clearTimeout(deskCopyTimerRef.current);
+    }
+    deskCopyTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopiedDeskInvite('');
+      deskCopyTimerRef.current = null;
+    }, 1800);
+  }
+
+  async function handleCopyDeskId() {
+    const number = liveDeskNumber;
+    if (!number || statusStale || deskSyncing) return;
+    const ok = await copyText(number);
+    if (!mountedRef.current) return;
+    if (!ok) {
+      setActionError('无法复制到剪贴板，请手动复制。');
+      return;
+    }
+    setCopiedDeskId(number);
+    if (deskIdCopyTimerRef.current !== null) {
+      window.clearTimeout(deskIdCopyTimerRef.current);
+    }
+    deskIdCopyTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopiedDeskId('');
+      deskIdCopyTimerRef.current = null;
+    }, 1800);
+  }
+
   async function handleConnect(ev: FormEvent) {
     ev.preventDefault();
     if (!desktop) {
@@ -565,56 +871,52 @@ export function App() {
       }
       expectedPeer = matched.id;
     }
-    const invite = viewerInvite.trim();
-    if (!invite) {
-      setActionError('请输入共享码。');
-      inviteInputRef.current?.focus();
+    const resolved = resolveConnectSubmission({
+      rawTarget: viewerInvite,
+      rawPin: viewerPin,
+      networkMode,
+      activePublicServer,
+      hasValidPublicServer: Boolean(activePublicServer) && isValidWssUrl(activePublicServer),
+      deskAvailable: status.deskAvailable,
+      effectiveIdentity,
+    });
+    if (!resolved.ok) {
+      setActionError(resolved.error);
+      if (resolved.focus === 'pin') {
+        pinInputRef.current?.focus();
+      } else {
+        inviteInputRef.current?.focus();
+      }
       return;
-    }
-    let server = '';
-    if (isLanInvite(invite)) {
-      server = '';
-    } else if (isWanInvite(invite)) {
-      if (!activePublicServer || !isValidWssUrl(activePublicServer)) {
-        setActionError('公网共享码需要先配置公网服务。');
-        return;
-      }
-      server = activePublicServer;
-    } else if (networkMode === 'public') {
-      if (!activePublicServer || !isValidWssUrl(activePublicServer)) {
-        setActionError('请先配置公网服务，或切换至局域网。');
-        return;
-      }
-      server = activePublicServer;
-    } else {
-      server = '';
     }
     setBusy(true);
     setActionError('');
     try {
       await startSession({
         role: 'viewer',
-        invite,
-        server,
+        invite: resolved.invite,
+        server: resolved.server,
         quality: prefs.quality,
         hardware: prefs.hardware,
-        relay: Boolean(server) && prefs.relay,
+        relay: Boolean(resolved.server) && prefs.relay,
         pixelPerfect: prefs.pixelPerfect,
         clipboard: prefs.clipboard,
-        identity: effectiveIdentity,
+        identity: resolved.identity,
         expectedPeer,
       });
       setViewerInvite('');
       setViewerInviteShown(false);
+      setViewerPin('');
+      setViewerPinShown(false);
       await refreshStatus(false);
     } catch (err) {
-      setActionError(formatBackendError(err, invite));
+      setActionError(formatBackendError(err, resolved.secrets));
     } finally {
       if (mountedRef.current) setBusy(false);
     }
   }
 
-  async function handleShare() {
+  async function handleShare(switchToConnect = false) {
     if (!desktop) {
       setActionError(PREVIEW_ACTION_MESSAGE);
       return;
@@ -635,6 +937,9 @@ export function App() {
     setBusy(true);
     setStartingShare(true);
     setActionError('');
+    if (switchToConnect) {
+      setTab('connect');
+    }
     try {
       await startSession({
         role: 'host',
@@ -650,7 +955,14 @@ export function App() {
       });
       await refreshStatus(false);
     } catch (err) {
-      setActionError(formatBackendError(err));
+      setActionError(
+        formatBackendError(
+          err,
+          server && (hasCredentialPath(server) || isPrivateServiceAlias(server))
+            ? server
+            : undefined,
+        ),
+      );
     } finally {
       if (mountedRef.current) {
         setStartingShare(false);
@@ -687,7 +999,30 @@ export function App() {
       inviteInputRef.current?.focus();
       return;
     }
-    setViewerInvite(text.trim());
+    const trimmed = text.trim();
+    const parsed = parseDeskInvite(trimmed);
+    if (parsed) {
+      setViewerInvite(formatDeskNumber(parsed.deskNumber));
+      setViewerPin(parsed.deskPin);
+      setViewerInviteShown(false);
+      return;
+    }
+    const kind = classifyConnectInput(trimmed);
+    if (isLegacyConnectKind(kind)) {
+      setViewerInvite(trimmed);
+      setViewerPin('');
+      return;
+    }
+    if (kind === 'desk-id') {
+      setViewerInvite(formatDeskNumberDraft(trimmed));
+      if (!viewerPin.trim()) {
+        window.setTimeout(() => {
+          pinInputRef.current?.focus();
+        }, 0);
+      }
+      return;
+    }
+    setViewerInvite(trimmed);
   }
 
   async function handleApprove() {
@@ -1267,6 +1602,8 @@ export function App() {
       if (!mountedRef.current) return;
       setViewerInvite('');
       setViewerInviteShown(false);
+      setViewerPin('');
+      setViewerPinShown(false);
       setTab('connect');
       await refreshStatus(false);
     } catch (err) {
@@ -1409,8 +1746,22 @@ export function App() {
     desktop && !busy && !isSessionActive && !startingShare && isPeerOnline(peer);
   const recentPeers = status.peers.slice(0, 3);
   const leftCardDisabled = busy || isInlineHostActive;
+  const activeSelectedPeer = findSavedPeerById(status.peers, selectedPeerId);
+  const selectedPeerMissing = Boolean(selectedPeerId) && !activeSelectedPeer;
+  const connectInputKind = classifyConnectInput(viewerInvite);
+  const showPinField = shouldShowPinField(viewerInvite, networkMode);
+  const maskPrimaryInput =
+    isLegacyConnectKind(connectInputKind) ||
+    connectInputKind === 'desk-invite-invalid' ||
+    (connectInputKind === 'empty' && networkMode === 'lan');
+  const canSubmitConnect =
+    canMutateDesktop &&
+    !leftCardDisabled &&
+    !selectedPeerMissing &&
+    Boolean(viewerInvite.trim()) &&
+    (connectInputKind !== 'desk-id' || Boolean(viewerPin.trim()));
   const publicServiceMissing =
-    networkMode === 'public' && !activePublicServer && (!desktop || hasStatus);
+    networkMode === 'public' && !activePublicServer && hasStatus && !status.deskAvailable;
   const activeServiceLabel = activePublicServer
     ? isPrivateServiceAlias(activePublicServer)
       ? '专属公网服务'
@@ -1438,8 +1789,6 @@ export function App() {
         : status.presence === 'offline'
           ? 'status-dot is-err'
           : 'status-dot is-off';
-  const activeSelectedPeer = findSavedPeerById(status.peers, selectedPeerId);
-  const selectedPeerMissing = Boolean(selectedPeerId) && !activeSelectedPeer;
   const approvalSavedPeer = findSavedPeerById(status.peers, status.peerId);
   const activeApprovalId = status.approvalId.trim();
   const approvalControl =
@@ -1453,18 +1802,19 @@ export function App() {
     status.clipboardRequested
       ? approvalDraft.clipboard
       : false;
+  const deskSecretList = status.deskPin ? [status.deskPin] : undefined;
   const backendErrorText =
     hasStatus && !statusStale && status.phase === 'error'
-      ? formatBackendError(status.message.trim() || '连接已中断。')
+      ? formatBackendError(status.message.trim() || '连接已中断。', deskSecretList)
       : '';
   const idleNoticeText =
     wakeNotice ||
     (hasStatus && !statusStale && status.phase === 'idle' && status.message.trim()
-      ? formatBackendError(status.message.trim())
+      ? formatBackendError(status.message.trim(), deskSecretList)
       : '');
   const serviceErrorText =
     hasStatus && !statusStale && status.serviceError
-      ? formatBackendError(status.serviceError)
+      ? formatBackendError(status.serviceError, deskSecretList)
       : '';
   const localErrorText = actionError || pollError;
   const bannerMessage = localErrorText || backendErrorText;
@@ -1733,52 +2083,116 @@ export function App() {
                             </div>
                           ) : null}
 
-                          <label htmlFor="viewer-invite-input" className="field-caption">
-                            共享码
-                          </label>
-                          <div className="invite-field">
-                            <input
-                              ref={inviteInputRef}
-                              id="viewer-invite-input"
-                              type={viewerInviteShown ? 'text' : 'password'}
-                              className="invite-input"
-                              value={viewerInvite}
-                              disabled={leftCardDisabled}
-                              onChange={(ev) => setViewerInvite(ev.target.value)}
-                              placeholder="输入或粘贴共享码"
-                              autoComplete="off"
-                              spellCheck={false}
-                            />
-                            <button
-                              type="button"
-                              className="icon-btn-sm"
-                              disabled={leftCardDisabled}
-                              aria-label={viewerInviteShown ? '隐藏共享码' : '显示共享码'}
-                              onClick={() => setViewerInviteShown((shown) => !shown)}
-                            >
-                              {viewerInviteShown ? <EyeOff size={16} /> : <Eye size={16} />}
-                            </button>
-                            <button
-                              type="button"
-                              className="icon-btn-sm"
-                              disabled={leftCardDisabled}
-                              aria-label="粘贴共享码"
-                              onClick={() => void handlePasteInvite()}
-                            >
-                              <ClipboardPaste size={16} />
-                            </button>
+                          <div className="field-group">
+                            <label htmlFor="viewer-invite-input" className="field-caption">
+                              {showPinField ? '设备 ID 或共享码' : '共享码'}
+                            </label>
+                            <div className="invite-field">
+                              <input
+                                ref={inviteInputRef}
+                                id="viewer-invite-input"
+                                type={maskPrimaryInput && !viewerInviteShown ? 'password' : 'text'}
+                                className={
+                                  connectInputKind === 'desk-id'
+                                    ? 'invite-input is-desk-id'
+                                    : 'invite-input'
+                                }
+                                value={viewerInvite}
+                                disabled={leftCardDisabled}
+                                onPaste={handleConnectFieldPaste}
+                                onChange={(ev) =>
+                                  applyPrimaryInput(ev.target.value, ev.currentTarget)
+                                }
+                                onKeyDown={(ev) => {
+                                  if (
+                                    ev.key === 'Enter' &&
+                                    showPinField &&
+                                    connectInputKind === 'desk-id' &&
+                                    !viewerPin.trim()
+                                  ) {
+                                    ev.preventDefault();
+                                    pinInputRef.current?.focus();
+                                  }
+                                }}
+                                placeholder={showPinField ? '9 位设备 ID 或共享码' : '输入或粘贴共享码'}
+                                autoComplete="off"
+                                spellCheck={false}
+                              />
+                              {maskPrimaryInput ? (
+                                <button
+                                  type="button"
+                                  className="icon-btn-sm"
+                                  disabled={leftCardDisabled}
+                                  aria-label={viewerInviteShown ? '隐藏共享码' : '显示共享码'}
+                                  onClick={() => setViewerInviteShown((shown) => !shown)}
+                                >
+                                  {viewerInviteShown ? <EyeOff size={16} /> : <Eye size={16} />}
+                                </button>
+                              ) : viewerInvite ? (
+                                <button
+                                  type="button"
+                                  className="icon-btn-sm"
+                                  disabled={leftCardDisabled}
+                                  aria-label="清空设备 ID"
+                                  onClick={() => {
+                                    setViewerInvite('');
+                                    inviteInputRef.current?.focus();
+                                  }}
+                                >
+                                  <X size={15} />
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="icon-btn-sm"
+                                disabled={leftCardDisabled}
+                                aria-label="粘贴设备 ID 或共享码"
+                                onClick={() => void handlePasteInvite()}
+                              >
+                                <ClipboardPaste size={16} />
+                              </button>
+                            </div>
                           </div>
+
+                          {showPinField ? (
+                            <div className="field-group">
+                              <label htmlFor="viewer-pin-input" className="field-caption">
+                                临时验证码
+                              </label>
+                              <div className="invite-field">
+                                <input
+                                  ref={pinInputRef}
+                                  id="viewer-pin-input"
+                                  type={viewerPinShown ? 'text' : 'password'}
+                                  className="invite-input is-desk-pin"
+                                  value={viewerPin}
+                                  disabled={leftCardDisabled}
+                                  onPaste={handleConnectFieldPaste}
+                                  onChange={(ev) => applyPinInput(ev.target.value)}
+                                  placeholder="10 位验证码"
+                                  autoComplete="off"
+                                  autoCorrect="off"
+                                  autoCapitalize="characters"
+                                  spellCheck={false}
+                                />
+                                <button
+                                  type="button"
+                                  className="icon-btn-sm"
+                                  disabled={leftCardDisabled}
+                                  aria-label={viewerPinShown ? '隐藏临时验证码' : '显示临时验证码'}
+                                  onClick={() => setViewerPinShown((shown) => !shown)}
+                                >
+                                  {viewerPinShown ? <EyeOff size={16} /> : <Eye size={16} />}
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
                         </div>
 
                         <button
                           type="submit"
                           className="btn btn-filled btn-block"
-                          disabled={
-                            !canMutateDesktop ||
-                            leftCardDisabled ||
-                            !viewerInvite.trim() ||
-                            selectedPeerMissing
-                          }
+                          disabled={!canSubmitConnect}
                         >
                           连接
                         </button>
@@ -1843,7 +2257,9 @@ export function App() {
                       className={
                         isInlineHostActive
                           ? 'hero-card hero-card-share is-hosting'
-                          : 'hero-card hero-card-share'
+                          : rightCard.mode === 'desk-ready'
+                            ? 'hero-card hero-card-share is-desk-ready'
+                            : 'hero-card hero-card-share'
                       }
                       aria-live="polite"
                     >
@@ -1854,7 +2270,8 @@ export function App() {
                           </div>
                           <h2 className="card-title">共享本机</h2>
                         </div>
-                        {isInlineHostActive ? (
+                        {rightCard.mode === 'legacy-waiting' ||
+                        rightCard.mode === 'legacy-starting' ? (
                           <span className="presence-pill">
                             <span
                               className={
@@ -1864,15 +2281,45 @@ export function App() {
                             <span>
                               {statusStale
                                 ? '状态过期'
-                                : isInlineHostWaiting
+                                : rightCard.mode === 'legacy-waiting'
                                   ? '等待连接'
                                   : '生成中'}
                             </span>
                           </span>
+                        ) : rightCard.mode === 'desk-ready' ? (
+                          <span className="presence-pill">
+                            <span className="status-dot is-live" />
+                            <span>在线</span>
+                          </span>
+                        ) : rightCard.mode === 'desk-connecting' ||
+                          rightCard.mode === 'desk-updating' ||
+                          rightCard.mode === 'booting' ? (
+                          <span className="presence-pill">
+                            <span className="status-dot is-pulse" />
+                            <span>
+                              {rightCard.mode === 'desk-updating' ? '更新中' : '连接中'}
+                            </span>
+                          </span>
+                        ) : rightCard.mode === 'desk-offline' ||
+                          rightCard.mode === 'boot-offline' ? (
+                          <span className="presence-pill">
+                            <span className="status-dot is-err" />
+                            <span>离线</span>
+                          </span>
+                        ) : rightCard.mode === 'desk-stale' ? (
+                          <span className="presence-pill">
+                            <span className="status-dot is-warn" />
+                            <span>状态过期</span>
+                          </span>
+                        ) : rightCard.mode === 'desk-paused' ? (
+                          <span className="presence-pill">
+                            <span className="status-dot is-off" />
+                            <span>已暂停</span>
+                          </span>
                         ) : null}
                       </div>
 
-                      {isInlineHostWaiting ? (
+                      {rightCard.mode === 'legacy-waiting' ? (
                         <>
                           <div className="share-hosting-body">
                             <div className="share-code-box">
@@ -1934,7 +2381,7 @@ export function App() {
                             </button>
                           </div>
                         </>
-                      ) : isInlineHostStarting || startingShare ? (
+                      ) : rightCard.mode === 'legacy-starting' ? (
                         <>
                           <div className="share-hosting-body is-starting">
                             <div className="share-halo">
@@ -1961,6 +2408,276 @@ export function App() {
                             <span>取消</span>
                           </button>
                         </>
+                      ) : rightCard.mode === 'desk-ready' ? (
+                        <>
+                          <div className="desk-ready-body">
+                            <div className="desk-credential-card is-id">
+                              <div className="desk-credential-head">
+                                <span className="field-caption">设备 ID</span>
+                                <button
+                                  type="button"
+                                  className="icon-btn-sm"
+                                  disabled={statusStale || deskSyncing || !liveDeskNumber}
+                                  aria-label={deskIdCopied ? '已复制设备 ID' : '复制设备 ID'}
+                                  onClick={() => void handleCopyDeskId()}
+                                >
+                                  {deskIdCopied ? <Check size={14} /> : <Copy size={14} />}
+                                </button>
+                              </div>
+                              <div
+                                className="desk-id-value"
+                                aria-label={formatDeskNumber(status.deskNumber)}
+                              >
+                                <span className="desk-id-group">
+                                  {status.deskNumber.slice(0, 3)}
+                                </span>
+                                <span className="desk-id-group">
+                                  {status.deskNumber.slice(3, 6)}
+                                </span>
+                                <span className="desk-id-group">
+                                  {status.deskNumber.slice(6, 9)}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="desk-credential-card is-pin">
+                              <div className="desk-credential-head">
+                                <span className="field-caption">临时验证码</span>
+                                <div className="desk-pin-meta">
+                                  {deskInviteRemaining ? (
+                                    <span
+                                      className="desk-ttl-pill"
+                                      role="timer"
+                                      aria-live="off"
+                                      aria-label={deskInviteRemainingAria}
+                                    >
+                                      <Clock size={12} aria-hidden="true" />
+                                      <span aria-hidden="true">{deskInviteRemaining}</span>
+                                    </span>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    className="icon-btn-sm"
+                                    aria-label={
+                                      deskPinHidden ? '显示临时验证码' : '隐藏临时验证码'
+                                    }
+                                    onClick={() => setDeskPinHidden((hidden) => !hidden)}
+                                  >
+                                    {deskPinHidden ? <Eye size={14} /> : <EyeOff size={14} />}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-btn-sm"
+                                    disabled={deskBusy || statusStale}
+                                    aria-label="刷新临时验证码"
+                                    onClick={() => void handleRotateDesk()}
+                                  >
+                                    <RefreshCw
+                                      size={14}
+                                      className={deskRotating ? 'desk-spin' : undefined}
+                                    />
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="desk-pin-value">
+                                {deskPinHidden ? (
+                                  <span className="desk-pin-masked" aria-label="验证码已隐藏">
+                                    ••••• •••••
+                                  </span>
+                                ) : (
+                                  <span className="desk-pin-groups">
+                                    <span className="desk-pin-group">
+                                      {status.deskPin.slice(0, 5)}
+                                    </span>
+                                    <span className="desk-pin-group">
+                                      {status.deskPin.slice(5, 10)}
+                                    </span>
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="desk-actions">
+                            <button
+                              type="button"
+                              className="btn btn-filled"
+                              disabled={statusStale || deskBusy || !liveDeskInvite}
+                              onClick={() => void handleCopyDeskInvite()}
+                            >
+                              {deskInviteCopied ? <Check size={15} /> : <Copy size={15} />}
+                              <span>{deskInviteCopied ? '已复制' : '复制连接信息'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-tonal-subtle"
+                              onClick={() => handleSetDeskEnabled(false)}
+                            >
+                              <Pause size={14} />
+                              <span>暂停</span>
+                            </button>
+                          </div>
+                        </>
+                      ) : rightCard.mode === 'booting' ? (
+                        <div className="share-hosting-body is-starting">
+                          <div className="share-halo">
+                            <IrisMark size={40} />
+                          </div>
+                          <div className="share-waiting-row">
+                            <div className="share-progress-track" aria-hidden="true">
+                              <div className="share-progress-bar" />
+                            </div>
+                            <div className="share-waiting-label">
+                              <span className="status-dot is-pulse" />
+                              <span>正在连接</span>
+                            </div>
+                          </div>
+                        </div>
+                      ) : rightCard.mode === 'boot-offline' ? (
+                        <>
+                          <div className="desk-state-body">
+                            <div className="share-halo is-muted">
+                              <WifiOff size={28} />
+                            </div>
+                            <div className="share-waiting-label">
+                              <span className="status-dot is-err" />
+                              <span>离线 · 自动重试中</span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-tonal btn-block"
+                            onClick={() => void handleRetryDesk()}
+                          >
+                            <RefreshCw size={15} />
+                            <span>重试</span>
+                          </button>
+                        </>
+                      ) : rightCard.mode === 'desk-connecting' ||
+                        rightCard.mode === 'desk-updating' ? (
+                        <>
+                          <div className="share-hosting-body is-starting">
+                            <div className="share-halo">
+                              <IrisMark size={40} />
+                            </div>
+                            <div className="share-waiting-row">
+                              <div className="share-progress-track" aria-hidden="true">
+                                <div className="share-progress-bar" />
+                              </div>
+                              <div className="share-waiting-label">
+                                <span className="status-dot is-pulse" />
+                                <span>
+                                  {rightCard.mode === 'desk-updating'
+                                    ? '正在更新验证码'
+                                    : '正在连接'}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                          <div className="desk-actions">
+                            {rightCard.mode === 'desk-updating' ? (
+                              <button
+                                type="button"
+                                className="btn btn-tonal"
+                                disabled={deskBusy || statusStale}
+                                onClick={() => void handleRotateDesk()}
+                              >
+                                <RefreshCw
+                                  size={15}
+                                  className={deskRotating ? 'desk-spin' : undefined}
+                                />
+                                <span>刷新</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-tonal"
+                                disabled={deskBusy}
+                                onClick={() => void handleRetryDesk()}
+                              >
+                                <RefreshCw
+                                  size={15}
+                                  className={deskSyncing ? 'desk-spin' : undefined}
+                                />
+                                <span>重试</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-tonal-subtle"
+                              onClick={() => handleSetDeskEnabled(false)}
+                            >
+                              <Pause size={14} />
+                              <span>暂停</span>
+                            </button>
+                          </div>
+                        </>
+                      ) : rightCard.mode === 'desk-offline' ||
+                        rightCard.mode === 'desk-stale' ? (
+                        <>
+                          <div className="desk-state-body">
+                            <div className="share-halo is-muted">
+                              <WifiOff size={28} />
+                            </div>
+                            <div className="share-waiting-label">
+                              <span
+                                className={
+                                  rightCard.mode === 'desk-stale'
+                                    ? 'status-dot is-warn'
+                                    : 'status-dot is-err'
+                                }
+                              />
+                              <span>
+                                {rightCard.mode === 'desk-stale'
+                                  ? '等待状态同步'
+                                  : '离线 · 自动重试中'}
+                              </span>
+                            </div>
+                            {rightCard.mode === 'desk-offline' && deskOfflineMessage ? (
+                              <div className="desk-error-line" title={deskOfflineMessage}>
+                                {deskOfflineMessage}
+                              </div>
+                            ) : null}
+                          </div>
+                          <div className="desk-actions">
+                            <button
+                              type="button"
+                              className="btn btn-tonal"
+                              disabled={deskBusy}
+                              onClick={() => void handleRetryDesk()}
+                            >
+                              <RefreshCw
+                                size={15}
+                                className={deskSyncing ? 'desk-spin' : undefined}
+                              />
+                              <span>重试</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-tonal-subtle"
+                              onClick={() => handleSetDeskEnabled(false)}
+                            >
+                              <Pause size={14} />
+                              <span>暂停</span>
+                            </button>
+                          </div>
+                        </>
+                      ) : rightCard.mode === 'desk-paused' ? (
+                        <>
+                          <div className="share-visual">
+                            <div className="share-halo is-paused">
+                              <IrisMark size={44} />
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn-tonal btn-block"
+                            onClick={() => handleSetDeskEnabled(true)}
+                          >
+                            <Play size={14} fill="currentColor" />
+                            <span>恢复</span>
+                          </button>
+                        </>
                       ) : (
                         <>
                           <div className="share-visual">
@@ -1968,14 +2685,26 @@ export function App() {
                               <IrisMark size={44} />
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            className="btn btn-tonal btn-block"
-                            disabled={!publicServiceMissing && (!canMutateDesktop || busy)}
-                            onClick={publicServiceMissing ? () => openServiceSettings() : () => void handleShare()}
-                          >
-                            {publicServiceMissing ? '前往设置' : '生成共享码'}
-                          </button>
+                          <div className="share-idle-actions">
+                            <button
+                              type="button"
+                              className="btn btn-tonal btn-block"
+                              disabled={publicServiceMissing || !canMutateDesktop || busy}
+                              onClick={() => void handleShare()}
+                            >
+                              生成共享码
+                            </button>
+                            {rightCard.showSelfHostedSettingsLink ? (
+                              <button
+                                type="button"
+                                className="btn btn-text-sm share-settings-entry"
+                                onClick={openServiceSettings}
+                              >
+                                <Settings size={14} />
+                                <span>配置公网服务</span>
+                              </button>
+                            ) : null}
+                          </div>
                         </>
                       )}
                     </section>
@@ -2317,6 +3046,16 @@ export function App() {
                           </button>
                         </div>
                       </div>
+                      {status.deskAvailable ? (
+                        <div className="setting-row">
+                          <span className="setting-label">临时协助</span>
+                          <Switch
+                            checked={prefs.deskEnabled}
+                            ariaLabel="临时协助"
+                            onChange={(enabled) => handleSetDeskEnabled(enabled)}
+                          />
+                        </div>
+                      ) : null}
                       <div className="setting-row">
                         <span className="setting-label">强制中继</span>
                         <Switch
@@ -2632,6 +3371,46 @@ export function App() {
                         </form>
                       </div>
                     </section>
+                    {status.deskAvailable ? (
+                      <section className="panel-card advanced-card">
+                        <button
+                          type="button"
+                          className="advanced-trigger"
+                          aria-expanded={advancedNetworkOpen}
+                          aria-controls="network-advanced-panel"
+                          onClick={() => setAdvancedNetworkOpen((open) => !open)}
+                        >
+                          <span className="subsection-title">高级</span>
+                          {advancedNetworkOpen ? (
+                            <ChevronUp size={16} />
+                          ) : (
+                            <ChevronDown size={16} />
+                          )}
+                        </button>
+                        {advancedNetworkOpen ? (
+                          <div id="network-advanced-panel" className="advanced-body">
+                            <div className="setting-row">
+                              <span className="setting-label">兼容旧版共享码</span>
+                              <button
+                                type="button"
+                                className="btn btn-tonal-sm"
+                                disabled={
+                                  !canMutateDesktop ||
+                                  busy ||
+                                  isSessionActive ||
+                                  startingShare ||
+                                  (networkMode === 'public' &&
+                                    (!activePublicServer || !isValidWssUrl(activePublicServer)))
+                                }
+                                onClick={() => void handleShare(true)}
+                              >
+                                生成共享码
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </section>
+                    ) : null}
                   </>
                 )}
                 {page === 'media' && (

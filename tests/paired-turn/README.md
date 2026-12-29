@@ -2,6 +2,8 @@
 
 本机运行两个临时客户端、IrisDesk 在线目录、CrossDesk 信令和 Pion TURN/TCP。默认测试从已配对状态开始，两个身份预先互存到独立的内存数据库。会话建立并完成首帧确认后，夹具关闭本次测试已经建立的中继 TCP 连接，保留监听端口与信令，等待双方自行恢复。全程使用真实 MiniRTC，不改动心跳、超时或重连状态。
 
+可加 `--ipv6-wss` 让两端通过 `[::1]` 建立信令及目录连接，证书同时包含两种回环地址。例如 `python3 tests/paired-turn/verify.py --ipv6-wss --slow-turn --handover drop` 可检查断线后能否重新登录和出画。测试中继仍使用 IPv4，公网 IPv6 媒体需要另行验收。
+
 ## 准备
 
 已在 Apple Silicon macOS 上实测。Linux 需另行实机验证。使用匹配源码的 IrisDesk 仓库、Rust、Python 3.10+ 和 OpenSSL 3。首次构建原生库及测试服务还需要项目构建工具、Xmake 和 Go 1.24+，详见仓库的 `scripts/wss/README.md`。
@@ -23,6 +25,55 @@ cargo fetch --locked --manifest-path server/Cargo.toml
 python3 tests/paired-turn/verify.py
 ```
 
+## 零配置短码验收
+
+从空的服务配置和 SQLite 地址簿启动两个合成桌面，调用桌面应用的 `desk::reconfigure` 和 `configure_desk`。登录前尝试拨号须提示稍后重试。两端分别取得自己的设备号和专属连接地址。主控端启动时暂停临时协助，必须能主动连接且不发布验证码，随后开启临时协助验证反向连接。测试依次检查错误码拒绝、首次批准控制、停止后旧码失效、反向短码仅观看，以及从设备列表再次拨号。三次会话都必须核对双方确认码、重新审批、解码画面并干净停止。只有第一次获准控制后可以接收合成键鼠和中文输入。首次展示之前，地址簿必须为空。
+
+### 本机回环
+
+按上文准备本地服务和原生库。使用装有网关依赖 `websockets`、`cryptography` 的 Python 3.11+ 环境。可参考 [部署用版本](../../deploy/acme-requirements.txt)。
+
+```sh
+python3 -B tests/paired-turn/desk.py --loopback --target-dir ./target/desk-loop
+```
+
+本机会启动真实的 TLS 网关、Unix 套接字转发、在线目录、CrossDesk 和 TURN/TCP。网关使用内存数据库，最后检查两个设备都已完成相互配对。临时 CA 只供本次构建的测试客户端使用。此模式强制两端走本机中继，忽略外部部署地址和持久测试身份。
+
+### 指定部署
+
+只在有权测试的独立部署上使用 `--live`。它会注册两台测试设备并发起三次会话，消耗注册和中继配额。先将环境变量 `IRISDESK_DESK_ORIGIN` 设为公开的 `wss://主机:端口`，不含路径、令牌或查询参数。该地址在构建时写入测试程序，连接使用系统证书验证。
+
+```sh
+export IRIS_DESK_TEST_DIR="$(mktemp -d)"
+python3 -B tests/paired-turn/desk.py --build-only --target-dir ./target/desk-live
+python3 -B tests/paired-turn/desk.py --live --no-build --target-dir ./target/desk-live
+```
+
+`--build-only` 只离线编译。省略 `--no-build` 可在运行前重建。默认由双方自动选路，添加 `--mode relay` 可强制双方走中继。更换地址、路由模式或源码后需要重建。回环与指定部署应使用不同的构建目录。
+
+重复运行时沿用同一个 `IRIS_DESK_TEST_DIR`。这个当前用户独占的目录（权限 `0700`）只保留 `iris-desk-test-seeds.bin` 中的两份随机测试密钥种子。种子通过标准输入传入，每次仍从空地址簿开始。未指定该变量时，每次运行都会生成新身份。结束后可删除专用种子文件和空目录，服务端的测试注册需另行管理。脚本只转述预定义的测试阶段及链路类型，不输出应用日志、地址、设备号、验证码和邀请。
+
+## 点击到解码画面的延迟
+
+```sh
+python3 -B tests/paired-turn/verify.py --interaction-latency
+python3 -B tests/paired-turn/verify.py --interaction-latency --slow-turn
+```
+
+两端使用流畅模式并强制 TURN/TCP。测试源以 60 Hz 节奏生成 960 × 540 的移动画面。首帧和控制权限确认后，主控向窗口事件队列发送合成点击，被控输入替身收到按下事件后，在后续采集帧绘制互补亮度条码。条码包含点击序号、采集帧序号和校验字节。主控在 `View::tick` 收到匹配的真实解码像素才算完成。每次只保留一个未完成的点击，4 秒内未匹配即失败。此场景单独运行，不触发断线。
+
+同一进程的单调时钟记录各阶段。预热 4 次，再测 40 次。`LATENCY` 分别输出各列的 p50 和 p95，单位为毫秒。
+
+| 字段 | 计时区间 |
+| --- | --- |
+| `input` | 主控点击入队到被控输入替身应用 |
+| `capture` | 应用到首次采集含该点击的画面 |
+| `skipped` | 首次采集到主控最先识别出的那一帧的采集时刻 |
+| `video` | 该帧采集完成到主控识别，包含编码、中继、解码和窗口取帧 |
+| `total` | 主控点击入队到匹配画面到达，按每次操作直接计时 |
+
+慢中继给两个下行方向各加入 290 毫秒延迟，检查 `input` 和 `video` 的中位数各至少达到 280 毫秒。各列独立排序，分位数不能直接相加。计时从事件进入主控队列开始，未覆盖真实窗口轮询（空闲时等待上限为 6 毫秒）和主线程调度。结果覆盖本机回环，不采集真实输入，不包含系统注入、真实应用绘制、屏幕采集及显示器刷新。
+
 ## 手机主控回环
 
 ```sh
@@ -35,6 +86,7 @@ python3 tests/paired-turn/verify.py --mobile
 
 ```sh
 python3 tests/paired-turn/verify.py --first-share
+python3 tests/paired-turn/verify.py --first-share --slow-turn
 ```
 
 两台临时设备各自启用身份与在线目录，从空数据库开始。回环代理要求信令和在线目录都使用同一随机私有路径。共享端选择服务别名，主控端只输入一次性邀请码，后端负责选择默认服务。双方核对后首次允许控制，夹具在解码后暂停展示，检查此时双方都没有联系人。首帧展示并确认后，两端应互相显示为在线，权限均为每次询问。断开后从设备列表再次拨号，必须重新确认。第二次只允许观看，验证没有新增键鼠输入，数据库也没有私有路径或邀请码。
@@ -45,7 +97,7 @@ python3 tests/paired-turn/verify.py --first-share
 
 夹具还会模拟免确认时采集启动超过 2 秒、剪贴板写入失败以及手动和设备列表呼叫被拒绝。检查慢启动和写入失败时仍能传输画面、双方均可主动结束会话并看到正确提示、拒绝后不启动采集。系统采集、输入和剪贴板由测试替身提供。
 
-此场景可复用 `--target-dir`，单独运行，不叠加断网或延迟选项。
+双向传输各使用 786539 字节的文件。传输进行中，主控发送一次按下、抬起和释放全部按键。夹具要求被控端按序收到这些事件，文件随后继续传输，最后逐字节校验。可加 `--slow-turn` 检查移动画面与文件共用高延迟中继时的响应。每个下行方向额外延迟 290 毫秒，未限定链路带宽。此场景可复用 `--target-dir`，不叠加额外断网选项。
 
 ## 静态文字清晰度
 

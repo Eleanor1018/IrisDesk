@@ -1,5 +1,6 @@
 //! Copy native buffers before returning from the callback.
 mod rtc;
+use crossbeam_channel::{bounded, Receiver, Sender};
 pub use rtc::{Event, Peer};
 use std::sync::{Arc, Mutex};
 
@@ -32,13 +33,37 @@ impl Frame {
 }
 
 #[derive(Default, Clone)]
-pub struct Latest(Arc<Mutex<Option<Frame>>>);
+pub struct Latest {
+    frame: Arc<Mutex<Option<Frame>>>,
+    // Only the decoder wakes a waiter. Replacing a pending frame keeps a
+    // single outstanding hint and never adds frames to the event queue.
+    ready: Option<(Sender<()>, Receiver<()>)>,
+}
+
 impl Latest {
+    fn notifying() -> Self {
+        Self {
+            ready: Some(bounded(1)),
+            ..Self::default()
+        }
+    }
+
     pub fn put(&self, frame: Frame) {
-        *self.0.lock().unwrap() = Some(frame);
+        let mut slot = self.frame.lock().unwrap();
+        if slot.replace(frame).is_none() {
+            if let Some((send, _)) = &self.ready {
+                let _ = send.try_send(());
+            }
+        }
     }
     pub fn take(&self) -> Option<Frame> {
-        self.0.lock().unwrap().take()
+        // Keep the readiness bit and the frame in sync across racing callbacks.
+        let mut slot = self.frame.lock().unwrap();
+        let frame = slot.take()?;
+        if let Some((_, recv)) = &self.ready {
+            let _ = recv.try_recv();
+        }
+        Some(frame)
     }
 }
 

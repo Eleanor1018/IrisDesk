@@ -2,6 +2,7 @@
 use super::*;
 use mock::{HELD_FRAMES, HOLD_PRESENTATION};
 use model::{Presence, Role};
+use protocol::Action;
 use std::path::Path;
 
 fn device(dir: &Path, address: &str) -> Result<AppHandle, String> {
@@ -15,7 +16,7 @@ fn device(dir: &Path, address: &str) -> Result<AppHandle, String> {
     Ok(app)
 }
 
-fn manual(role: Role, server: String, invite: String) -> Options {
+pub(super) fn manual(role: Role, server: String, invite: String) -> Options {
     Options {
         role,
         server,
@@ -30,7 +31,7 @@ fn manual(role: Role, server: String, invite: String) -> Options {
     }
 }
 
-fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), String> {
+pub(super) fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), String> {
     let (h, v) = (host.snapshot(), viewer.snapshot());
     assert!(h.phase == Phase::Approval && h.peer_id == viewer.id());
     assert!(!h.approval_id.is_empty() && h.check_code.len() == 6 && h.check_code == v.check_code);
@@ -40,7 +41,7 @@ fn confirm(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), St
     approve(h.approval_id, control, false, host.state())
 }
 
-fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
+pub(super) fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
     let (local, remote) = match stopped_by {
         Role::Host => (host, viewer),
         Role::Viewer => (viewer, host),
@@ -56,7 +57,11 @@ fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
     assert_eq!(remote.snapshot().message, "对方已结束会话");
 }
 
-fn tools_roundtrip(host: &AppHandle, viewer: &AppHandle, root: &Path) -> Result<(), String> {
+fn tools_roundtrip(
+    host: &AppHandle,
+    viewer: &AppHandle,
+    root: &Path,
+) -> Result<Vec<Action>, String> {
     use tools::Command;
     let h = &host.state::<Controller>().tools;
     let v = &viewer.state::<Controller>().tools;
@@ -103,10 +108,16 @@ fn tools_roundtrip(host: &AppHandle, viewer: &AppHandle, root: &Path) -> Result<
     );
     host_tools.send(Command::Audio(false))?;
     host_tools.send(Command::AllowSwitch(false))?;
+    let mut expected = probe().to_vec();
+    assert_eq!(*RECEIVED.lock().unwrap(), expected);
     for (i, (source, dest)) in [(v, h), (h, v)].into_iter().enumerate() {
         let path = root.join(format!("文件-{i}.bin"));
         let out = root.join(format!("saved-{i}.bin"));
-        let content = (0..177_107).map(|j| (j % 251) as u8).collect::<Vec<_>>();
+        // Keep several 75 ms status updates in flight even at the sender's
+        // fastest cadence. The partial final chunk still exercises EOF.
+        let content = (0..(768 * 1024 + 107))
+            .map(|j| (j % 251) as u8)
+            .collect::<Vec<_>>();
         std::fs::write(&path, &content).unwrap();
         source
             .endpoint(&source.snapshot().unwrap().token)?
@@ -119,8 +130,45 @@ fn tools_roundtrip(host: &AppHandle, viewer: &AppHandle, root: &Path) -> Result<
         });
         assert!(!out.exists());
         let state = dest.snapshot().unwrap();
+        let id = state.file.unwrap().id;
         dest.endpoint(&state.token)?
-            .send(Command::Accept(state.file.unwrap().id, out.clone()))?;
+            .send(Command::Accept(id, out.clone()))?;
+        wait("file data in progress", host, viewer, |_, _| {
+            assert!(!out.exists(), "file completed before input probe");
+            dest.snapshot().unwrap().file.is_some_and(|f| {
+                f.id == id && f.phase == "transferring" && f.progress > 0 && f.progress < f.size
+            })
+        });
+
+        // Use the live feedback queue, including when the viewer itself is
+        // uploading. The destination becomes visible only after verification.
+        let key = 5 + i as u16;
+        for action in [
+            Action::Key(key, true),
+            Action::Key(key, false),
+            Action::Release,
+        ] {
+            viewer.input(action.clone());
+            expected.push(action);
+        }
+        wait("ordered keys before file save", host, viewer, |_, _| {
+            let received = RECEIVED.lock().unwrap();
+            assert!(
+                expected.starts_with(&received),
+                "unexpected input: {received:?}"
+            );
+            assert!(!out.exists(), "file saved before complete input sequence");
+            received.len() == expected.len()
+        });
+        // Do not count a response that only beat the final disk sync. At
+        // least one further partial progress update must follow Release.
+        let after_release = dest.snapshot().unwrap().file.unwrap().progress;
+        wait("more file data after release", host, viewer, |_, _| {
+            let file = dest.snapshot().unwrap().file.unwrap();
+            assert_eq!(file.id, id);
+            assert!(file.progress < file.size && !out.exists());
+            file.progress > after_release
+        });
         wait("file saved", host, viewer, |_, _| {
             [dest, source].iter().all(|ep| {
                 ep.snapshot()
@@ -132,7 +180,7 @@ fn tools_roundtrip(host: &AppHandle, viewer: &AppHandle, root: &Path) -> Result<
         assert_eq!(std::fs::read(out).unwrap(), content);
     }
     println!("desktop tools: audio packets, screen switch, bidirectional file saves passed");
-    Ok(())
+    Ok(expected)
 }
 fn relay_roundtrip(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
     let target = "11".repeat(32);
@@ -243,7 +291,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
                 && RECEIVED.lock().unwrap().len() == probe().len()
         },
     );
-    tools_roundtrip(&host, &viewer, root.path())?;
+    let authorized_inputs = tools_roundtrip(&host, &viewer, root.path())?;
     end(&host, &viewer, Role::Viewer);
     relay_roundtrip(&host, &viewer)?;
     calls::dial_peer(
@@ -432,7 +480,8 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
         dismiss_result(viewer.snapshot().message, viewer.state());
         assert!(viewer.snapshot().message.is_empty());
     }
-    assert_eq!(*RECEIVED.lock().unwrap(), probe());
+    // Every session after the initial control grant was view-only or declined.
+    assert_eq!(*RECEIVED.lock().unwrap(), authorized_inputs);
     for (device, name) in [(&host, "host"), (&viewer, "viewer")] {
         device.state::<calls::Hub>().clear();
         let db = std::fs::read(root.path().join(name).join("devices.sqlite")).unwrap();

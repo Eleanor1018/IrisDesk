@@ -5,7 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 mod first_share;
+mod desk_live;
 mod detail;
+mod latency;
 
 fn wait(
     name: &str,
@@ -52,6 +54,9 @@ fn wait_state(
 
 fn main() -> Result<(), String> {
     let benchmark = std::env::args().nth(1);
+    if let Some(mode @ ("desk-auto" | "desk-relay")) = benchmark.as_deref() {
+        return desk_live::run(mode == "desk-relay").map_err(|_| "desk check failed".into());
+    }
     let force = benchmark.as_deref() != Some("auto");
     let server = if let Some(mode) = &benchmark {
         assert!(matches!(mode.as_str(), "auto" | "relay"));
@@ -62,6 +67,7 @@ fn main() -> Result<(), String> {
         let server = std::env::var("IRIS_WSS_URL").unwrap();
         assert!(server
             .strip_prefix("wss://127.0.0.1:")
+            .or_else(|| server.strip_prefix("wss://[::1]:"))
             .unwrap()
             .parse::<u16>()
             .is_ok());
@@ -91,10 +97,13 @@ fn main() -> Result<(), String> {
         println!("DETAIL host hardware preference={hw}");
     }
     detail::ENABLED.store(text_test, SeqCst);
+    let latency_mode = std::env::var("IRIS_FIXTURE_LATENCY").unwrap_or_default();
+    let measuring = benchmark.is_none() && !latency_mode.is_empty();
+    latency::ENABLED.store(measuring, SeqCst);
     calls::dial_peer(
         viewer.clone(),
         hid.clone(),
-        Quality::Text,
+        if measuring { Quality::Smooth } else { Quality::Text },
         true,
         force,
         false,
@@ -135,8 +144,25 @@ fn main() -> Result<(), String> {
         );
         let expected: Vec<_> = (0..round).flat_map(|_| probe()).collect();
         assert_eq!(*RECEIVED.lock().unwrap(), expected);
+        for status in [&h, &v] {
+            match status.route.as_str() {
+                "P2P" => assert!(matches!(status.path_detail, "IPv4" | "IPv6")),
+                // The other end alone can be relaying in automatic mode.
+                "TURN" if !force && status.path_detail.is_empty() => {}
+                "TURN" => assert!(matches!(status.path_detail, "UDP" | "TCP" | "TLS")),
+                _ => unreachable!(),
+            }
+        }
         if benchmark.is_some() {
-            println!("MEASURE {} {} {}", h.route, v.route, v.timing.connect_ms);
+            println!("MEASURE {}/{} {}/{} {}", h.route, h.path_detail, v.route, v.path_detail,
+                     v.timing.connect_ms);
+            break;
+        }
+        if measuring {
+            assert_eq!((h.path_detail, v.path_detail), ("TCP", "TCP"));
+            latency::run(latency_mode == "slow");
+            assert_eq!(STARTS.load(SeqCst), 1);
+            assert_eq!(PRESENTED.load(SeqCst), 1);
             break;
         }
         if round == 1 {

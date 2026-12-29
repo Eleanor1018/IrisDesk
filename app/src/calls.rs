@@ -132,7 +132,8 @@ pub fn set_directory(app: AppHandle, server: String) -> Result<(), String> {
         return Err("请先结束在线会话".into());
     }
     app.state::<Hub>().install(&app, &server)?;
-    service.profile.lock().unwrap().error.clear();
+    service.profile.lock().unwrap().directory_error.clear();
+    crate::desk::reconfigure(&app);
     Ok(())
 }
 
@@ -187,7 +188,7 @@ pub fn dial_peer(
     crate::launch(app, options, Some((route, id)))
 }
 
-fn host_options(db: &Devices, peer: &str, server: &str) -> Result<Options, String> {
+pub(crate) fn host_options(db: &Devices, peer: &str, server: &str) -> Result<Options, String> {
     let (quality, hardware) = db.host_media()?;
     Ok(Options {
         role: Role::Host,

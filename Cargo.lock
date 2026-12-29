@@ -2324,11 +2324,14 @@ name = "iris-directory"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "hex",
  "iris-protocol",
  "iris-wan",
  "rand 0.9.5",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tokio",
  "tokio-tungstenite",
 ]
@@ -2426,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "irisdesk"
-version = "0.3.10"
+version = "0.3.13"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2451,6 +2454,7 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-single-instance",
  "tempfile",
+ "url",
  "wake-on-lan",
  "windows-sys 0.61.2",
  "zbus 5.19.0",

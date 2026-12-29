@@ -22,13 +22,15 @@ import {
   Wifi,
 } from 'lucide-react';
 import {
+  classifyRoute,
   findSavedPeerById,
   formatBackendError,
   formatShortPeerId,
   isValidPeerId,
-  sanitizePrivateAlias,
+  normalizePathDetail,
+  sanitizeSensitiveText,
 } from '../api/backend';
-import type { Phase, Status } from '../api/backend';
+import type { Phase, RouteKind, Status } from '../api/backend';
 import {
   copyText,
   formatServerHost,
@@ -96,11 +98,10 @@ export function SessionPanel({
   const sanitizeSessionText = (value: string): string => {
     const trimmed = value.trim();
     if (!trimmed) return '';
-    const masked =
-      invite.length >= 4 && trimmed.includes(invite)
-        ? trimmed.split(invite).join('***')
-        : trimmed;
-    return sanitizePrivateAlias(masked);
+    const secrets: string[] = [];
+    if (invite.length >= 4) secrets.push(invite);
+    if (status.deskPin.length >= 4) secrets.push(status.deskPin);
+    return sanitizeSensitiveText(trimmed, secrets);
   };
   const safeStatusMessage = sanitizeSessionText(status.message);
   const safeClipboardWarning = sanitizeSessionText(status.clipboardWarning);
@@ -129,9 +130,9 @@ export function SessionPanel({
     status.phase !== 'idle' &&
     status.phase !== 'error';
   const isLiveStreaming = isStreaming && !isReconnecting;
-  const routeInfo = formatRouteInfo(status.route);
+  const routeInfo = formatRouteInfo(status.route, status.pathDetail ?? '');
   const hardwareLabel = status.hardware.trim();
-  const rttText = formatRttMs(status.rtt);
+  const rttText = formatRttMs(status.rtt, routeInfo.kind !== 'none');
   const fpsText =
     Number.isFinite(status.fps) && status.fps > 0 ? `${Math.round(status.fps)} fps` : '';
   const resolutionText =
@@ -161,9 +162,10 @@ export function SessionPanel({
   const showDiagBlock = !isReconnecting && (isStreaming || hasDiagnostics);
   const showDiag = diagToggle ?? false;
   const toolsAvailable = status.toolsAvailable;
+  const collapsedRttText = rttText ? `RTT ${rttText}` : '';
   const collapsedSummary =
     !showDiag && isLiveStreaming
-      ? [routeInfo.label, rttText].filter(Boolean).join(' · ')
+      ? [routeInfo.label, collapsedRttText].filter(Boolean).join(' · ')
       : '';
 
   useEffect(() => {
@@ -504,7 +506,7 @@ export function SessionPanel({
                 </dd>
               </div>
               <div className="diag-cell">
-                <dt>延迟</dt>
+                <dt>RTT</dt>
                 <dd className={rttText ? undefined : 'is-empty'}>{rttText || '—'}</dd>
               </div>
               <div className="diag-cell">
@@ -543,12 +545,15 @@ export function SessionPanel({
   );
 }
 
-type RouteKind = 'p2p' | 'turn' | 'other' | 'none';
-
-function formatRouteInfo(route: string): { label: string; kind: RouteKind } {
+function formatRouteInfo(
+  route: string,
+  pathDetail?: string,
+): { label: string; kind: RouteKind } {
   const trimmed = route.trim();
   if (!trimmed) return { label: '', kind: 'none' };
+  const kind = classifyRoute(trimmed);
   const lower = trimmed.toLowerCase();
+  let baseLabel: string;
   if (
     lower === 'p2p' ||
     lower === 'direct' ||
@@ -556,34 +561,33 @@ function formatRouteInfo(route: string): { label: string; kind: RouteKind } {
     lower === 'direct (p2p)' ||
     lower === 'p2p 直连'
   ) {
-    return { label: 'P2P 直连', kind: 'p2p' };
-  }
-  if (
+    baseLabel = 'P2P 直连';
+  } else if (
     lower === 'turn' ||
     lower === 'relay' ||
     lower === 'turn relay' ||
     lower === 'relay (turn)' ||
     lower === 'turn 中继'
   ) {
-    return { label: 'TURN 中继', kind: 'turn' };
+    baseLabel = 'TURN 中继';
+  } else if (/\bp2p\b/i.test(trimmed)) {
+    baseLabel = trimmed.includes('直连') ? trimmed : trimmed.replace(/\bp2p\b/i, 'P2P 直连');
+  } else if (/\bturn\b/i.test(trimmed)) {
+    baseLabel = trimmed.includes('中继') ? trimmed : trimmed.replace(/\bturn\b/i, 'TURN 中继');
+  } else {
+    baseLabel = trimmed;
   }
-  if (/\bp2p\b/i.test(trimmed)) {
-    return {
-      label: trimmed.includes('直连') ? trimmed : trimmed.replace(/\bp2p\b/i, 'P2P 直连'),
-      kind: 'p2p',
-    };
-  }
-  if (/\bturn\b/i.test(trimmed)) {
-    return {
-      label: trimmed.includes('中继') ? trimmed : trimmed.replace(/\bturn\b/i, 'TURN 中继'),
-      kind: 'turn',
-    };
-  }
-  return { label: trimmed, kind: 'other' };
+
+  const detail = normalizePathDetail(trimmed, pathDetail);
+  const label =
+    detail && !baseLabel.toLowerCase().includes(detail.toLowerCase())
+      ? `${baseLabel} · ${detail}`
+      : baseLabel;
+  return { label, kind };
 }
 
-function formatRttMs(rtt: number): string {
-  if (!Number.isFinite(rtt) || rtt <= 0) return '';
+function formatRttMs(rtt: number, hasRoute: boolean): string {
+  if (!hasRoute || typeof rtt !== 'number' || !Number.isFinite(rtt) || rtt < 0) return '';
   if (rtt < 1) return '<1 ms';
   return `${Math.round(rtt)} ms`;
 }
