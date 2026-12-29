@@ -63,7 +63,7 @@ void trickle(NiceAgent* agent, std::initializer_list<Probe*> probes) {
   g_slist_free(list);
 }
 
-void race(GSocketFamily first, NiceCandidateType alternate, bool late) {
+NiceAgent* create_agent() {
   auto options = static_cast<NiceAgentOption>(NICE_AGENT_OPTION_ICE_TRICKLE |
                                               NICE_AGENT_OPTION_REGULAR_NOMINATION);
   auto* agent = nice_agent_new_full(nullptr, NICE_COMPATIBILITY_RFC5245, options);
@@ -75,39 +75,84 @@ void race(GSocketFamily first, NiceCandidateType alternate, bool late) {
   }
   assert(nice_agent_gather_candidates(agent, 1));
   assert(nice_agent_set_remote_credentials(agent, 1, "trickle", "local-test-only-credentials"));
+  return agent;
+}
+
+Probe* next(std::initializer_list<Probe*> probes) {
+  const auto deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+  do {
+    g_main_context_iteration(nullptr, FALSE);
+    for (auto* p : probes) {
+      if (!g_socket_condition_check(p->socket, G_IO_IN)) continue;
+      char data[1024];
+      assert(g_socket_receive(p->socket, data, sizeof(data), nullptr, nullptr) >= 20);
+      assert(data[0] == 0 && data[1] == 1);
+      return p;
+    }
+    g_usleep(1000);
+  } while (g_get_monotonic_time() < deadline);
+  return nullptr;
+}
+
+void race(GSocketFamily first, NiceCandidateType alternate, bool late) {
+  auto* agent = create_agent();
   Probe a(first, 1), b(first, 2), c(first, 3);
   Probe other(first == v4 ? v6 : v4, 4, alternate);
-  auto next = [&]() -> Probe* {
-    auto deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
-    do {
-      g_main_context_iteration(nullptr, FALSE);
-      for (auto* p : {&a, &b, &c, &other}) {
-        if (!g_socket_condition_check(p->socket, G_IO_IN)) continue;
-        char data[1024];
-        assert(g_socket_receive(p->socket, data, sizeof(data), nullptr, nullptr) >= 20);
-        assert(data[0] == 0 && data[1] == 1);
-        return p;
-      }
-      g_usleep(1000);
-    } while (g_get_monotonic_time() < deadline);
-    return nullptr;
-  };
+  const auto probes = {&a, &b, &c, &other};
 
   if (late) {
     trickle(agent, {&a, &b});
-    assert(next() == &a);
-    assert(next() == &b);
+    assert(next(probes) == &a);
+    assert(next(probes) == &b);
     // The other family arrives only after two successful sends.
     trickle(agent, {&c, &other});
   } else {
     trickle(agent, {&a, &c, &other});
-    assert(next() == &a);
+    assert(next(probes) == &a);
   }
   // Try a direct alternative once, then resume ICE priority order.
   // A relay must never jump ahead just because its family is new.
   const bool relay = alternate == NICE_CANDIDATE_TYPE_RELAYED;
-  assert(next() == (relay ? &c : &other));
-  assert(next() == (relay ? &other : &c));
+  assert(next(probes) == (relay ? &c : &other));
+  assert(next(probes) == (relay ? &other : &c));
+  g_object_unref(agent);
+}
+
+void three_direct_paths(GSocketFamily first) {
+  auto* agent = create_agent();
+  Probe a(first, 1), b(first, 2), c(first, 3);
+  Probe other(first == v4 ? v6 : v4, 4);
+  Probe mapped(v4, 5, NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE);
+  const auto probes = {&a, &b, &c, &other, &mapped};
+  trickle(agent, probes);
+
+  // Never displace the top ICE pair. Cover both IPv6 and the mapped IPv4
+  // address before trying more interfaces, then resume normal priorities.
+  assert(next(probes) == &a);
+  assert(next(probes) == (first == v4 ? &other : &mapped));
+  assert(next(probes) == (first == v4 ? &mapped : &other));
+  assert(next(probes) == &b);
+  assert(next(probes) == &c);
+  g_object_unref(agent);
+}
+
+void late_direct_paths() {
+  auto* agent = create_agent();
+  Probe a(v4, 1), b(v4, 2), c(v4, 3), d(v4, 4);
+  Probe ipv6(v6, 5), mapped(v4, 6, NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE);
+  const auto probes = {&a, &b, &c, &d, &ipv6, &mapped};
+  trickle(agent, {&a, &b, &c, &d});
+  assert(next(probes) == &a);
+  assert(next(probes) == &b);
+
+  // These new foundations arrive while c and d are already waiting. Do not
+  // wait for the higher-priority IPv4 host queue to drain before probing them.
+  trickle(agent, {&ipv6, &mapped});
+  const auto* one = next(probes);
+  const auto* two = next(probes);
+  assert((one == &ipv6 && two == &mapped) || (one == &mapped && two == &ipv6));
+  assert(next(probes) == &c);
+  assert(next(probes) == &d);
   g_object_unref(agent);
 }
 }  // namespace
@@ -120,4 +165,7 @@ int main() {
       race(first, NICE_CANDIDATE_TYPE_RELAYED, late);
     }
   }
+  three_direct_paths(v4);
+  three_direct_paths(v6);
+  late_direct_paths();
 }

@@ -1,0 +1,52 @@
+diff --git a/src/ice/ice_agent.h b/src/ice/ice_agent.h
+--- a/src/ice/ice_agent.h
++++ b/src/ice/ice_agent.h
+@@ -190,7 +190,9 @@
+   int64_t direct_ready_ms_ = -1;
+   bool ApplyPathHint();
+-  // The signaling worker starts gathering once and releases TURN on Answer.
++  // Masks use libnice registration order. Only one UDP allocation per
++  // family can overlap the offer round trip; no candidates leave early.
+   bool awaiting_answer_ = false;
+   guint registered_turn_ = 0;
++  guint primary_udp_turn_ = 0;
+   guint backup_turn_ = 0;
+   GSource* backup_source_ = nullptr;  // Owned by the Nice context.
+diff --git a/src/ice/ice_agent.cpp b/src/ice/ice_agent.cpp
+--- a/src/ice/ice_agent.cpp
++++ b/src/ice/ice_agent.cpp
+@@ -229,5 +229,5 @@
+   gather_wall_ms_ = 0;
+   awaiting_answer_ = false;
+-  registered_turn_ = backup_turn_ = 0;
++  registered_turn_ = primary_udp_turn_ = backup_turn_ = 0;
+   direct_ready_ms_ = -1;
+   punch_log_id_ = 0;
+@@ -504,6 +504,10 @@
+           bool& have_primary =
+               server.host.find(':') == std::string::npos ? udp_v4 : udp_v6;
+-          if (have_primary) backup_turn_ |= bit;
+-          have_primary = true;
++          if (have_primary) {
++            backup_turn_ |= bit;
++          } else {
++            primary_udp_turn_ |= bit;
++            have_primary = true;
++          }
+         }
+         bit <<= 1;
+@@ -1323,5 +1327,13 @@
+       !EnabledByDefault("MINIRTC_ICE_STAGE_TURN"))
+     backup_turn_ = 0;
+-  const guint deferred = before_answer ? registered_turn_ : backup_turn_;
++  // CanGatherBeforeAnswer excludes LAN, proxies, relay-only and reliable
++  // ICE. Start only the primary UDP relays here. libnice retains its pacing
++  // and releases TCP/TLS and any remaining slots on the normal Answer path.
++  guint deferred = backup_turn_;
++  if (before_answer) {
++    deferred = registered_turn_;
++    if (turn_mode_ == MiniRtcTurnAutoUdpTcp && ice_config_.Fresh())
++      deferred &= ~primary_udp_turn_;
++  }
+   if (deferred)
+     nice_agent_set_deferred_turn(agent_, stream_id_, deferred, FALSE);

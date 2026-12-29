@@ -1,6 +1,7 @@
 """Exercise paired reconnect with two synthetic desktops and real loopback TURN/TCP."""
 import argparse
 import asyncio
+from contextlib import asynccontextmanager, nullcontext
 import importlib.util
 import ipaddress
 import json
@@ -357,7 +358,8 @@ async def run_client(binary, repo, temp, ca, wss, network):
             await child.wait()
 
 
-async def run(repo, temp, target, fixture, ice, network, *, ca=None, client=run_client):
+@asynccontextmanager
+async def proxy_turn(temp, ice, network):
     # Only the relay address advertised by this isolated CrossDesk is changed.
     original = json.loads(ice["CROSSDESK_ICE_SERVERS"])[0]["urls"][0]
     turn_port = int(re.fullmatch(r"turn:127\.0\.0\.1:(\d+)\?transport=tcp", original)[1])
@@ -373,6 +375,12 @@ async def run(repo, temp, target, fixture, ice, network, *, ca=None, client=run_
     async with gate:
         address = f"turn:{IP}:{local_port(gate)}?transport=tcp"
         ice["CROSSDESK_ICE_SERVERS"] = json.dumps([{"urls": [address]}])
+        yield
+
+
+async def run(repo, temp, target, fixture, ice, network, *, ca=None, client=run_client,
+              relay_proxy=True):
+    async with proxy_turn(temp, ice, network) if relay_proxy else nullcontext():
         ca = ca or fixture.certificates(temp, False, False)
         signal_env = dict(ice, HOME=str(temp), TMPDIR=str(temp), PATH="/usr/bin:/bin",
                           CROSSDESK_MAX_CONNECTIONS="128", CROSSDESK_AUTH_WORKERS="2",

@@ -30,7 +30,8 @@ cargo run --locked -p irisdesk -- --tray-smoke
 ## 双栈与 NAT
 
 - `python3 -B deploy/test_configure.py` 覆盖 IPv4 兼容、第二个 STUN 和双栈部署参数。公网 IPv6 需要主机地址、路由、防火墙和证书同时就绪，见[部署说明](../deploy/README.md)。
-- [双栈检查测试](../native/test_ice_dual_stack.cc) 需要指向已打补丁的 libnice 的 `PKG_CONFIG_PATH`。它在两个回环地址接收真实的 STUN 包，检查不同到达顺序的 IPv4、IPv6 候选。保持第一个高优先级检查，在普通 UDP 检查时隙尝试另一族，不额外发包，不改变强制中继或固定地址的局域网连接。
+- [双栈检查测试](../native/test_ice_dual_stack.cc) 需要指向已打补丁的 libnice 的 `PKG_CONFIG_PATH`。它在两个回环地址接收真实的 STUN 包，检查不同到达顺序的 IPv4、IPv6 候选。保留第一项的 ICE 优先级。其余普通 UDP 检查时隙尽早覆盖 IPv4 主机地址、IPv4 映射和 IPv6，包括已经有多条 IPv4 等待时才到达的候选。
+- [自动选路回环](../tests/paired-turn/README.md#自动选路回环)核对收到 Answer 前的实际 STUN 与 TURN 请求、无中继响应时的首帧，以及直连无响应时的自动回退。
 - 直连看两端会话诊断中的 `IPv4` 或 `IPv6`。中继协议只描述本端到 TURN 的连接。若仅对端通过中继，本端可能只显示 TURN。RTT 为网络往返估计，首帧时间包含信令、协商和启动。
 - 两机分别在双栈网络和仅 IPv4 网络实测。先确认两端都能到达同一个信令入口，再测试自动模式、强制中继、换网恢复，复核新的地址族与中继协议。IPv4 信令入口也可交换双方的 IPv6 候选。只有独立的两个公网 IPv4 STUN 才能比较同一套接字在不同目的地的映射。没有第二个地址时仍可使用普通 ICE 和 TURN。
 

@@ -4,7 +4,7 @@
 
 ## 两台电脑如何连接
 
-使用内置同一[设备接入服务](deploy/desk.md)的 0.3.13 桌面安装包，两台电脑都能访问公网即可，无需固定 IP 或手动填写服务器地址。
+使用内置同一[设备接入服务](deploy/desk.md)的 0.3.13 及以上版本桌面安装包，两台电脑都能访问该服务时，无需固定 IP 或手动填写服务器地址。
 
 1. 在被控电脑打开 IrisDesk，首页「共享本机」会显示 9 位设备 ID 和 10 位临时验证码。设备 ID 跟随本机密钥，验证码每 5 分钟自动更新。可随时刷新，或点击「暂停」停止临时协助。暂停后仍可主动连接其他电脑。
 2. 在控制端输入对方的设备 ID 和临时验证码，或让对方点「复制连接信息」，通过可信渠道私下发送，再把整段内容粘贴到「远程连接」。验证码用过一次即失效。
@@ -112,6 +112,8 @@ export IRISDESK_DESK_ORIGIN='wss://desk.example.org:8443'
 ```powershell
 $env:IRISDESK_DESK_ORIGIN = 'wss://desk.example.org:8443'
 ```
+
+若想在其他电脑上打包同一版本，设置上述环境变量后，用 Python 3.11+ 运行 `python3 scripts/desktop_bundle.py`。它只导出当前 Git 提交，生成带有公开接入地址的私用源码包和校验文件。将 ZIP 解压到短路径，备好相应编译工具后，在 Windows 运行 `py -3 build-desktop.py`，在 Linux 运行 `python3 build-desktop.py`。
 
 GitHub Actions 的 Desktop builds 可使用手动输入 `desk_origin` 或仓库变量 `IRISDESK_DESK_ORIGIN`。省略时构建自托管版。网关部署、注册限额和单台撤销见[设备接入说明](deploy/desk.md)，集成验证见[双端测试](tests/paired-turn/README.md)。
 
