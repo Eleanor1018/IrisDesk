@@ -1174,8 +1174,11 @@ IRIS_VIEWER_API int iris_view_poll(void* handle, IrisEvent* out) {
             return 1;
         }
 #endif
-        // Even a static desktop can have an expiring disconnect prompt.
-        if (v->toolbar.expire(SDL_GetTicks()) && v->hasFrame) render_current_frame(*v);
+        // The disconnect hint can expire without a new frame or input event.
+        if (v->toolbar.expire(SDL_GetTicks())) {
+            update_window_title(*v);
+            if (v->hasFrame) render_current_frame(*v);
+        }
         if (v->pendingEvents.empty()) {
             // First consume any events already posted by the host OS/Tauri event loop.
             drain_sdl_event_queue();
