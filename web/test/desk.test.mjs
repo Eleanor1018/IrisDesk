@@ -19,6 +19,7 @@ import {
   resolveConnectSubmission,
   resolveRightCardState,
   scrubSensitiveTokens,
+  shouldIgnoreTypedOverflow,
   shouldShowPinField,
 } from '../src/lib/desk.ts';
 
@@ -109,6 +110,26 @@ test('a code is found inside a chat message, but never guessed', () => {
   assert.equal(extractLegacyInvite('共享码：WAN1-device01-ABCDEFGH 请查收'), 'WAN1-device01-ABCDEFGH');
   assert.equal(extractLegacyInvite('共享码 iris-lan-v1.localtoken12345'), 'iris-lan-v1.localtoken12345');
   assert.equal(extractLegacyInvite('WAN1-a-ABCDEFGH WAN1-b-ABCDEFGH'), '');
+});
+
+test('overlong replacements reach validation even when the old ID or PIN was complete', () => {
+  for (const limit of [9, 10]) {
+    const key = { inputType: 'insertText', data: '5' };
+    assert.equal(shouldIgnoreTypedOverflow(limit, limit + 1, limit, key), true);
+    assert.equal(shouldIgnoreTypedOverflow(limit, 1, limit, key), false);
+    for (const edit of [
+      undefined, // Paste button
+      new Event('input'),
+      { inputType: 'insertFromPaste', data: '5'.repeat(limit + 1) },
+      { inputType: 'insertFromDrop', data: null },
+      { inputType: 'insertReplacementText', data: '5' },
+      { inputType: 'insertCompositionText', data: '5' },
+      { inputType: 'insertText', data: '55' },
+      { inputType: 'insertText', data: null },
+    ]) {
+      assert.equal(shouldIgnoreTypedOverflow(limit, limit + 1, limit, edit), false);
+    }
+  }
 });
 
 test('a typo keeps the PIN field and explains the draft before submitting', () => {

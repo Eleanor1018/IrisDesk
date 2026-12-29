@@ -95,6 +95,7 @@ import {
   DESK_NUMBER_LENGTH,
   DESK_PIN_LENGTH,
   sanitizeDeskPinDraft,
+  shouldIgnoreTypedOverflow,
   shouldShowPinField,
 } from './lib/desk';
 import type { DeskMode, NetworkMode } from './lib/desk';
@@ -737,7 +738,7 @@ export function App() {
     return true;
   }
 
-  function applyPrimaryInput(raw: string, inputEl?: HTMLInputElement | null) {
+  function applyPrimaryInput(raw: string, inputEl?: HTMLInputElement, event?: Event) {
     clearConnectFeedback();
     if (parseDeskInvite(raw)) {
       fillFromCode(raw);
@@ -747,14 +748,11 @@ export function App() {
       setViewerInvite(raw);
       return;
     }
-    // Ignore one extra typed digit. A longer pasted number stays visible with
-    // an explanation, because dropping digits could dial another device.
     const digits = raw.replace(/\D/g, '').length;
     const previousDigits = viewerInvite.replace(/\D/g, '').length;
-    const formatted =
-      digits === DESK_NUMBER_LENGTH + 1 && previousDigits === DESK_NUMBER_LENGTH
-        ? viewerInvite
-        : formatDeskNumberDraft(raw);
+    const formatted = shouldIgnoreTypedOverflow(previousDigits, digits, DESK_NUMBER_LENGTH, event)
+      ? viewerInvite
+      : formatDeskNumberDraft(raw);
     setViewerInvite(formatted);
     const prevCaret = inputEl?.selectionStart ?? null;
     if (!inputEl || prevCaret === null) return;
@@ -774,11 +772,11 @@ export function App() {
     });
   }
 
-  function applyPinInput(raw: string) {
+  function applyPinInput(raw: string, event: Event) {
     clearConnectFeedback();
     if (fillFromCode(raw)) return;
     const next = sanitizeDeskPinDraft(raw);
-    if (next.length === DESK_PIN_LENGTH + 1 && viewerPin.length === DESK_PIN_LENGTH) return;
+    if (shouldIgnoreTypedOverflow(viewerPin.length, next.length, DESK_PIN_LENGTH, event)) return;
     setViewerPin(next);
   }
 
@@ -2123,7 +2121,7 @@ export function App() {
                                 disabled={leftCardDisabled}
                                 onPaste={handleConnectFieldPaste}
                                 onChange={(ev) =>
-                                  applyPrimaryInput(ev.target.value, ev.currentTarget)
+                                  applyPrimaryInput(ev.target.value, ev.currentTarget, ev.nativeEvent)
                                 }
                                 onKeyDown={(ev) => {
                                   if (
@@ -2199,7 +2197,7 @@ export function App() {
                                   value={viewerPin}
                                   disabled={leftCardDisabled}
                                   onPaste={handleConnectFieldPaste}
-                                  onChange={(ev) => applyPinInput(ev.target.value)}
+                                  onChange={(ev) => applyPinInput(ev.target.value, ev.nativeEvent)}
                                   placeholder="10 位验证码"
                                   autoComplete="off"
                                   autoCorrect="off"

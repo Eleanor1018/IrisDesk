@@ -46,6 +46,24 @@ export function sanitizeDeskPinDraft(raw: string): string {
   return raw.replace(/[\s\-－—]+/g, '').toUpperCase();
 }
 
+// Only suppress a single extra keystroke. A paste, replacement or unknown
+// edit must reach validation instead of leaving the old target ready to dial.
+export function shouldIgnoreTypedOverflow(
+  previousLength: number,
+  nextLength: number,
+  limit: number,
+  event?: Event,
+): boolean {
+  if (!event || !('inputType' in event) || !('data' in event)) return false;
+  return (
+    previousLength === limit &&
+    nextLength === limit + 1 &&
+    event.inputType === 'insertText' &&
+    typeof event.data === 'string' &&
+    event.data.length === 1
+  );
+}
+
 export function formatDeskNumber(deskNumber: string): string {
   const normalized = normalizeDeskNumber(deskNumber);
   if (!normalized) return '';
