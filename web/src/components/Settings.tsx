@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
 import '../styles/settings.css';
 
-export type SettingsPage = 'general' | 'network' | 'media' | 'access' | 'session';
+export type SettingsPage = 'general' | 'network' | 'media' | 'access';
 
-const BASE_PAGES: ReadonlyArray<{ id: Exclude<SettingsPage, 'session'>; label: string }> = [
+const PAGES: ReadonlyArray<{ id: SettingsPage; label: string }> = [
   { id: 'general', label: '通用' },
   { id: 'network', label: '网络' },
   { id: 'media', label: '画面与输入' },
@@ -13,22 +13,16 @@ const BASE_PAGES: ReadonlyArray<{ id: Exclude<SettingsPage, 'session'>; label: s
 export function Settings({
   page,
   onPage,
-  live,
   children,
 }: {
   page: SettingsPage;
   onPage: (v: SettingsPage) => void;
-  live: boolean;
   children: ReactNode;
 }) {
-  const tabs: ReadonlyArray<{ id: SettingsPage; label: string }> = live
-    ? [...BASE_PAGES, { id: 'session', label: '本次会话' }]
-    : BASE_PAGES;
-
   return (
     <div className="settings-frame">
       <div className="settings-tabs" role="group" aria-label="设置分类">
-        {tabs.map((tab) => {
+        {PAGES.map((tab) => {
           const active = page === tab.id;
           return (
             <button
@@ -67,27 +61,5 @@ export function PeerPreferences({
         <div className="peer-pref-wake">{wake}</div>
       </div>
     </div>
-  );
-}
-
-export function QuickWake({
-  name,
-  disabled,
-  onWake,
-}: {
-  name: string;
-  disabled: boolean;
-  onWake: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      className="btn-text-sm quick-wake"
-      disabled={disabled}
-      onClick={onWake}
-      aria-label={`唤醒 ${name}`}
-    >
-      唤醒
-    </button>
   );
 }

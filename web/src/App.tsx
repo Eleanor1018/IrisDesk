@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClipboardEvent, FormEvent } from 'react';
+import type { ClipboardEvent, FormEvent, ReactNode } from 'react';
 import { useDesktopSettings } from './lib/useDesktopSettings';
 import {
   AlertCircle,
@@ -16,14 +16,15 @@ import {
   Laptop,
   Monitor,
   Pause,
+  KeyRound,
   Pencil,
   Play,
   Plus,
+  Power,
   Radio,
   RefreshCw,
   Server,
   Settings,
-  ShieldCheck,
   Square,
   Trash2,
   Wifi,
@@ -42,7 +43,6 @@ import {
   forgetDevice,
   forgetPeer,
   formatBackendError,
-  formatShortPeerId,
   isDesktopRuntime,
   isValidDirectoryUrl,
   pinPeer,
@@ -68,16 +68,21 @@ import type {
 } from './api/backend';
 import { AccessConfirmDialog } from './components/AccessConfirmDialog';
 import { ApprovalDialog } from './components/ApprovalDialog';
-import { SessionTools } from './components/SessionTools';
-import { Settings as SettingsFrame, PeerPreferences, QuickWake } from './components/Settings';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import type { ConfirmRequest } from './components/ConfirmDialog';
+import { PeerMenu } from './components/PeerMenu';
+import { Settings as SettingsFrame, PeerPreferences } from './components/Settings';
 import type { SettingsPage } from './components/Settings';
 import { loadWake, wakePeer } from './api/tools';
 import { WakeButton } from './components/WakeButton';
 import { SessionPanel } from './components/SessionPanel';
-import { IrisMark, Segmented, Switch } from './components/UiParts';
+import { Fingerprint, IrisMark, Segmented, SettingRow, Switch } from './components/UiParts';
 import {
   classifyConnectInput,
   decideDeskSync,
+  describeDeskNumberDraft,
+  describeDeskPinDraft,
+  extractLegacyInvite,
   formatDeskInvite,
   formatDeskNumber,
   formatDeskNumberDraft,
@@ -87,6 +92,8 @@ import {
   parseDeskInvite,
   resolveConnectSubmission,
   resolveRightCardState,
+  DESK_NUMBER_LENGTH,
+  DESK_PIN_LENGTH,
   sanitizeDeskPinDraft,
   shouldShowPinField,
 } from './lib/desk';
@@ -94,14 +101,12 @@ import type { DeskMode, NetworkMode } from './lib/desk';
 import {
   applyTheme,
   copyText,
-  formatServerHost,
   hasCredentialPath,
   isPrivateServiceAlias,
   isValidWssUrl,
   loadPreferences,
   maskServerUrl,
   pasteText,
-  resolveTheme,
   savePreferences,
 } from './lib/storage';
 import type { Preferences, ThemeMode } from './lib/storage';
@@ -170,12 +175,27 @@ const THEME_OPTIONS: readonly { value: ThemeMode; label: string }[] = [
   { value: 'dark', label: '深色' },
 ];
 
-const PRESENCE_LABEL: Record<PresenceState, string> = {
-  off: '未启用',
-  connecting: '连接中',
-  online: '在线',
-  offline: '离线',
+// The directory's own link, not the state of any device in the list.
+const DIRECTORY_LABEL: Record<PresenceState, string> = {
+  off: '目录未启用',
+  connecting: '目录连接中',
+  online: '目录已连接',
+  offline: '目录已断开',
 };
+
+const NETWORK_OPTIONS: readonly { value: NetworkMode; label: string; icon: ReactNode }[] = [
+  { value: 'public', label: '公网', icon: <Globe size={13} /> },
+  { value: 'lan', label: '局域网', icon: <Wifi size={13} /> },
+];
+
+const RESET_NOTICE = '免确认权限和代发唤醒授权会重置。';
+
+const trayLabel =
+  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent)
+    ? '关闭窗口后留在菜单栏'
+    : '关闭窗口后留在托盘';
+
+const STOP_CONFIRM_MS = 3000;
 
 const ACCESS_OPTIONS: readonly { value: PeerAccess; label: string }[] = [
   { value: 'ask', label: '每次确认' },
@@ -202,11 +222,13 @@ export function App() {
   const [serviceInput, setServiceInput] = useState('');
   const [directoryInput, setDirectoryInput] = useState('');
   const [directoryDirty, setDirectoryDirty] = useState(false);
-  const [pendingConfirm, setPendingConfirm] = useState<{
-    key: string;
-    expiresAt: number;
-  } | null>(null);
-  const confirmBannerRef = useRef<HTMLDivElement | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<ConfirmRequest | null>(null);
+  const closeConfirm = useCallback(() => setPendingConfirm(null), []);
+  const [stopArmed, setStopArmed] = useState(false);
+  const [fieldError, setFieldError] = useState<{ field: 'target' | 'pin'; text: string } | null>(
+    null,
+  );
+  const [pasteNotice, setPasteNotice] = useState('');
 
   const [viewerInvite, setViewerInvite] = useState('');
   const [viewerInviteShown, setViewerInviteShown] = useState(false);
@@ -225,7 +247,6 @@ export function App() {
   const [newDeviceName, setNewDeviceName] = useState('');
   const [newDeviceEndpoint, setNewDeviceEndpoint] = useState('');
   const [editingPeer, setEditingPeer] = useState<{ id: string; name: string } | null>(null);
-  const [confirmDeleteKey, setConfirmDeleteKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState('');
   const { desktopSettings, changingSetting, changeDesktopSetting } = useDesktopSettings(
@@ -416,10 +437,15 @@ export function App() {
 
   useEffect(() => {
     setEditingPeer(null);
-    setConfirmDeleteKey('');
     setPendingAccess(null);
     setAccessConfirmError('');
   }, [tab]);
+
+  // An error belongs to the page where it happened.
+  useEffect(() => {
+    setActionError('');
+    setFieldError(null);
+  }, [tab, page]);
 
   useEffect(() => {
     if (!hasStatus) return;
@@ -460,30 +486,6 @@ export function App() {
   }, [editingPeerId]);
 
   useEffect(() => {
-    if (!confirmDeleteKey) return;
-    if (confirmDeleteKey.startsWith('peer:')) {
-      const peerId = confirmDeleteKey.slice(5);
-      if (!status.peers.some((peer) => peer.id === peerId)) {
-        setConfirmDeleteKey('');
-      }
-    } else if (confirmDeleteKey.startsWith('server:')) {
-      const serverName = confirmDeleteKey.slice(7);
-      if (!status.devices.some((dev) => dev.name === serverName)) {
-        setConfirmDeleteKey('');
-      }
-    }
-  }, [confirmDeleteKey, status.devices, status.peers]);
-
-  useEffect(() => {
-    if (!confirmDeleteKey) return;
-    const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setConfirmDeleteKey('');
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [confirmDeleteKey]);
-
-  useEffect(() => {
     setApprovalError('');
     if (status.phase !== 'approval') {
       setApprovalDraft({ id: '', control: false, clipboard: false });
@@ -493,21 +495,24 @@ export function App() {
   const activePublicServer = explicitServer.trim() || status.defaultServer.trim();
   const directoryEnabled = hasStatus && Boolean(status.directory);
   const effectiveIdentity = prefs.identity || directoryEnabled;
-  useEffect(() => {
-    if (status.toolsFocus > 0 && status.phase === 'streaming' && status.toolsAvailable) {
-      setPage('session');
-      setTab('settings');
-    }
-  }, [status.toolsFocus, status.phase, status.toolsAvailable]);
-
   const sessionToolsAvailable =
     status.phase === 'streaming' && !status.reconnecting && status.toolsAvailable;
+  const handledToolsFocusRef = useRef(0);
   useEffect(() => {
-    if (page === 'session' && !sessionToolsAvailable) {
-      setPage('general');
-      setTab('connect');
-    }
-  }, [page, sessionToolsAvailable]);
+    if (status.toolsFocus === 0) handledToolsFocusRef.current = 0;
+    if (status.toolsFocus === handledToolsFocusRef.current || !sessionToolsAvailable) return;
+    handledToolsFocusRef.current = status.toolsFocus;
+    setTab('connect');
+    window.setTimeout(() => {
+      document.getElementById('session-tools')?.scrollIntoView({ block: 'nearest' });
+    }, 0);
+  }, [status.toolsFocus, sessionToolsAvailable]);
+
+  // Without a service, the address fields are what this page is for.
+  const needsServiceSetup = hasStatus && !activePublicServer;
+  useEffect(() => {
+    if (tab === 'settings' && page === 'network' && needsServiceSetup) setAdvancedNetworkOpen(true);
+  }, [tab, page, needsServiceSetup]);
 
   function openSettings(next: SettingsPage) {
     setPage(next);
@@ -619,6 +624,36 @@ export function App() {
     }
   }, [desktop, refreshStatus]);
 
+  // Leaving someone else's desktop asks once more, as the viewer toolbar does.
+  // The sharing side must always be able to stop at once.
+  const stopNeedsConfirm =
+    status.role === 'viewer' && status.phase === 'streaming' && !status.reconnecting;
+  useEffect(() => {
+    if (!stopArmed) return;
+    if (!stopNeedsConfirm) {
+      setStopArmed(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setStopArmed(false), STOP_CONFIRM_MS);
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setStopArmed(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [stopArmed, stopNeedsConfirm]);
+
+  function requestStop() {
+    if (stopNeedsConfirm && !stopArmed) {
+      setStopArmed(true);
+      return;
+    }
+    setStopArmed(false);
+    void handleStop();
+  }
+
   const handleDismissResult = useCallback(async () => {
     if (!desktop) {
       setActionError(PREVIEW_ACTION_MESSAGE);
@@ -667,92 +702,88 @@ export function App() {
     if (tab !== 'settings' || page !== 'access') setWakeTarget('');
   }, [tab, page, isSessionActive]);
 
+  function changeNetworkMode(next: NetworkMode) {
+    setNetworkMode(next);
+    saveNetworkMode(next);
+    setActionError('');
+    setFieldError(null);
+  }
+
   function openServiceSettings() {
     setActionError('');
+    setAdvancedNetworkOpen(true);
     openSettings('network');
     window.setTimeout(() => {
       serviceInputRef.current?.focus();
     }, 0);
   }
 
-  function applyPrimaryInput(raw: string, inputEl?: HTMLInputElement | null) {
+  function clearConnectFeedback() {
+    setFieldError(null);
+    setPasteNotice('');
+  }
+
+  /** Fills the form from copied text that contains exactly one known code. */
+  function fillFromCode(raw: string): boolean {
     const parsed = parseDeskInvite(raw);
-    if (parsed) {
-      setViewerInvite(formatDeskNumber(parsed.deskNumber));
-      setViewerPin(parsed.deskPin);
-      setViewerInviteShown(false);
-      setActionError('');
+    const legacy = parsed ? '' : extractLegacyInvite(raw);
+    if (!parsed && !legacy) return false;
+    setViewerInvite(parsed ? formatDeskNumber(parsed.deskNumber) : legacy);
+    if (parsed) setViewerPin(parsed.deskPin);
+    setViewerInviteShown(false);
+    setActionError('');
+    setFieldError(null);
+    setPasteNotice(parsed ? '已填入设备 ID 和验证码' : '已填入共享码');
+    return true;
+  }
+
+  function applyPrimaryInput(raw: string, inputEl?: HTMLInputElement | null) {
+    clearConnectFeedback();
+    if (parseDeskInvite(raw)) {
+      fillFromCode(raw);
       return;
     }
-    const nextKind = classifyConnectInput(raw);
-    if (isLegacyConnectKind(nextKind)) {
+    if (classifyConnectInput(raw) !== 'desk-id') {
       setViewerInvite(raw);
-      setViewerPin('');
       return;
     }
-    if (nextKind === 'desk-id') {
-      const prevCaret = inputEl?.selectionStart ?? null;
-      const digitsBeforeCaret =
-        prevCaret !== null ? raw.slice(0, prevCaret).replace(/\D/g, '').length : null;
-      const formatted = formatDeskNumberDraft(raw);
-      setViewerInvite(formatted);
-      if (inputEl && digitsBeforeCaret !== null) {
-        let nextCaret = formatted.length;
-        if (digitsBeforeCaret === 0) {
-          nextCaret = 0;
-        } else {
-          let seen = 0;
-          for (let i = 0; i < formatted.length; i++) {
-            if (/\d/.test(formatted[i] ?? '')) {
-              seen++;
-              if (seen === digitsBeforeCaret) {
-                nextCaret = i + 1;
-                break;
-              }
-            }
-          }
-        }
-        window.requestAnimationFrame(() => {
-          if (document.activeElement === inputEl) {
-            inputEl.setSelectionRange(nextCaret, nextCaret);
-          }
-        });
+    // Ignore one extra typed digit. A longer pasted number stays visible with
+    // an explanation, because dropping digits could dial another device.
+    const digits = raw.replace(/\D/g, '').length;
+    const previousDigits = viewerInvite.replace(/\D/g, '').length;
+    const formatted =
+      digits === DESK_NUMBER_LENGTH + 1 && previousDigits === DESK_NUMBER_LENGTH
+        ? viewerInvite
+        : formatDeskNumberDraft(raw);
+    setViewerInvite(formatted);
+    const prevCaret = inputEl?.selectionStart ?? null;
+    if (!inputEl || prevCaret === null) return;
+    const digitsBeforeCaret = raw.slice(0, prevCaret).replace(/\D/g, '').length;
+    let nextCaret = digitsBeforeCaret === 0 ? 0 : formatted.length;
+    let seen = 0;
+    for (let i = 0; i < formatted.length && digitsBeforeCaret > 0; i++) {
+      if (/\d/.test(formatted[i] ?? '') && ++seen === digitsBeforeCaret) {
+        nextCaret = i + 1;
+        break;
       }
-      return;
     }
-    setViewerInvite(raw);
+    window.requestAnimationFrame(() => {
+      if (document.activeElement === inputEl) {
+        inputEl.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
   }
 
   function applyPinInput(raw: string) {
-    const parsed = parseDeskInvite(raw);
-    if (parsed) {
-      setViewerInvite(formatDeskNumber(parsed.deskNumber));
-      setViewerPin(parsed.deskPin);
-      setViewerInviteShown(false);
-      setActionError('');
-      return;
-    }
-    setViewerPin(sanitizeDeskPinDraft(raw));
+    clearConnectFeedback();
+    if (fillFromCode(raw)) return;
+    const next = sanitizeDeskPinDraft(raw);
+    if (next.length === DESK_PIN_LENGTH + 1 && viewerPin.length === DESK_PIN_LENGTH) return;
+    setViewerPin(next);
   }
 
   function handleConnectFieldPaste(ev: ClipboardEvent<HTMLInputElement>) {
-    const pasted = ev.clipboardData?.getData('text') ?? '';
-    const parsed = parseDeskInvite(pasted);
-    if (parsed) {
-      ev.preventDefault();
-      setViewerInvite(formatDeskNumber(parsed.deskNumber));
-      setViewerPin(parsed.deskPin);
-      setViewerInviteShown(false);
-      setActionError('');
-      return;
-    }
-    const trimmed = pasted.trim();
-    if (isLegacyConnectKind(classifyConnectInput(trimmed))) {
-      ev.preventDefault();
-      setViewerInvite(trimmed);
-      setViewerPin('');
-      setActionError('');
-    }
+    if (fillFromCode(ev.clipboardData?.getData('text') ?? '')) ev.preventDefault();
   }
 
   function handleSetDeskEnabled(next: boolean) {
@@ -881,7 +912,8 @@ export function App() {
       effectiveIdentity,
     });
     if (!resolved.ok) {
-      setActionError(resolved.error);
+      setPasteNotice('');
+      setFieldError({ field: resolved.focus, text: resolved.error });
       if (resolved.focus === 'pin') {
         pinInputRef.current?.focus();
       } else {
@@ -891,6 +923,7 @@ export function App() {
     }
     setBusy(true);
     setActionError('');
+    clearConnectFeedback();
     try {
       await startSession({
         role: 'viewer',
@@ -999,30 +1032,13 @@ export function App() {
       inviteInputRef.current?.focus();
       return;
     }
+    clearConnectFeedback();
+    if (fillFromCode(text)) return;
     const trimmed = text.trim();
-    const parsed = parseDeskInvite(trimmed);
-    if (parsed) {
-      setViewerInvite(formatDeskNumber(parsed.deskNumber));
-      setViewerPin(parsed.deskPin);
-      setViewerInviteShown(false);
-      return;
+    applyPrimaryInput(trimmed);
+    if (classifyConnectInput(trimmed) === 'desk-id' && !viewerPin.trim()) {
+      window.setTimeout(() => pinInputRef.current?.focus(), 0);
     }
-    const kind = classifyConnectInput(trimmed);
-    if (isLegacyConnectKind(kind)) {
-      setViewerInvite(trimmed);
-      setViewerPin('');
-      return;
-    }
-    if (kind === 'desk-id') {
-      setViewerInvite(formatDeskNumberDraft(trimmed));
-      if (!viewerPin.trim()) {
-        window.setTimeout(() => {
-          pinInputRef.current?.focus();
-        }, 0);
-      }
-      return;
-    }
-    setViewerInvite(trimmed);
   }
 
   async function handleApprove() {
@@ -1103,16 +1119,20 @@ export function App() {
 
   function startRenamingPeer(peer: SavedPeer) {
     if (!canMutateDesktop) return;
-    setConfirmDeleteKey('');
     setActionError('');
     setEditingPeer({ id: peer.id, name: peer.name });
   }
 
-  function startConfirmDelete(key: string) {
+  function confirmForgetPeer(peer: SavedPeer) {
     if (!canMutateDesktop) return;
     setEditingPeer(null);
     setActionError('');
-    setConfirmDeleteKey(key);
+    setPendingConfirm({
+      title: `移除「${peer.name}」？`,
+      body: '免确认权限和唤醒设置会一并删除。',
+      confirmLabel: '移除设备',
+      run: () => void handleForgetPeer(peer),
+    });
   }
 
   async function handleSubmitRenamePeer(ev: FormEvent, peer: SavedPeer) {
@@ -1162,10 +1182,7 @@ export function App() {
     setActionError('');
     try {
       await forgetPeer(peer.id);
-      if (mountedRef.current) {
-        setConfirmDeleteKey('');
-        if (editingPeer?.id === peer.id) setEditingPeer(null);
-      }
+      if (mountedRef.current && editingPeer?.id === peer.id) setEditingPeer(null);
       await refreshStatus(false);
     } catch (err) {
       setActionError(formatBackendError(err));
@@ -1174,15 +1191,8 @@ export function App() {
     }
   }
 
-  function handleSelectPeer(peer: SavedPeer) {
-    if (canDialPeer(peer)) {
-      void handleDialPeer(peer);
-      return;
-    }
-    if (desktop && isPeerOnline(peer)) {
-      return;
-    }
-    setSelectedPeerId(peer.id);
+  function connectWithCode(peer?: SavedPeer) {
+    setSelectedPeerId(peer?.id ?? '');
     setActionError('');
     setTab('connect');
     window.setTimeout(() => {
@@ -1202,32 +1212,21 @@ export function App() {
     directoryInput,
   ]);
 
-  useEffect(() => {
-    if (!pendingConfirm) return;
-    confirmBannerRef.current?.scrollIntoView({ block: 'nearest' });
-    const remaining = Math.max(0, pendingConfirm.expiresAt - Date.now());
-    const timer = window.setTimeout(() => setPendingConfirm(null), remaining);
-    return () => window.clearTimeout(timer);
-  }, [pendingConfirm]);
-
-  function confirmDirectoryReset(action: string, target: string, needed: boolean): boolean {
-    if (!needed) {
-      setPendingConfirm(null);
-      return true;
-    }
-    const now = Date.now();
-    const key = JSON.stringify([action, target, status.directory, status.defaultServer]);
-    if (pendingConfirm && pendingConfirm.key === key && pendingConfirm.expiresAt > now) {
-      setPendingConfirm(null);
-      return true;
-    }
+  /** Returns true when the caller may continue without asking. */
+  function confirmDirectoryReset(
+    needed: boolean,
+    title: string,
+    confirmLabel: string,
+    run: () => void,
+    note = '',
+  ): boolean {
+    if (!needed) return true;
     setActionError('');
-    setPendingConfirm({ key, expiresAt: now + 15000 });
+    setPendingConfirm({ title, body: `${note}${RESET_NOTICE}`, confirmLabel, run });
     return false;
   }
 
-  async function handleSaveService(ev: FormEvent) {
-    ev.preventDefault();
+  async function handleSaveService(confirmed = false) {
     if (!desktop) {
       setActionError(PREVIEW_ACTION_MESSAGE);
       return;
@@ -1244,7 +1243,14 @@ export function App() {
     }
     // A bound private alias can outlive a missing profile file. An independent
     // directory may also be the suggested default without being bound to it.
-    if (!confirmDirectoryReset('save-service', trimmed, isPrivateServiceAlias(status.directory))) {
+    if (
+      !confirmDirectoryReset(
+        !confirmed && isPrivateServiceAlias(status.directory),
+        '更换默认公网服务？',
+        '更换并重置权限',
+        () => void handleSaveService(true),
+      )
+    ) {
       return;
     }
     setBusy(true);
@@ -1272,7 +1278,7 @@ export function App() {
     }
   }
 
-  async function handleClearService() {
+  async function handleClearService(confirmed = false) {
     if (!desktop) {
       setActionError(PREVIEW_ACTION_MESSAGE);
       return;
@@ -1281,7 +1287,14 @@ export function App() {
       setActionError('状态已过期，请稍后重试。');
       return;
     }
-    if (!confirmDirectoryReset('clear-service', '', isPrivateServiceAlias(status.directory))) {
+    if (
+      !confirmDirectoryReset(
+        !confirmed && isPrivateServiceAlias(status.directory),
+        '清除默认公网服务？',
+        '清除并重置权限',
+        () => void handleClearService(true),
+      )
+    ) {
       return;
     }
     setBusy(true);
@@ -1357,11 +1370,8 @@ export function App() {
     setActionError('');
     try {
       await forgetDevice(device.name);
-      if (mountedRef.current) {
-        setConfirmDeleteKey('');
-        if (explicitServer.trim() === device.endpoint.trim()) {
-          setExplicitServer('');
-        }
+      if (mountedRef.current && explicitServer.trim() === device.endpoint.trim()) {
+        setExplicitServer('');
       }
       await refreshStatus(false);
     } catch (err) {
@@ -1379,8 +1389,7 @@ export function App() {
     setActionError('');
   }
 
-  async function handleSaveDirectory(ev: FormEvent) {
-    ev.preventDefault();
+  async function handleSaveDirectory(confirmed = false) {
     if (!desktop) {
       setActionError(PREVIEW_ACTION_MESSAGE);
       return;
@@ -1401,7 +1410,14 @@ export function App() {
       return;
     }
     const changing = Boolean(status.directory) && status.directory !== trimmed;
-    if (!confirmDirectoryReset('save-directory', trimmed, changing)) {
+    if (
+      !confirmDirectoryReset(
+        !confirmed && changing,
+        '更换在线目录？',
+        '更换并重置权限',
+        () => void handleSaveDirectory(true),
+      )
+    ) {
       return;
     }
     setBusy(true);
@@ -1432,7 +1448,7 @@ export function App() {
     }
   }
 
-  async function handleUseConfiguredDirectory() {
+  async function handleUseConfiguredDirectory(confirmed = false) {
     if (!desktop) {
       setActionError(PREVIEW_ACTION_MESSAGE);
       return;
@@ -1456,7 +1472,14 @@ export function App() {
       return;
     }
     const changing = Boolean(status.directory) && status.directory !== target;
-    if (!confirmDirectoryReset('set-directory', target, changing)) {
+    if (
+      !confirmDirectoryReset(
+        !confirmed && changing,
+        '改用默认服务的目录？',
+        '更换并重置权限',
+        () => void handleUseConfiguredDirectory(true),
+      )
+    ) {
       return;
     }
     setBusy(true);
@@ -1487,7 +1510,7 @@ export function App() {
     }
   }
 
-  async function handleDisableDirectory() {
+  async function handleDisableDirectory(confirmed = false) {
     if (!desktop) {
       setActionError(PREVIEW_ACTION_MESSAGE);
       return;
@@ -1496,7 +1519,15 @@ export function App() {
       setActionError('状态已过期，请稍后重试。');
       return;
     }
-    if (!confirmDirectoryReset('clear-directory', '', !!status.directory)) {
+    if (
+      !confirmDirectoryReset(
+        !confirmed && Boolean(status.directory),
+        '停用在线目录？',
+        '停用并重置权限',
+        () => void handleDisableDirectory(true),
+        '将无法从设备列表连接。',
+      )
+    ) {
       return;
     }
     setBusy(true);
@@ -1522,7 +1553,7 @@ export function App() {
     }
   }
 
-  async function handleToggleIdentity(next: boolean) {
+  async function handleToggleIdentity(next: boolean, confirmed = false) {
     if (next) {
       setActionError('');
       updatePrefs({ identity: true });
@@ -1540,7 +1571,15 @@ export function App() {
       setActionError('状态已过期，请稍后重试。');
       return;
     }
-    if (!confirmDirectoryReset('disable-identity', '', mustDisableDirectory)) {
+    if (
+      !confirmDirectoryReset(
+        !confirmed,
+        '关闭本机设备身份？',
+        '关闭并重置权限',
+        () => void handleToggleIdentity(false, true),
+        '在线目录会同时停用。',
+      )
+    ) {
       return;
     }
     setBusy(true);
@@ -1721,7 +1760,6 @@ export function App() {
     const nextAccess: PeerAccess = nextRaw;
     if (nextAccess === peer.access) return;
     setEditingPeer(null);
-    setConfirmDeleteKey('');
     setActionError('');
     if (nextAccess === 'ask') {
       void handleRevertPeerAccess(peer.id, false);
@@ -1739,6 +1777,8 @@ export function App() {
 
   const showApprovalModal = status.phase === 'approval' && status.role === 'host';
   const showAccessConfirmModal = Boolean(pendingAccess) && !showApprovalModal;
+  const showConfirmModal =
+    pendingConfirm !== null && !showApprovalModal && !showAccessConfirmModal;
   const directoryOnline =
     hasStatus && !statusStale && Boolean(status.directory) && status.presence === 'online';
   const isPeerOnline = (peer: SavedPeer) => directoryOnline && peer.online;
@@ -1754,6 +1794,10 @@ export function App() {
     isLegacyConnectKind(connectInputKind) ||
     connectInputKind === 'desk-invite-invalid' ||
     (connectInputKind === 'empty' && networkMode === 'lan');
+  const targetError =
+    fieldError?.field === 'target' ? fieldError.text : describeDeskNumberDraft(viewerInvite);
+  const pinError =
+    fieldError?.field === 'pin' ? fieldError.text : showPinField ? describeDeskPinDraft(viewerPin) : '';
   const canSubmitConnect =
     canMutateDesktop &&
     !leftCardDisabled &&
@@ -1767,11 +1811,6 @@ export function App() {
       ? '专属公网服务'
       : maskServerUrl(activePublicServer)
     : '';
-  const activeDirectoryLabel = status.directory
-    ? isPrivateServiceAlias(status.directory)
-      ? '专属公网服务'
-      : maskServerUrl(status.directory)
-    : '';
   const showDefaultServiceRow =
     Boolean(status.defaultServer) &&
     !status.devices.some((dev) => dev.endpoint.trim() === status.defaultServer.trim());
@@ -1779,7 +1818,7 @@ export function App() {
     Boolean(activePublicServer) &&
     isValidDirectoryUrl(activePublicServer) &&
     status.directory.trim() !== activePublicServer;
-  const presenceLabel = statusStale ? '状态过期' : PRESENCE_LABEL[status.presence];
+  const directoryLabel = statusStale ? '状态过期' : DIRECTORY_LABEL[status.presence];
   const presenceDotClass = statusStale
     ? 'status-dot is-warn'
     : status.presence === 'online'
@@ -1823,9 +1862,12 @@ export function App() {
     Boolean(serviceErrorText) &&
     serviceErrorText !== bannerMessage &&
     serviceErrorText !== (showIdleNotice ? idleNoticeText : '');
-  const resolvedDark = resolveTheme(prefs.theme) === 'dark';
   const compactPhaseLabel =
-    isSessionActive && status.reconnecting ? '重连中' : COMPACT_PHASE[status.phase];
+    isSessionActive && status.reconnecting
+      ? '重连中'
+      : status.phase === 'streaming' && status.role === 'host'
+        ? '共享中'
+        : COMPACT_PHASE[status.phase];
   const compactDotClass =
     status.phase === 'error'
       ? 'status-dot is-err'
@@ -1839,7 +1881,9 @@ export function App() {
     <>
       <div
         className="app-shell"
-        aria-hidden={showApprovalModal || showAccessConfirmModal || undefined}
+        aria-hidden={
+          showApprovalModal || showAccessConfirmModal || showConfirmModal || undefined
+        }
       >
         <header className="topbar">
           <div className="brand">
@@ -1851,6 +1895,7 @@ export function App() {
             <button
               type="button"
               className={tab === 'connect' ? 'nav-pill is-active' : 'nav-pill'}
+              aria-current={tab === 'connect' ? 'page' : undefined}
               onClick={() => setTab('connect')}
             >
               <Monitor size={15} />
@@ -1859,6 +1904,7 @@ export function App() {
             <button
               type="button"
               className={tab === 'devices' ? 'nav-pill is-active' : 'nav-pill'}
+              aria-current={tab === 'devices' ? 'page' : undefined}
               onClick={() => setTab('devices')}
             >
               <Laptop size={15} />
@@ -1867,6 +1913,7 @@ export function App() {
             <button
               type="button"
               className={tab === 'settings' ? 'nav-pill is-active' : 'nav-pill'}
+              aria-current={tab === 'settings' ? 'page' : undefined}
               onClick={() => setTab('settings')}
             >
               <Settings size={15} />
@@ -1887,12 +1934,23 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  className="live-chip-stop"
+                  className={stopArmed ? 'live-chip-stop is-armed' : 'live-chip-stop'}
                   disabled={!desktop || busy}
-                  aria-label={status.reconnecting ? '取消重连' : '停止会话'}
-                  onClick={() => void handleStop()}
+                  aria-label={
+                    stopArmed
+                      ? '再次点击断开'
+                      : status.reconnecting
+                        ? '取消重连'
+                        : stopNeedsConfirm
+                          ? '断开连接'
+                          : '停止会话'
+                  }
+                  title={
+                    status.reconnecting ? '取消重连' : stopNeedsConfirm ? '断开连接' : '停止会话'
+                  }
+                  onClick={requestStop}
                 >
-                  <Square size={11} fill="currentColor" />
+                  {stopArmed ? <span>确认断开</span> : <Square size={11} fill="currentColor" />}
                 </button>
               </div>
             ) : null}
@@ -1912,6 +1970,7 @@ export function App() {
                   className="icon-btn-sm"
                   disabled={!localErrorText && (!desktop || busy)}
                   aria-label="关闭提示"
+                  title="关闭提示"
                   onClick={() => {
                     if (localErrorText) {
                       setActionError('');
@@ -1931,33 +1990,9 @@ export function App() {
                 className="status-banner"
                 role="status"
                 aria-live="polite"
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  padding: '10px 14px',
-                  borderRadius: 14,
-                  fontSize: 13,
-                  lineHeight: 1.45,
-                  border: resolvedDark
-                    ? '1px solid rgba(255, 255, 255, 0.14)'
-                    : '1px solid rgba(15, 23, 42, 0.12)',
-                  background: resolvedDark
-                    ? 'rgba(255, 255, 255, 0.07)'
-                    : 'rgba(15, 23, 42, 0.04)',
-                  color: 'inherit',
-                }}
               >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 10,
-                    minWidth: 0,
-                  }}
-                >
-                  <Info size={17} aria-hidden="true" style={{ flexShrink: 0, opacity: 0.78 }} />
+                <div className="error-banner-text">
+                  <Info size={17} aria-hidden="true" />
                   <span>{idleNoticeText}</span>
                 </div>
                 <button
@@ -1965,21 +2000,10 @@ export function App() {
                   className="icon-btn-sm"
                   disabled={!desktop || busy}
                   aria-label="关闭提示"
+                  title="关闭提示"
                   onClick={() => wakeNotice ? setWakeNotice('') : void handleDismissResult()}
                 >
                   <X size={15} />
-                </button>
-              </div>
-            ) : null}
-
-            {pendingConfirm ? (
-              <div className="error-banner" role="alert" ref={confirmBannerRef}>
-                <div className="error-banner-text">
-                  <AlertCircle size={17} />
-                  <span>设备保留，免确认权限将重置，代发唤醒授权也会清除。请再次点击确认。</span>
-                </div>
-                <button type="button" className="btn btn-tonal-sm" onClick={() => setPendingConfirm(null)}>
-                  取消
                 </button>
               </div>
             ) : null}
@@ -2007,9 +2031,9 @@ export function App() {
                 <SessionPanel
                   status={status}
                   busy={busy}
-                  onStop={() => void handleStop()}
+                  stopArmed={stopArmed}
+                  onStop={requestStop}
                   onCopyError={setActionError}
-                  onTools={() => openSettings('session')}
                   onPinPeer={handlePinPeer}
                 />
               ) : (
@@ -2041,19 +2065,17 @@ export function App() {
                           {activeSelectedPeer ? (
                             <div className="selected-peer-chip">
                               <div className="selected-peer-info">
-                                <ShieldCheck size={15} />
+                                <Laptop size={15} />
                                 <span className="selected-peer-name">
-                                  {activeSelectedPeer.name}
+                                  仅连接 {activeSelectedPeer.name}
                                 </span>
-                                <code className="peer-id-chip" title={activeSelectedPeer.id}>
-                                  {formatShortPeerId(activeSelectedPeer.id)}
-                                </code>
                               </div>
                               <button
                                 type="button"
                                 className="icon-btn-sm"
                                 disabled={leftCardDisabled}
                                 aria-label="清除已选设备"
+                                title="清除已选设备"
                                 onClick={() => setSelectedPeerId('')}
                               >
                                 <X size={14} />
@@ -2064,15 +2086,13 @@ export function App() {
                               <div className="selected-peer-info">
                                 <AlertCircle size={15} />
                                 <span className="selected-peer-name">设备已移除</span>
-                                <code className="peer-id-chip" title={selectedPeerId}>
-                                  {formatShortPeerId(selectedPeerId)}
-                                </code>
                               </div>
                               <button
                                 type="button"
                                 className="icon-btn-sm"
                                 disabled={leftCardDisabled}
                                 aria-label="清除已选设备"
+                                title="清除已选设备"
                                 onClick={() => {
                                   setSelectedPeerId('');
                                   setActionError('');
@@ -2087,9 +2107,11 @@ export function App() {
                             <label htmlFor="viewer-invite-input" className="field-caption">
                               {showPinField ? '设备 ID 或共享码' : '共享码'}
                             </label>
-                            <div className="invite-field">
+                            <div className={targetError ? 'invite-field is-invalid' : 'invite-field'}>
                               <input
                                 ref={inviteInputRef}
+                                aria-invalid={Boolean(targetError)}
+                                aria-describedby="viewer-invite-error"
                                 id="viewer-invite-input"
                                 type={maskPrimaryInput && !viewerInviteShown ? 'password' : 'text'}
                                 className={
@@ -2124,6 +2146,7 @@ export function App() {
                                   className="icon-btn-sm"
                                   disabled={leftCardDisabled}
                                   aria-label={viewerInviteShown ? '隐藏共享码' : '显示共享码'}
+                                  title={viewerInviteShown ? '隐藏共享码' : '显示共享码'}
                                   onClick={() => setViewerInviteShown((shown) => !shown)}
                                 >
                                   {viewerInviteShown ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -2134,8 +2157,10 @@ export function App() {
                                   className="icon-btn-sm"
                                   disabled={leftCardDisabled}
                                   aria-label="清空设备 ID"
+                                  title="清空设备 ID"
                                   onClick={() => {
                                     setViewerInvite('');
+                                    clearConnectFeedback();
                                     inviteInputRef.current?.focus();
                                   }}
                                 >
@@ -2147,11 +2172,15 @@ export function App() {
                                 className="icon-btn-sm"
                                 disabled={leftCardDisabled}
                                 aria-label="粘贴设备 ID 或共享码"
+                                title="粘贴设备 ID 或共享码"
                                 onClick={() => void handlePasteInvite()}
                               >
                                 <ClipboardPaste size={16} />
                               </button>
                             </div>
+                            <span id="viewer-invite-error" className="field-error" role="alert">
+                              {targetError}
+                            </span>
                           </div>
 
                           {showPinField ? (
@@ -2159,9 +2188,11 @@ export function App() {
                               <label htmlFor="viewer-pin-input" className="field-caption">
                                 临时验证码
                               </label>
-                              <div className="invite-field">
+                              <div className={pinError ? 'invite-field is-invalid' : 'invite-field'}>
                                 <input
                                   ref={pinInputRef}
+                                  aria-invalid={Boolean(pinError)}
+                                  aria-describedby="viewer-pin-error"
                                   id="viewer-pin-input"
                                   type={viewerPinShown ? 'text' : 'password'}
                                   className="invite-input is-desk-pin"
@@ -2180,13 +2211,20 @@ export function App() {
                                   className="icon-btn-sm"
                                   disabled={leftCardDisabled}
                                   aria-label={viewerPinShown ? '隐藏临时验证码' : '显示临时验证码'}
+                                  title={viewerPinShown ? '隐藏临时验证码' : '显示临时验证码'}
                                   onClick={() => setViewerPinShown((shown) => !shown)}
                                 >
                                   {viewerPinShown ? <EyeOff size={16} /> : <Eye size={16} />}
                                 </button>
                               </div>
+                              <span id="viewer-pin-error" className="field-error" role="alert">
+                                {pinError}
+                              </span>
                             </div>
                           ) : null}
+                          <span className="field-ok" role="status">
+                            {pasteNotice}
+                          </span>
                         </div>
 
                         <button
@@ -2261,8 +2299,16 @@ export function App() {
                             ? 'hero-card hero-card-share is-desk-ready'
                             : 'hero-card hero-card-share'
                       }
-                      aria-live="polite"
                     >
+                      <span className="sr-only" role="status">
+                        {rightCard.mode === 'legacy-waiting' && liveShareInvite
+                          ? '共享码已生成，等待连接'
+                          : rightCard.mode === 'desk-ready'
+                            ? '本机可以接受连接'
+                            : rightCard.mode === 'desk-offline'
+                              ? '共享本机已离线'
+                              : ''}
+                      </span>
                       <div className="card-head-split">
                         <div className="card-head">
                           <div className="icon-badge is-tertiary">
@@ -2316,6 +2362,17 @@ export function App() {
                             <span className="status-dot is-off" />
                             <span>已暂停</span>
                           </span>
+                        ) : networkMode === 'lan' ? (
+                          <button
+                            type="button"
+                            className="presence-pill is-interactive"
+                            title="当前为局域网"
+                            disabled={busy || isSessionActive}
+                            onClick={() => changeNetworkMode('public')}
+                          >
+                            <Wifi size={12} />
+                            <span>切回公网</span>
+                          </button>
                         ) : null}
                       </div>
 
@@ -2353,8 +2410,8 @@ export function App() {
                                   {statusStale
                                     ? '等待状态同步'
                                     : shareInviteRemaining
-                                      ? `等待对方连接 · 剩余 ${shareInviteRemaining}`
-                                      : '等待对方连接'}
+                                      ? `等待连接 ${shareInviteRemaining}`
+                                      : '等待连接'}
                                 </span>
                               </div>
                             </div>
@@ -2419,6 +2476,7 @@ export function App() {
                                   className="icon-btn-sm"
                                   disabled={statusStale || deskSyncing || !liveDeskNumber}
                                   aria-label={deskIdCopied ? '已复制设备 ID' : '复制设备 ID'}
+                                  title={deskIdCopied ? '已复制设备 ID' : '复制设备 ID'}
                                   onClick={() => void handleCopyDeskId()}
                                 >
                                   {deskIdCopied ? <Check size={14} /> : <Copy size={14} />}
@@ -2461,6 +2519,7 @@ export function App() {
                                     aria-label={
                                       deskPinHidden ? '显示临时验证码' : '隐藏临时验证码'
                                     }
+                                    title={deskPinHidden ? '显示临时验证码' : '隐藏临时验证码'}
                                     onClick={() => setDeskPinHidden((hidden) => !hidden)}
                                   >
                                     {deskPinHidden ? <Eye size={14} /> : <EyeOff size={14} />}
@@ -2470,6 +2529,7 @@ export function App() {
                                     className="icon-btn-sm"
                                     disabled={deskBusy || statusStale}
                                     aria-label="刷新临时验证码"
+                                    title="刷新临时验证码"
                                     onClick={() => void handleRotateDesk()}
                                   >
                                     <RefreshCw
@@ -2541,7 +2601,7 @@ export function App() {
                             </div>
                             <div className="share-waiting-label">
                               <span className="status-dot is-err" />
-                              <span>离线 · 自动重试中</span>
+                              <span>正在重试</span>
                             </div>
                           </div>
                           <button
@@ -2630,7 +2690,7 @@ export function App() {
                               <span>
                                 {rightCard.mode === 'desk-stale'
                                   ? '等待状态同步'
-                                  : '离线 · 自动重试中'}
+                                  : '正在重试'}
                               </span>
                             </div>
                             {rightCard.mode === 'desk-offline' && deskOfflineMessage ? (
@@ -2732,7 +2792,7 @@ export function App() {
                         onClick={() => openSettings('network')}
                       >
                         <span className={presenceDotClass} />
-                        <span>{presenceLabel}</span>
+                        <span>{directoryLabel}</span>
                       </button>
                       {status.peers.length > 0 ? (
                         <span className="section-count">{status.peers.length}</span>
@@ -2743,16 +2803,21 @@ export function App() {
                   {status.peers.length === 0 ? (
                     <div className="empty-state is-compact">
                       <Laptop size={22} />
-                      <span>暂无已记住设备</span>
+                      <span>还没有记住的设备</span>
+                      <button
+                        type="button"
+                        className="btn btn-tonal-sm"
+                        onClick={() => connectWithCode()}
+                      >
+                        连接第一台设备
+                      </button>
                     </div>
                   ) : (
                     <ul className="device-list">
                       {status.peers.map((peer) => {
-                        const active = selectedPeerId === peer.id;
                         const online = isPeerOnline(peer);
                         const dialable = canDialPeer(peer);
                         const isEditing = editingPeer?.id === peer.id;
-                        const isConfirming = confirmDeleteKey === `peer:${peer.id}`;
                         const peerEndpointTrimmed = peer.endpoint.trim();
                         const peerEndpointTitle = peerEndpointTrimmed
                           ? isPrivateServiceAlias(peerEndpointTrimmed)
@@ -2762,9 +2827,7 @@ export function App() {
                         return (
                           <li
                             key={peer.id}
-                            className={
-                              active ? 'device-row peer-row is-active' : 'device-row peer-row'
-                            }
+                            className="device-row peer-row"
                           >
                             {isEditing ? (
                               <form
@@ -2792,6 +2855,7 @@ export function App() {
                                   className="icon-btn-sm is-confirm"
                                   disabled={busy || !canMutateDesktop || !editingPeer.name.trim()}
                                   aria-label="保存名称"
+                                  title="保存名称"
                                 >
                                   <Check size={15} />
                                 </button>
@@ -2800,6 +2864,7 @@ export function App() {
                                   className="icon-btn-sm"
                                   disabled={busy}
                                   aria-label="取消重命名"
+                                  title="取消重命名"
                                   onClick={() => setEditingPeer(null)}
                                 >
                                   <X size={15} />
@@ -2807,107 +2872,76 @@ export function App() {
                               </form>
                             ) : (
                               <>
-                                <button
-                                  type="button"
-                                  className="peer-select"
-                                  onClick={() => handleSelectPeer(peer)}
-                                >
-                                  <span className="peer-select-leading">
-                                    <span
-                                      className={
-                                        online ? 'status-dot is-live' : 'status-dot is-off'
-                                      }
-                                      aria-hidden="true"
-                                    />
-                                    <span className="peer-select-main">
-                                      <span className="peer-name-line">
-                                        <span className="device-name">{peer.name}</span>
-                                        <span
-                                          className={
-                                            online ? 'peer-state is-online' : 'peer-state'
-                                          }
-                                        >
-                                          {online ? '在线' : '离线'}
-                                        </span>
-                                      </span>
-                                      <span className="peer-id-text" title={peer.id}>
-                                        {formatShortPeerId(peer.id)}
-                                      </span>
+                                <div className="peer-main">
+                                  <span
+                                    className={online ? 'status-dot is-live' : 'status-dot is-off'}
+                                    aria-hidden="true"
+                                  />
+                                  <div className="peer-text">
+                                    <span className="device-name" title={peer.name}>
+                                      {peer.name}
                                     </span>
-                                  </span>
-                                  <span className="peer-endpoint-pill" title={peerEndpointTitle}>
-                                    {peerEndpointTrimmed ? (
-                                      <Globe size={11} />
-                                    ) : (
-                                      <Wifi size={11} />
-                                    )}
-                                    <span>{formatServerHost(peerEndpointTrimmed)}</span>
-                                  </span>
-                                </button>
-                                <div className="peer-row-controls">
-                                  <div className="row-actions">
-                                    {isConfirming ? (
-                                      <>
-                                        <button
-                                          type="button"
-                                          className="btn btn-text-sm"
-                                          disabled={busy}
-                                          onClick={() => setConfirmDeleteKey('')}
-                                        >
-                                          取消
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="btn btn-danger btn-xs"
-                                          disabled={busy || !canMutateDesktop}
-                                          onClick={() => void handleForgetPeer(peer)}
-                                        >
-                                          移除
-                                        </button>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <button
-                                          type="button"
-                                          className={
-                                            online
-                                              ? 'btn btn-filled btn-xs'
-                                              : 'btn btn-tonal-sm btn-xs'
-                                          }
-                                          disabled={!dialable}
-                                          aria-label={`连接 ${peer.name}`}
-                                          onClick={() => void handleDialPeer(peer)}
-                                        >
-                                          连接
-                                        </button>
-                                        {!online && (
-                                          <QuickWake
-                                            name={peer.name}
-                                            disabled={busy || !canMutateDesktop || isSessionActive}
-                                            onWake={() => void handleWake(peer)}
-                                          />
-                                        )}
-                                        <button
-                                          type="button"
-                                          className="icon-btn-sm"
-                                          disabled={busy || !canMutateDesktop}
-                                          aria-label={`重命名 ${peer.name}`}
-                                          onClick={() => startRenamingPeer(peer)}
-                                        >
-                                          <Pencil size={15} />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="icon-btn-sm is-danger"
-                                          disabled={busy || !canMutateDesktop}
-                                          aria-label={`移除 ${peer.name}`}
-                                          onClick={() => startConfirmDelete(`peer:${peer.id}`)}
-                                        >
-                                          <Trash2 size={15} />
-                                        </button>
-                                      </>
-                                    )}
+                                    <span className="peer-sub">{online ? '在线' : '离线'}</span>
                                   </div>
+                                </div>
+                                <div className="row-actions">
+                                  {online ? (
+                                    <button
+                                      type="button"
+                                      className="btn btn-filled btn-xs"
+                                      disabled={!dialable}
+                                      aria-label={`连接 ${peer.name}`}
+                                      onClick={() => void handleDialPeer(peer)}
+                                    >
+                                      连接
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="btn btn-tonal-sm btn-xs"
+                                      disabled={busy || !canMutateDesktop || isSessionActive}
+                                      aria-label={`唤醒 ${peer.name}`}
+                                      onClick={() => void handleWake(peer)}
+                                    >
+                                      <Power size={13} />
+                                      <span>唤醒</span>
+                                    </button>
+                                  )}
+                                  <PeerMenu
+                                    label={`${peer.name} 的更多操作`}
+                                    info={
+                                      <>
+                                        <span>{peerEndpointTitle}</span>
+                                        <Fingerprint peerId={peer.id} />
+                                      </>
+                                    }
+                                    actions={[
+                                      {
+                                        label: '用验证码连接',
+                                        icon: <KeyRound size={15} />,
+                                        disabled: isSessionActive || isInlineHostActive,
+                                        onSelect: () => connectWithCode(peer),
+                                      },
+                                      {
+                                        label: '重命名',
+                                        icon: <Pencil size={15} />,
+                                        disabled: busy || !canMutateDesktop,
+                                        onSelect: () => startRenamingPeer(peer),
+                                      },
+                                      {
+                                        label: '权限与唤醒设置',
+                                        icon: <Settings size={15} />,
+                                        onSelect: () => openSettings('access'),
+                                      },
+                                      {
+                                        label: '移除',
+                                        icon: <Trash2 size={15} />,
+                                        danger: true,
+                                        disabled: busy || !canMutateDesktop,
+                                        onSelect: () => confirmForgetPeer(peer),
+                                      },
+                                    ]}
+                                  />
                                 </div>
                               </>
                             )}
@@ -2923,7 +2957,6 @@ export function App() {
             {tab === 'settings' ? (
               <SettingsFrame
                 page={page}
-                live={sessionToolsAvailable}
                 onPage={(next) => {
                   setPage(next);
                   setPendingConfirm(null);
@@ -2932,78 +2965,55 @@ export function App() {
                 {page === 'general' && (
                   <>
                     <section className="panel-card settings-list">
-                      <div className="setting-row">
-                        <span className="setting-label">外观</span>
+                      <SettingRow label="外观">
                         <Segmented
                           value={prefs.theme}
                           options={THEME_OPTIONS}
                           ariaLabel="外观"
                           onChange={(theme) => updatePrefs({ theme })}
                         />
-                      </div>
+                      </SettingRow>
                     </section>
                     {desktop && desktopSettings && (
                       <section className="panel-card settings-list">
-                        <div className="setting-row">
-                          <span className="setting-label">
-                            {typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent)
-                              ? '关闭窗口后留在菜单栏'
-                              : '关闭窗口后留在托盘'}
-                          </span>
+                        <SettingRow
+                          label={trayLabel}
+                          hint={desktopSettings.trayAvailable ? undefined : '系统托盘不可用'}
+                        >
                           <Switch
                             checked={desktopSettings.background}
                             disabled={changingSetting || !desktopSettings.trayAvailable}
-                            ariaLabel={
-                              typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent)
-                                ? '关闭窗口后留在菜单栏'
-                                : '关闭窗口后留在托盘'
-                            }
+                            ariaLabel={trayLabel}
                             onChange={(enabled) => void changeDesktopSetting('background', enabled)}
                           />
-                        </div>
-                        <div className="setting-row">
-                          <span className="setting-label">登录时自动启动</span>
+                        </SettingRow>
+                        <SettingRow label="登录时自动启动">
                           <Switch
                             checked={desktopSettings.autostart === true}
                             disabled={changingSetting || desktopSettings.autostart == null}
                             ariaLabel="登录时自动启动"
                             onChange={(enabled) => void changeDesktopSetting('autostart', enabled)}
                           />
-                        </div>
-                        <div className="setting-row">
-                          <span className="setting-label">连接请求系统通知</span>
+                        </SettingRow>
+                        <SettingRow label="连接请求系统通知">
                           <Switch
                             checked={desktopSettings.notifications}
                             disabled={changingSetting}
                             ariaLabel="连接请求系统通知"
                             onChange={(enabled) => void changeDesktopSetting('notifications', enabled)}
                           />
-                        </div>
-                        <div className="setting-row">
-                          {desktopSettings.awakeFailed ? (
-                            <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, gap: '2px' }}>
-                              <span className="setting-label">屏幕共享时防止休眠</span>
-                              <span
-                                role="alert"
-                                style={{
-                                  fontSize: '0.75rem',
-                                  lineHeight: 1.4,
-                                  color: 'var(--md-sys-color-error, var(--error, var(--danger, #d93025)))',
-                                }}
-                              >
-                                未能阻止系统休眠
-                              </span>
-                            </div>
-                          ) : (
-                            <span className="setting-label">屏幕共享时防止休眠</span>
-                          )}
+                        </SettingRow>
+                        <SettingRow
+                          label="屏幕共享时防止休眠"
+                          error={desktopSettings.awakeFailed ? '未能阻止系统休眠' : undefined}
+                        >
                           <Switch
                             checked={desktopSettings.keepAwake}
                             disabled={changingSetting}
                             ariaLabel="屏幕共享时防止休眠"
                             onChange={(enabled) => void changeDesktopSetting('keepAwake', enabled)}
                           />
-                        </div>
+                        </SettingRow>
                       </section>
                     )}
                   </>
@@ -3011,448 +3021,377 @@ export function App() {
                 {page === 'network' && (
                   <>
                     <section className="panel-card settings-list">
-                      <div className="setting-row">
-                        <span className="setting-label">网络模式</span>
-                        <div className="mode-segmented" role="radiogroup" aria-label="网络模式">
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={networkMode === 'public'}
-                            disabled={busy || isSessionActive}
-                            className={networkMode === 'public' ? 'mode-seg-btn is-active' : 'mode-seg-btn'}
-                            onClick={() => {
-                              setNetworkMode('public');
-                              saveNetworkMode('public');
-                              setActionError('');
-                            }}
-                          >
-                            <Globe size={13} />
-                            <span>公网</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="radio"
-                            aria-checked={networkMode === 'lan'}
-                            disabled={busy || isSessionActive}
-                            className={networkMode === 'lan' ? 'mode-seg-btn is-active' : 'mode-seg-btn'}
-                            onClick={() => {
-                              setNetworkMode('lan');
-                              saveNetworkMode('lan');
-                              setActionError('');
-                            }}
-                          >
-                            <Wifi size={13} />
-                            <span>局域网</span>
-                          </button>
-                        </div>
-                      </div>
+                      <SettingRow label="网络模式">
+                        <Segmented
+                          value={networkMode}
+                          options={NETWORK_OPTIONS}
+                          ariaLabel="网络模式"
+                          disabled={busy || isSessionActive}
+                          onChange={changeNetworkMode}
+                        />
+                      </SettingRow>
                       {status.deskAvailable ? (
-                        <div className="setting-row">
-                          <span className="setting-label">临时协助</span>
+                        <SettingRow label="临时协助">
                           <Switch
                             checked={prefs.deskEnabled}
                             ariaLabel="临时协助"
                             onChange={(enabled) => handleSetDeskEnabled(enabled)}
                           />
-                        </div>
+                        </SettingRow>
                       ) : null}
-                      <div className="setting-row">
-                        <span className="setting-label">强制中继</span>
-                        <Switch
-                          checked={prefs.relay}
-                          ariaLabel="强制中继"
-                          onChange={(relay) => updatePrefs({ relay })}
-                        />
-                      </div>
-                    </section>
-                    <section className="panel-card" aria-labelledby="public-service-heading">
-                      <div className="section-head">
-                        <div className="section-head-title">
-                          <div className="icon-badge-sm is-primary">
-                            <Globe size={16} />
-                          </div>
-                          <h2 id="public-service-heading" className="section-title">
-                            公网服务
-                          </h2>
-                        </div>
-                        <span
-                          className={activeServiceLabel ? 'service-pill' : 'service-pill is-empty'}
-                        >
-                          {activeServiceLabel ? <Globe size={12} /> : null}
-                          <span>{activeServiceLabel || '未配置'}</span>
+                      <SettingRow label="服务状态" hint={activeServiceLabel || '未配置'}>
+                        <span className="presence-pill">
+                          <span className={presenceDotClass} />
+                          <span>{directoryLabel}</span>
                         </span>
-                      </div>
-
-                      <form className="directory-form" onSubmit={(ev) => void handleSaveService(ev)}>
-                        <div className="directory-field">
-                          <input
-                            ref={serviceInputRef}
-                            id="service-url-input"
-                            type="text"
-                            className="directory-input"
-                            value={serviceInput}
-                            onChange={(ev) => setServiceInput(ev.target.value)}
-                            placeholder="wss://..."
-                            aria-label="默认公网服务地址"
-                            autoComplete="off"
-                            spellCheck={false}
-                            disabled={busy || !canMutateDesktop}
-                          />
-                          {serviceInput ? (
-                            <button
-                              type="button"
-                              className="icon-btn-sm"
-                              aria-label="清空服务地址"
-                              disabled={busy}
-                              onClick={() => {
-                                setServiceInput('');
-                                serviceInputRef.current?.focus();
+                      </SettingRow>
+                    </section>
+                    <section className="panel-card advanced-card">
+                      <button
+                        type="button"
+                        className="advanced-trigger"
+                        aria-expanded={advancedNetworkOpen}
+                        aria-controls="network-advanced-panel"
+                        onClick={() => setAdvancedNetworkOpen((open) => !open)}
+                      >
+                        <span className="setting-label">高级</span>
+                        {advancedNetworkOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+                      </button>
+                      {advancedNetworkOpen ? (
+                        <div id="network-advanced-panel" className="advanced-body">
+                          <div className="settings-subsection">
+                            <h3 className="subsection-title">默认公网服务</h3>
+                            <form
+                              className="directory-form"
+                              onSubmit={(ev) => {
+                                ev.preventDefault();
+                                void handleSaveService();
                               }}
                             >
-                              <X size={15} />
-                            </button>
-                          ) : null}
-                        </div>
-                        <button
-                          type="submit"
-                          className="btn btn-filled"
-                          disabled={busy || !canMutateDesktop || !serviceInput.trim()}
-                        >
-                          保存
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-tonal-sm"
-                          disabled={
-                            busy ||
-                            !canMutateDesktop ||
-                            (!status.defaultServer && !explicitServer)
-                          }
-                          onClick={() => void handleClearService()}
-                        >
-                          清除
-                        </button>
-                      </form>
-
-                      <div className="settings-subsection">
-                        <div className="subsection-head">
-                          <h3 className="subsection-title">服务器管理</h3>
-                          {status.devices.length > 0 ? (
-                            <span className="section-count">{status.devices.length}</span>
-                          ) : null}
-                        </div>
-
-                        <form className="device-form" onSubmit={(ev) => void handleAddDevice(ev)}>
-                          <input
-                            type="text"
-                            className="m3-input"
-                            value={newDeviceName}
-                            onChange={(ev) => setNewDeviceName(ev.target.value)}
-                            placeholder="名称"
-                            aria-label="服务器名称"
-                            autoComplete="off"
-                            disabled={busy || !canMutateDesktop}
-                          />
-                          <input
-                            type="text"
-                            className="m3-input m3-input-mono"
-                            value={newDeviceEndpoint}
-                            onChange={(ev) => setNewDeviceEndpoint(ev.target.value)}
-                            placeholder="wss://..."
-                            aria-label="服务器地址"
-                            autoComplete="off"
-                            spellCheck={false}
-                            disabled={busy || !canMutateDesktop}
-                          />
-                          <button
-                            type="submit"
-                            className="btn btn-filled"
-                            disabled={
-                              busy ||
-                              !canMutateDesktop ||
-                              !newDeviceName.trim() ||
-                              !newDeviceEndpoint.trim()
-                            }
-                          >
-                            <Plus size={16} />
-                            <span>保存</span>
-                          </button>
-                        </form>
-
-                        {!showDefaultServiceRow && status.devices.length === 0 ? (
-                          <div className="empty-state is-compact">
-                            <Server size={20} />
-                            <span>暂无已保存服务器</span>
-                          </div>
-                        ) : (
-                          <ul className="device-list">
-                            {showDefaultServiceRow ? (
-                              <li
-                                className={
-                                  activePublicServer === status.defaultServer.trim()
-                                    ? 'device-row is-active'
-                                    : 'device-row'
-                                }
-                              >
-                                <button
-                                  type="button"
-                                  className="device-select"
-                                  onClick={() => {
-                                    setExplicitServer('');
-                                    setNetworkMode('public');
-                                    setActionError('');
-                                  }}
-                                >
-                                  <span className="device-name">
-                                    {isPrivateServiceAlias(status.defaultServer)
-                                      ? '专属公网服务'
-                                      : '默认服务'}
-                                  </span>
-                                  <span className="device-url">
-                                    {isPrivateServiceAlias(status.defaultServer)
-                                      ? '公网'
-                                      : maskServerUrl(status.defaultServer)}
-                                  </span>
-                                </button>
-                              </li>
-                            ) : null}
-                            {status.devices.map((dev) => {
-                              const active = activePublicServer === dev.endpoint.trim();
-                              const isConfirming = confirmDeleteKey === `server:${dev.name}`;
-                              return (
-                                <li
-                                  key={`${dev.name}:${dev.endpoint}`}
-                                  className={active ? 'device-row is-active' : 'device-row'}
-                                >
+                              <div className="directory-field">
+                                <input
+                                  ref={serviceInputRef}
+                                  id="service-url-input"
+                                  type="text"
+                                  className="directory-input"
+                                  value={serviceInput}
+                                  onChange={(ev) => setServiceInput(ev.target.value)}
+                                  placeholder="wss://desk.example.org"
+                                  aria-label="默认公网服务地址"
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  disabled={busy || !canMutateDesktop}
+                                />
+                                {serviceInput ? (
                                   <button
                                     type="button"
-                                    className="device-select"
-                                    onClick={() => handleSelectDevice(dev)}
+                                    className="icon-btn-sm"
+                                    aria-label="清空服务地址"
+                                    title="清空服务地址"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setServiceInput('');
+                                      serviceInputRef.current?.focus();
+                                    }}
                                   >
-                                    <span className="device-name">
-                                      {formatDeviceDisplayName(dev.name)}
-                                    </span>
-                                    <span className="device-url">{maskServerUrl(dev.endpoint)}</span>
+                                    <X size={15} />
                                   </button>
-                                  <div className="row-actions">
-                                    {isConfirming ? (
-                                      <>
-                                        <button
-                                          type="button"
-                                          className="btn btn-text-sm"
-                                          disabled={busy}
-                                          onClick={() => setConfirmDeleteKey('')}
-                                        >
-                                          取消
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="btn btn-danger btn-xs"
-                                          disabled={busy || !canMutateDesktop}
-                                          onClick={() => void handleRemoveDevice(dev)}
-                                        >
-                                          删除
-                                        </button>
-                                      </>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        className="icon-btn-sm is-danger"
-                                        disabled={busy || !canMutateDesktop}
-                                        aria-label={`删除 ${formatDeviceDisplayName(dev.name)}`}
-                                        onClick={() => startConfirmDelete(`server:${dev.name}`)}
-                                      >
-                                        <Trash2 size={16} />
-                                      </button>
-                                    )}
-                                  </div>
-                                </li>
-                              );
-                            })}
-                          </ul>
-                        )}
-                      </div>
-                    </section>
-                    <section className="panel-card settings-list">
-                      <div className="setting-row">
-                        <span className="setting-label">使用本机设备身份</span>
-                        <Switch
-                          checked={effectiveIdentity}
-                          disabled={busy}
-                          ariaLabel="使用本机设备身份"
-                          onChange={(identity) => void handleToggleIdentity(identity)}
-                        />
-                      </div>
-                      <div className="setting-row setting-row-stack">
-                        <div className="setting-row-top">
-                          <label htmlFor="directory-url-input" className="setting-label">
-                            在线目录
-                          </label>
-                          <div className="directory-badges">
-                            {activeDirectoryLabel ? (
-                              <span className="service-mini-pill">{activeDirectoryLabel}</span>
-                            ) : null}
-                            <span className="presence-pill">
-                              <span className={presenceDotClass} />
-                              <span>{presenceLabel}</span>
-                            </span>
-                          </div>
-                        </div>
-                        <form
-                          className="directory-form"
-                          onSubmit={(ev) => void handleSaveDirectory(ev)}
-                        >
-                          <div className="directory-field">
-                            <input
-                              ref={directoryInputRef}
-                              id="directory-url-input"
-                              type="text"
-                              className="directory-input"
-                              value={directoryInput}
-                              onChange={(ev) => {
-                                setDirectoryInput(ev.target.value);
-                                setDirectoryDirty(true);
-                              }}
-                              placeholder="wss://..."
-                              autoComplete="off"
-                              spellCheck={false}
-                              disabled={busy || !canMutateDesktop}
-                            />
-                            {directoryInput ? (
+                                ) : null}
+                              </div>
                               <button
-                                type="button"
-                                className="icon-btn-sm"
-                                aria-label="清空目录地址"
-                                disabled={busy}
-                                onClick={() => {
-                                  setDirectoryInput('');
-                                  setDirectoryDirty(true);
-                                  directoryInputRef.current?.focus();
-                                }}
+                                type="submit"
+                                className="btn btn-filled"
+                                disabled={busy || !canMutateDesktop || !serviceInput.trim()}
                               >
-                                <X size={15} />
+                                保存默认服务
                               </button>
-                            ) : null}
-                          </div>
-                          <button
-                            type="submit"
-                            className="btn btn-filled"
-                            disabled={
-                              busy ||
-                              !canMutateDesktop ||
-                              !effectiveIdentity ||
-                              !directoryInput.trim()
-                            }
-                          >
-                            保存
-                          </button>
-                          {canUseConfiguredDirectory ? (
-                            <button
-                              type="button"
-                              className="btn btn-tonal-sm"
-                              disabled={busy || !canMutateDesktop || !effectiveIdentity}
-                              onClick={() => void handleUseConfiguredDirectory()}
-                            >
-                              使用公网服务
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className="btn btn-tonal-sm"
-                            disabled={
-                              busy ||
-                              !canMutateDesktop ||
-                              (!status.directory && status.presence === 'off')
-                            }
-                            onClick={() => void handleDisableDirectory()}
-                          >
-                            停用
-                          </button>
-                        </form>
-                      </div>
-                    </section>
-                    {status.deskAvailable ? (
-                      <section className="panel-card advanced-card">
-                        <button
-                          type="button"
-                          className="advanced-trigger"
-                          aria-expanded={advancedNetworkOpen}
-                          aria-controls="network-advanced-panel"
-                          onClick={() => setAdvancedNetworkOpen((open) => !open)}
-                        >
-                          <span className="subsection-title">高级</span>
-                          {advancedNetworkOpen ? (
-                            <ChevronUp size={16} />
-                          ) : (
-                            <ChevronDown size={16} />
-                          )}
-                        </button>
-                        {advancedNetworkOpen ? (
-                          <div id="network-advanced-panel" className="advanced-body">
-                            <div className="setting-row">
-                              <span className="setting-label">兼容旧版共享码</span>
                               <button
                                 type="button"
                                 className="btn btn-tonal-sm"
                                 disabled={
-                                  !canMutateDesktop ||
                                   busy ||
-                                  isSessionActive ||
-                                  startingShare ||
-                                  (networkMode === 'public' &&
-                                    (!activePublicServer || !isValidWssUrl(activePublicServer)))
+                                  !canMutateDesktop ||
+                                  (!status.defaultServer && !explicitServer)
                                 }
-                                onClick={() => void handleShare(true)}
+                                onClick={() => void handleClearService()}
                               >
-                                生成共享码
+                                清除
                               </button>
-                            </div>
+                            </form>
                           </div>
-                        ) : null}
-                      </section>
-                    ) : null}
+                          <div className="settings-subsection">
+                            <h3 className="subsection-title">其他服务器</h3>
+                            {!showDefaultServiceRow && status.devices.length === 0 ? (
+                              <div className="empty-state is-compact">
+                                <Server size={20} />
+                                <span>还没有添加服务器</span>
+                              </div>
+                            ) : (
+                              <ul className="device-list">
+                                {showDefaultServiceRow ? (
+                                  <li
+                                    className={
+                                      activePublicServer === status.defaultServer.trim()
+                                        ? 'device-row is-active'
+                                        : 'device-row'
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      className="device-select"
+                                      onClick={() => {
+                                        setExplicitServer('');
+                                        setNetworkMode('public');
+                                        setActionError('');
+                                      }}
+                                    >
+                                      <span className="device-name">
+                                        {isPrivateServiceAlias(status.defaultServer)
+                                          ? '专属公网服务'
+                                          : '默认服务'}
+                                      </span>
+                                      <span className="device-url">
+                                        {isPrivateServiceAlias(status.defaultServer)
+                                          ? '公网'
+                                          : maskServerUrl(status.defaultServer)}
+                                      </span>
+                                    </button>
+                                  </li>
+                                ) : null}
+                                {status.devices.map((dev) => {
+                                  const active = activePublicServer === dev.endpoint.trim();
+                                  return (
+                                    <li
+                                      key={`${dev.name}:${dev.endpoint}`}
+                                      className={active ? 'device-row is-active' : 'device-row'}
+                                    >
+                                      <button
+                                        type="button"
+                                        className="device-select"
+                                        onClick={() => handleSelectDevice(dev)}
+                                      >
+                                        <span className="device-name">
+                                          {formatDeviceDisplayName(dev.name)}
+                                        </span>
+                                        <span className="device-url">{maskServerUrl(dev.endpoint)}</span>
+                                      </button>
+                                      <div className="row-actions">
+                                        <button
+                                          type="button"
+                                          className="icon-btn-sm is-danger"
+                                          disabled={busy || !canMutateDesktop}
+                                          aria-label={`删除 ${formatDeviceDisplayName(dev.name)}`}
+                                          title={`删除 ${formatDeviceDisplayName(dev.name)}`}
+                                          onClick={() =>
+                                            setPendingConfirm({
+                                              title: `删除服务器「${formatDeviceDisplayName(dev.name)}」？`,
+                                              confirmLabel: '删除',
+                                              run: () => void handleRemoveDevice(dev),
+                                            })
+                                          }
+                                        >
+                                          <Trash2 size={16} />
+                                        </button>
+                                      </div>
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                            <form className="device-form" onSubmit={(ev) => void handleAddDevice(ev)}>
+                              <input
+                                type="text"
+                                className="m3-input"
+                                value={newDeviceName}
+                                onChange={(ev) => setNewDeviceName(ev.target.value)}
+                                placeholder="名称"
+                                aria-label="服务器名称"
+                                autoComplete="off"
+                                disabled={busy || !canMutateDesktop}
+                              />
+                              <input
+                                type="text"
+                                className="m3-input m3-input-mono"
+                                value={newDeviceEndpoint}
+                                onChange={(ev) => setNewDeviceEndpoint(ev.target.value)}
+                                placeholder="wss://desk.example.org"
+                                aria-label="服务器地址"
+                                autoComplete="off"
+                                spellCheck={false}
+                                disabled={busy || !canMutateDesktop}
+                              />
+                              <button
+                                type="submit"
+                                className="btn btn-tonal-sm"
+                                disabled={
+                                  busy ||
+                                  !canMutateDesktop ||
+                                  !newDeviceName.trim() ||
+                                  !newDeviceEndpoint.trim()
+                                }
+                              >
+                                <Plus size={16} />
+                                <span>添加</span>
+                              </button>
+                            </form>
+                          </div>
+                          <div className="settings-subsection">
+                            <label htmlFor="directory-url-input" className="subsection-title">
+                              在线目录
+                            </label>
+                            <form
+                              className="directory-form"
+                              onSubmit={(ev) => {
+                                ev.preventDefault();
+                                void handleSaveDirectory();
+                              }}
+                            >
+                              <div className="directory-field">
+                                <input
+                                  ref={directoryInputRef}
+                                  id="directory-url-input"
+                                  type="text"
+                                  className="directory-input"
+                                  value={directoryInput}
+                                  onChange={(ev) => {
+                                    setDirectoryInput(ev.target.value);
+                                    setDirectoryDirty(true);
+                                  }}
+                                  placeholder="wss://desk.example.org"
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  disabled={busy || !canMutateDesktop}
+                                />
+                                {directoryInput ? (
+                                  <button
+                                    type="button"
+                                    className="icon-btn-sm"
+                                    aria-label="清空目录地址"
+                                    title="清空目录地址"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setDirectoryInput('');
+                                      setDirectoryDirty(true);
+                                      directoryInputRef.current?.focus();
+                                    }}
+                                  >
+                                    <X size={15} />
+                                  </button>
+                                ) : null}
+                              </div>
+                              <button
+                                type="submit"
+                                className="btn btn-filled"
+                                disabled={
+                                  busy ||
+                                  !canMutateDesktop ||
+                                  !effectiveIdentity ||
+                                  !directoryInput.trim()
+                                }
+                              >
+                                保存目录
+                              </button>
+                              {canUseConfiguredDirectory ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-tonal-sm"
+                                  disabled={busy || !canMutateDesktop || !effectiveIdentity}
+                                  onClick={() => void handleUseConfiguredDirectory()}
+                                >
+                                  使用默认服务
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="btn btn-tonal-sm"
+                                disabled={
+                                  busy ||
+                                  !canMutateDesktop ||
+                                  (!status.directory && status.presence === 'off')
+                                }
+                                onClick={() => void handleDisableDirectory()}
+                              >
+                                停用
+                              </button>
+                            </form>
+                          </div>
+                          <div className="settings-subsection settings-list">
+                            <SettingRow label="使用本机设备身份">
+                              <Switch
+                                checked={effectiveIdentity}
+                                disabled={busy}
+                                ariaLabel="使用本机设备身份"
+                                onChange={(identity) => void handleToggleIdentity(identity)}
+                              />
+                            </SettingRow>
+                            <SettingRow label="强制中继">
+                              <Switch
+                                checked={prefs.relay}
+                                ariaLabel="强制中继"
+                                onChange={(relay) => updatePrefs({ relay })}
+                              />
+                            </SettingRow>
+                            {status.deskAvailable ? (
+                              <SettingRow label="旧版共享码">
+                                <button
+                                  type="button"
+                                  className="btn btn-tonal-sm"
+                                  disabled={
+                                    !canMutateDesktop ||
+                                    busy ||
+                                    isSessionActive ||
+                                    startingShare ||
+                                    (networkMode === 'public' &&
+                                      (!activePublicServer || !isValidWssUrl(activePublicServer)))
+                                  }
+                                  onClick={() => void handleShare(true)}
+                                >
+                                  生成共享码
+                                </button>
+                              </SettingRow>
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
+                    </section>
                   </>
                 )}
                 {page === 'media' && (
                   <section className="panel-card settings-list">
-                    <div className="setting-row">
-                      <span className="setting-label">画质</span>
+                    <SettingRow label="画质">
                       <Segmented
                         value={prefs.quality}
                         options={QUALITY_OPTIONS}
                         ariaLabel="画质"
                         onChange={(quality) => updatePrefs({ quality })}
                       />
-                    </div>
-                    <div className="setting-row">
-                      <span className="setting-label">硬件加速</span>
+                    </SettingRow>
+                    <SettingRow label="硬件加速">
                       <Switch
                         checked={prefs.hardware}
                         ariaLabel="硬件加速"
                         onChange={(hardware) => updatePrefs({ hardware })}
                       />
-                    </div>
-                    <div className="setting-row">
-                      <span className="setting-label">像素对齐</span>
+                    </SettingRow>
+                    <SettingRow label="像素对齐">
                       <Switch
                         checked={prefs.pixelPerfect}
                         ariaLabel="像素对齐"
                         onChange={(pixelPerfect) => updatePrefs({ pixelPerfect })}
                       />
-                    </div>
-                    <div className="setting-row">
-                      <span className="setting-label">跨设备同步剪贴板</span>
+                    </SettingRow>
+                    <SettingRow label="跨设备同步剪贴板">
                       <Switch
                         checked={prefs.clipboard}
                         ariaLabel="跨设备同步剪贴板"
                         onChange={(clipboard) => updatePrefs({ clipboard })}
                       />
-                    </div>
+                    </SettingRow>
                   </section>
                 )}
                 {page === 'access' && (
                   <section className="panel-card settings-list">
-                    {status.peers.length === 0 && <div className="empty-state is-compact">暂无已记住设备</div>}
+                    {status.peers.length === 0 && <div className="empty-state is-compact">还没有记住的设备</div>}
                     {status.peers.map((peer) => {
                       const online = isPeerOnline(peer);
                       const selectClass =
@@ -3510,7 +3449,6 @@ export function App() {
                     })}
                   </section>
                 )}
-                {page === 'session' && sessionToolsAvailable && <SessionTools />}
               </SettingsFrame>
             ) : null}
           </div>
@@ -3563,6 +3501,14 @@ export function App() {
           onConfirm={() => void handleConfirmPeerAccess()}
           onCancel={handleCancelAccessConfirm}
           onRevertToAsk={() => void handleRevertPeerAccess(pendingAccess.peerId, true)}
+        />
+      ) : null}
+
+      {showConfirmModal && pendingConfirm ? (
+        <ConfirmDialog
+          key={pendingConfirm.title}
+          request={pendingConfirm}
+          onClose={closeConfirm}
         />
       ) : null}
     </>
