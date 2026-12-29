@@ -4,7 +4,6 @@ import {
   Activity,
   AlertCircle,
   Bookmark,
-  BookmarkCheck,
   Check,
   ChevronDown,
   ChevronUp,
@@ -13,6 +12,7 @@ import {
   Eye,
   EyeOff,
   Globe,
+  Keyboard,
   Monitor,
   MousePointer,
   Pencil,
@@ -25,7 +25,6 @@ import {
   classifyRoute,
   findSavedPeerById,
   formatBackendError,
-  formatShortPeerId,
   isValidPeerId,
   normalizePathDetail,
   sanitizeSensitiveText,
@@ -37,6 +36,8 @@ import {
   isPrivateServiceAlias,
   maskServerUrl,
 } from '../lib/storage';
+import { SessionTools } from './SessionTools';
+import { Fingerprint } from './UiParts';
 
 const PHASE_LABELS: Record<Phase, string> = {
   idle: '就绪',
@@ -48,22 +49,36 @@ const PHASE_LABELS: Record<Phase, string> = {
   error: '连接异常',
 };
 
+const SHORTCUTS: readonly [key: string, action: string][] = [
+  ['I', '中文输入'],
+  ['F', '全屏'],
+  ['P', '像素对齐'],
+  ['T', '会话工具'],
+  ['D', '断开连接（按两次）'],
+];
+
+/** Names assigned by the app until someone picks a recognizable one. */
+function isPlaceholderName(name: string, peerId: string): boolean {
+  const base = `设备 ${peerId.slice(0, 8)}`;
+  return name === base || name.startsWith(`${base} (`);
+}
+
 interface SessionPanelProps {
   status: Status;
   busy: boolean;
+  stopArmed: boolean;
   onStop: () => void;
   onCopyError: (msg: string) => void;
-  onTools: () => void;
   onPinPeer: (name: string, peerId: string) => Promise<void>;
 }
 
 export function SessionPanel({
   status,
   busy,
+  stopArmed,
   onStop,
   onCopyError,
   onPinPeer,
-  onTools,
 }: SessionPanelProps) {
   const [revealState, setRevealState] = useState<{ invite: string; shown: boolean }>({
     invite: '',
@@ -105,7 +120,25 @@ export function SessionPanel({
   };
   const safeStatusMessage = sanitizeSessionText(status.message);
   const safeClipboardWarning = sanitizeSessionText(status.clipboardWarning);
-  const sessionTitle = isReconnecting ? '正在重连' : PHASE_LABELS[status.phase];
+  const isHost = status.role === 'host';
+  const sessionTitle = isReconnecting
+    ? '正在重连'
+    : isHost && isStreaming
+      ? '正在共享本机屏幕'
+      : PHASE_LABELS[status.phase];
+  const stopLabel = !isStreaming
+    ? isReconnecting
+      ? '取消重连'
+      : '停止'
+    : isHost
+      ? '停止共享'
+      : stopArmed
+        ? '再次点击断开'
+        : '断开连接';
+  // The transport's own peer value is an address or a session ID, so it is
+  // only the headline when no verified identity exists.
+  const peerTitle = matchedPeer?.name || (peerId ? '未记住的设备' : status.peer.trim());
+  const needsName = matchedPeer !== null && isPlaceholderName(matchedPeer.name, peerId);
   const hasMeaningfulStatusMessage =
     safeStatusMessage.length > 0 &&
     safeStatusMessage !== PHASE_LABELS[status.phase] &&
@@ -162,10 +195,10 @@ export function SessionPanel({
   const showDiagBlock = !isReconnecting && (isStreaming || hasDiagnostics);
   const showDiag = diagToggle ?? false;
   const toolsAvailable = status.toolsAvailable;
-  const collapsedRttText = rttText ? `RTT ${rttText}` : '';
+  const collapsedRttText = rttText;
   const collapsedSummary =
     !showDiag && isLiveStreaming
-      ? [routeInfo.label, collapsedRttText].filter(Boolean).join(' · ')
+      ? [routeInfo.label, collapsedRttText].filter(Boolean).join(' ')
       : '';
 
   useEffect(() => {
@@ -216,7 +249,9 @@ export function SessionPanel({
   }
 
   function openPinForm() {
-    setPinName(matchedPeer ? matchedPeer.name : status.peer.trim());
+    setPinName(
+      matchedPeer && !isPlaceholderName(matchedPeer.name, peerId) ? matchedPeer.name : '',
+    );
     setPinError('');
     setPinOpen(true);
   }
@@ -249,7 +284,10 @@ export function SessionPanel({
   }
 
   return (
-    <section className="session-card" aria-live="polite">
+    <section className="session-card">
+      <span className="sr-only" role="status">
+        {sessionTitle}
+      </span>
       <div className="session-head">
         <div className="session-state">
           <span
@@ -264,17 +302,19 @@ export function SessionPanel({
           <div className="session-state-body">
             <div className="session-title-row">
               <h2 className="session-title">
-                {isReconnecting ? '正在重连' : PHASE_LABELS[status.phase]}
+                {sessionTitle}
               </h2>
               {isReconnecting ? (
                 <RefreshCw size={16} className="reconnecting-icon" aria-hidden="true" />
               ) : null}
             </div>
             <div className="session-meta">
-              <span className="meta-pill">
-                {status.role === 'host' ? <Radio size={13} /> : <Monitor size={13} />}
-                <span>{status.role === 'host' ? '共享本机' : '远程连接'}</span>
-              </span>
+              {isHost && isStreaming ? null : (
+                <span className="meta-pill">
+                  {isHost ? <Radio size={13} /> : <Monitor size={13} />}
+                  <span>{isHost ? '共享本机' : '远程连接'}</span>
+                </span>
+              )}
               <span className="meta-pill" title={sessionServerTitle}>
                 {sessionServer ? <Globe size={13} /> : <Wifi size={13} />}
                 <span>{formatServerHost(sessionServer)}</span>
@@ -283,34 +323,33 @@ export function SessionPanel({
                 <>
                   <span className={effectiveControlGranted ? 'meta-pill is-accent' : 'meta-pill'}>
                     {effectiveControlGranted ? <MousePointer size={13} /> : <Eye size={13} />}
-                    <span>{effectiveControlGranted ? '可控制' : '仅观看'}</span>
+                    <span>
+                      {isHost
+                        ? effectiveControlGranted
+                          ? '对方可控制键鼠'
+                          : '对方仅观看'
+                        : effectiveControlGranted
+                          ? '可控制'
+                          : '仅观看'}
+                    </span>
                   </span>
                   {effectiveClipboardGranted ? (
                     <span className="meta-pill is-accent">
                       <Clipboard size={13} />
-                      <span>跨设备同步剪贴板</span>
+                      <span>剪贴板同步中</span>
                     </span>
                   ) : null}
                 </>
               ) : isViewOnlyHost ? (
                 <span className="meta-pill">
                   <Eye size={13} />
-                  <span>仅观看</span>
+                  <span>对方仅观看</span>
                 </span>
               ) : null}
             </div>
           </div>
         </div>
         <div className="section-head-end">
-          {isLiveStreaming && toolsAvailable ? (
-            <button
-              type="button"
-              className="btn btn-tonal-sm"
-              onClick={() => onTools()}
-            >
-              会话工具
-            </button>
-          ) : null}
           <button
             type="button"
             className="btn btn-danger session-stop-btn"
@@ -318,7 +357,7 @@ export function SessionPanel({
             onClick={onStop}
           >
             <Square size={14} fill="currentColor" />
-            <span>{isStreaming ? '断开连接' : '停止'}</span>
+            <span>{stopLabel}</span>
           </button>
         </div>
       </div>
@@ -343,30 +382,20 @@ export function SessionPanel({
             <div className="peer-identity">
               <span className="field-caption">对方设备</span>
               <div className="peer-identity-values">
-                {matchedPeer ? (
-                  <span className="peer-alias-pill">
-                    <BookmarkCheck size={13} />
-                    <span>{matchedPeer.name}</span>
-                  </span>
-                ) : null}
-                {status.peer.trim() ? (
-                  <strong className="peer-value">{status.peer.trim()}</strong>
-                ) : !matchedPeer ? (
-                  <strong className="peer-value">已验证设备</strong>
-                ) : null}
-                {peerId ? (
-                  <code className="peer-id-chip" title={peerId}>
-                    {formatShortPeerId(peerId)}
-                  </code>
-                ) : null}
+                <strong className="peer-value">{peerTitle}</strong>
               </div>
             </div>
             {canPin && !pinOpen ? (
-              matchedPeer ? (
+              needsName ? (
+                <button type="button" className="btn btn-tonal-sm" onClick={openPinForm}>
+                  命名
+                </button>
+              ) : matchedPeer ? (
                 <button
                   type="button"
                   className="icon-btn-sm"
-                  aria-label="更新设备名称"
+                  aria-label="修改设备名称"
+                  title="修改设备名称"
                   onClick={openPinForm}
                 >
                   <Pencil size={15} />
@@ -401,7 +430,7 @@ export function SessionPanel({
                     setPinError('');
                   }
                 }}
-                placeholder="设备名称"
+                placeholder="例如：书房电脑"
                 aria-label="设备名称"
                 autoComplete="off"
                 disabled={pinBusy}
@@ -438,7 +467,10 @@ export function SessionPanel({
 
       {showViewerCheckCode ? (
         <div className="check-code-box">
-          <span className="check-code-label">核对码</span>
+          <div className="check-code-text">
+            <span className="check-code-label">核对码</span>
+            <span className="check-code-hint">请与对方核对</span>
+          </div>
           <strong className="check-code-value">{checkCode}</strong>
         </div>
       ) : null}
@@ -471,6 +503,8 @@ export function SessionPanel({
           </div>
         </div>
       ) : null}
+
+      {isLiveStreaming && toolsAvailable ? <SessionTools /> : null}
 
       {showDiagBlock ? (
         <div className="diag-block">
@@ -537,9 +571,38 @@ export function SessionPanel({
                   {hardwareLabel || '—'}
                 </dd>
               </div>
+              {peerId || status.peer.trim() ? (
+                <div className="diag-cell diag-cell-meta diag-span">
+                  <dt>对方标识</dt>
+                  <dd className="diag-muted">
+                    {status.peer.trim()}
+                    {peerId ? <Fingerprint peerId={peerId} /> : null}
+                  </dd>
+                </div>
+              ) : null}
             </dl>
           ) : null}
         </div>
+      ) : null}
+
+      {isLiveStreaming && !isHost ? (
+        <details className="shortcut-help">
+          <summary>
+            <Keyboard size={15} aria-hidden="true" />
+            <span>远程窗口快捷键</span>
+          </summary>
+          <p>按住 {/Mac/i.test(navigator.userAgent) ? 'Control + Option' : 'Ctrl + Alt'} + Shift</p>
+          <dl>
+            {SHORTCUTS.map(([key, action]) => (
+              <div key={key}>
+                <dt>
+                  <kbd>{key}</kbd>
+                </dt>
+                <dd>{action}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
       ) : null}
     </section>
   );
@@ -581,7 +644,7 @@ function formatRouteInfo(
   const detail = normalizePathDetail(trimmed, pathDetail);
   const label =
     detail && !baseLabel.toLowerCase().includes(detail.toLowerCase())
-      ? `${baseLabel} · ${detail}`
+      ? `${baseLabel}（${detail}）`
       : baseLabel;
   return { label, kind };
 }

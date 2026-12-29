@@ -4,6 +4,14 @@
 
 namespace iris_toolbar {
 
+// Works seamlessly in both C++17 (u8"" -> const char*) and C++20+ (u8"" -> const char8_t*).
+inline const char* as_utf8(const char* s) noexcept { return s; }
+#if defined(__cpp_char8_t)
+inline const char* as_utf8(const char8_t* s) noexcept {
+    return reinterpret_cast<const char*>(s);
+}
+#endif
+
 // The toolbar is local to an SDL window. None of these states survives a
 // transport restart, including a partially confirmed disconnect.
 struct Controls {
@@ -87,6 +95,31 @@ struct Controls {
         return false;
     }
 };
+
+#ifdef __APPLE__
+#define IRIS_CHORD "Control+Option+Shift+"
+#else
+#define IRIS_CHORD "Ctrl+Alt+Shift+"
+#endif
+
+// UTF-8 hint for the window title. The renderer has no text of its own.
+// Null means the regular title applies.
+inline const char* hint(Item hover, bool armed, bool textMode, bool fullscreen, bool pixelPerfect) {
+    if (armed) return as_utf8(u8"再次点击断开，按 Esc 取消");
+    switch (hover) {
+        case Item::Ime:
+            return textMode ? as_utf8(u8"关闭中文输入 " IRIS_CHORD "I") : as_utf8(u8"中文输入 " IRIS_CHORD "I");
+        case Item::Fullscreen:
+            return fullscreen ? as_utf8(u8"退出全屏 " IRIS_CHORD "F") : as_utf8(u8"全屏 " IRIS_CHORD "F");
+        case Item::Scale:
+            return pixelPerfect ? as_utf8(u8"适配窗口 " IRIS_CHORD "P") : as_utf8(u8"像素对齐 " IRIS_CHORD "P");
+        case Item::Tools: return as_utf8(u8"会话工具 " IRIS_CHORD "T");
+        case Item::Disconnect: return as_utf8(u8"断开连接 " IRIS_CHORD "D");
+        default: return nullptr;
+    }
+}
+
+#undef IRIS_CHORD
 
 inline Item shortcut(SDL_Scancode sc, SDL_Keymod mods) {
     if (!(mods & SDL_KMOD_CTRL) || !(mods & SDL_KMOD_ALT) || !(mods & SDL_KMOD_SHIFT) ||

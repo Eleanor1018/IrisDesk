@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef } from 'react';
 import { AlertCircle, ShieldCheck } from 'lucide-react';
-import { formatShortPeerId } from '../api/backend';
 import type { PeerAccess } from '../api/backend';
+import { useModalKeys } from './ConfirmDialog';
+import { Fingerprint } from './UiParts';
 
 interface AccessConfirmDialogProps {
   peerId: string;
@@ -36,51 +37,10 @@ export function AccessConfirmDialog({
     cancelBtnRef.current?.focus();
   }, [peerId, targetAccess]);
 
-  useEffect(() => {
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
-        if (!busy) {
-          ev.preventDefault();
-          onCancel();
-        }
-        return;
-      }
-      const card = cardRef.current;
-      if (ev.key !== 'Tab' || !card) return;
-      const focusables = Array.from(
-        card.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (!first || !last) {
-        ev.preventDefault();
-        card.focus();
-        return;
-      }
-      if (first === last) {
-        ev.preventDefault();
-        first.focus();
-        return;
-      }
-      const active = document.activeElement as HTMLElement | null;
-      if (ev.shiftKey) {
-        if (!active || active === first || active === card || !card.contains(active)) {
-          ev.preventDefault();
-          last.focus();
-        }
-      } else if (!active || active === last || active === card || !card.contains(active)) {
-        ev.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [busy, onCancel]);
+  useModalKeys(cardRef, busy, onCancel);
 
   const isControl = targetAccess === 'control';
-  const permissionLabel = isControl ? '允许控制 · 免确认' : '允许观看 · 免确认';
+  const permissionLabel = isControl ? '允许控制' : '允许观看';
   const confirmLabel = isControl ? '确认允许控制' : '确认允许观看';
   const displayError = error || (stale ? '状态已过期，请稍后重试。' : '');
 
@@ -116,18 +76,17 @@ export function AccessConfirmDialog({
             <span className="peer-value">{peerName}</span>
           </div>
           <div className="peer-callout-id">
-            <span className="field-caption">设备 ID</span>
-            <code className="peer-id-chip" title={peerId}>
-              {formatShortPeerId(peerId)}
-            </code>
-          </div>
-          <div className="peer-callout-id">
             <span className="field-caption">访问本机</span>
             <span className={isControl ? 'access-pill is-control' : 'access-pill is-view'}>
               {permissionLabel}
             </span>
           </div>
+          <Fingerprint peerId={peerId} />
         </div>
+
+        <p className="modal-body">
+          以后连接无需你确认。
+        </p>
 
         {displayError ? (
           <div className="inline-error" role="alert">

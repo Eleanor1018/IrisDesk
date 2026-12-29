@@ -43,14 +43,10 @@ function formatBytes(bytes: number): string {
 }
 
 function formatDisplayLabel(display: DisplayInfo, index: number): string {
-  const parts = [`屏幕 ${index + 1}`];
-  if (display.primary) {
-    parts.push('主屏');
-  }
-  if (display.width > 0 && display.height > 0) {
-    parts.push(`${display.width}×${display.height}`);
-  }
-  return parts.join(' · ');
+  const name = display.primary ? '主屏' : `屏幕 ${index + 1}`;
+  return display.width > 0 && display.height > 0
+    ? `${name}（${display.width}×${display.height}）`
+    : name;
 }
 
 function getFileStatusLabel(phase: FilePhase, incoming: boolean): string {
@@ -94,6 +90,7 @@ export function SessionTools() {
 
   return (
     <section
+      id="session-tools"
       className="iris-tools"
       aria-label="会话工具"
       aria-busy={busy || undefined}
@@ -239,9 +236,6 @@ export function SessionTools() {
                       className={`iris-tools-file-status iris-tools-file-status-${file.phase}`}
                     >
                       {getFileStatusLabel(file.phase, file.incoming)}
-                    </span>
-                    <span className="iris-tools-file-dot" aria-hidden="true">
-                      ·
                     </span>
                     <span className="iris-tools-file-size">
                       {file.phase === 'transferring'

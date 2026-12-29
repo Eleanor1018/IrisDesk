@@ -569,7 +569,7 @@ export function WakeButton({
                     </>
                   ) : (
                     <p className="iris-wake-reminder">
-                      请在代发设备上配置这台电脑的唤醒权限
+                      需在代发设备上授权
                     </p>
                   )}
 

@@ -1,10 +1,10 @@
 import { useEffect, useRef } from 'react';
 import { AlertCircle, BookmarkCheck, Clock, Eye, ShieldCheck } from 'lucide-react';
-import { formatShortPeerId, isValidPeerId } from '../api/backend';
-import { Switch } from './UiParts';
+import { isValidPeerId } from '../api/backend';
+import { Fingerprint, Switch } from './UiParts';
 
 const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
@@ -212,22 +212,22 @@ export function ApprovalDialog({
                   <span>{verifiedSavedName}</span>
                 </span>
               ) : null}
-              <strong className="peer-value">{peer.trim() || '未知设备'}</strong>
+              {verifiedSavedName ? null : (
+                <strong className="peer-value">
+                  {verifiedPeerId ? '未记住的设备' : peer.trim() || '未知设备'}
+                </strong>
+              )}
             </div>
           </div>
-          {verifiedPeerId ? (
-            <div className="peer-callout-id">
-              <span className="field-caption">设备 ID</span>
-              <code className="peer-id-chip" title={verifiedPeerId}>
-                {formatShortPeerId(verifiedPeerId)}
-              </code>
-            </div>
-          ) : null}
+          {verifiedPeerId ? <Fingerprint peerId={verifiedPeerId} /> : null}
         </div>
 
         {trimmedCheckCode ? (
           <div className="check-code-box">
-            <span className="check-code-label">核对码</span>
+            <div className="check-code-text">
+              <span className="check-code-label">核对码</span>
+              <span className="check-code-hint">不一致请拒绝</span>
+            </div>
             <strong className="check-code-value">{trimmedCheckCode}</strong>
           </div>
         ) : null}
@@ -244,12 +244,12 @@ export function ApprovalDialog({
           ) : (
             <>
               <div className="setting-row">
-                <span className="setting-label">远程控制</span>
+                <span className="setting-label">允许控制键鼠</span>
                 <Switch
                   checked={allowControl}
                   onChange={onToggleControl}
                   disabled={busy}
-                  ariaLabel="远程控制"
+                  ariaLabel="允许控制键鼠"
                 />
               </div>
               {clipboardRequested ? (
@@ -290,7 +290,7 @@ export function ApprovalDialog({
             disabled={!canApprove}
             onClick={onApprove}
           >
-            允许
+            {!viewOnly && allowControl ? '允许控制' : '允许观看'}
           </button>
         </div>
       </div>

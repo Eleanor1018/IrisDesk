@@ -13,10 +13,8 @@
   flex-direction: column;
   gap: 12px;
   padding: 12px 14px;
-  border-radius: 16px;
-  background: var(--surface-card);
-  border: 1px solid var(--outline-soft);
-  box-shadow: var(--shadow-sm);
+  border-radius: 18px;
+  background: var(--surface-low);
   color: var(--text);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
@@ -325,10 +323,6 @@
 
 .iris-tools-file-status-failed {
   color: var(--error);
-}
-
-.iris-tools-file-dot {
-  color: var(--text-subtle);
 }
 
 .iris-tools-file-size {

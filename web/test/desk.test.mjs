@@ -3,6 +3,9 @@ import test from 'node:test';
 import {
   classifyConnectInput,
   decideDeskSync,
+  describeDeskNumberDraft,
+  describeDeskPinDraft,
+  extractLegacyInvite,
   formatDeskInvite,
   formatDeskNumber,
   formatDeskNumberDraft,
@@ -16,6 +19,7 @@ import {
   resolveConnectSubmission,
   resolveRightCardState,
   scrubSensitiveTokens,
+  shouldIgnoreTypedOverflow,
   shouldShowPinField,
 } from '../src/lib/desk.ts';
 
@@ -83,6 +87,76 @@ test('IRIS1 connection info formatting and tolerant paste parsing', () => {
     'iris-lan-v1.abcdef1234567890',
   ]) {
     assert.equal(parseDeskInvite(invalid), null);
+  }
+});
+
+test('a code is found inside a chat message, but never guessed', () => {
+  for (const input of [
+    '连接信息：IRIS1-123456789-ABCDEFGHJK',
+    'IRIS1-123456789-ABCDEFGHJK 谢谢',
+    '用这个连我\nIRIS1-123456789-ABCDEFGHJK\n五分钟内有效',
+    'IRIS1-123456789-ABCDEFGHJK，再发一次 IRIS1-123456789-ABCDEFGHJK',
+  ]) {
+    assert.equal(parseDeskInvite(input)?.invite, 'IRIS1-123456789-ABCDEFGHJK', input);
+  }
+  for (const input of [
+    'IRIS1-123456789-ABCDEFGHJKM',
+    'XIRIS1-123456789-ABCDEFGHJK',
+    'IRIS1-123456789-ABCDEFGHJK 或 IRIS1-987654321-ABCDEFGHJK',
+    'WAN1-IRIS1-123456789-ABCDEFGHJK',
+  ]) {
+    assert.equal(parseDeskInvite(input), null, input);
+  }
+  assert.equal(extractLegacyInvite('共享码：WAN1-device01-ABCDEFGH 请查收'), 'WAN1-device01-ABCDEFGH');
+  assert.equal(extractLegacyInvite('共享码 iris-lan-v1.localtoken12345'), 'iris-lan-v1.localtoken12345');
+  assert.equal(extractLegacyInvite('WAN1-a-ABCDEFGH WAN1-b-ABCDEFGH'), '');
+});
+
+test('overlong replacements reach validation even when the old ID or PIN was complete', () => {
+  for (const limit of [9, 10]) {
+    const key = { inputType: 'insertText', data: '5' };
+    assert.equal(shouldIgnoreTypedOverflow(limit, limit + 1, limit, key), true);
+    assert.equal(shouldIgnoreTypedOverflow(limit, 1, limit, key), false);
+    for (const edit of [
+      undefined, // Paste button
+      new Event('input'),
+      { inputType: 'insertFromPaste', data: '5'.repeat(limit + 1) },
+      { inputType: 'insertFromDrop', data: null },
+      { inputType: 'insertReplacementText', data: '5' },
+      { inputType: 'insertCompositionText', data: '5' },
+      { inputType: 'insertText', data: '55' },
+      { inputType: 'insertText', data: null },
+    ]) {
+      assert.equal(shouldIgnoreTypedOverflow(limit, limit + 1, limit, edit), false);
+    }
+  }
+});
+
+test('a typo keeps the PIN field and explains the draft before submitting', () => {
+  assert.equal(classifyConnectInput('123 45q'), 'unknown');
+  assert.equal(shouldShowPinField('123 45q', 'public'), true);
+  assert.notEqual(describeDeskNumberDraft('123 45q'), '');
+  assert.equal(describeDeskNumberDraft('123 45'), '');
+  assert.match(describeDeskNumberDraft('123 456 789 0'), /10 位/);
+  assert.equal(describeDeskNumberDraft('WAN1-device01-ABCDEFGH'), '');
+
+  assert.equal(describeDeskPinDraft('ABC'), '');
+  assert.equal(describeDeskPinDraft('abcde-fghjk'), '');
+  assert.match(describeDeskPinDraft('AB0'), /0、1、I、O/);
+  assert.match(describeDeskPinDraft('ABCDEFGHJKM'), /11 位/);
+
+  for (const networkMode of ['public', 'lan']) {
+    const result = resolveConnectSubmission({
+      rawTarget: '123 45q',
+      rawPin: 'ABCDEFGHJK',
+      networkMode,
+      activePublicServer: 'wss://relay.irisdesk.invalid',
+      hasValidPublicServer: true,
+      deskAvailable: true,
+      effectiveIdentity: false,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.focus, 'target');
   }
 });
 

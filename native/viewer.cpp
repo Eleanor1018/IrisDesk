@@ -49,13 +49,7 @@ constexpr std::size_t kMaxPendingEvents = 1024;
 constexpr int kMaxPeepBatch = 64;
 constexpr int kMaxDrainIterations = 64; // Bounds single drain pass (<= 4096 SDL events).
 
-// Works seamlessly in both C++17 (u8"" -> const char*) and C++20+ (u8"" -> const char8_t*).
-inline const char* as_utf8(const char* s) noexcept { return s; }
-#if defined(__cpp_char8_t)
-inline const char* as_utf8(const char8_t* s) noexcept {
-    return reinterpret_cast<const char*>(s);
-}
-#endif
+using iris_toolbar::as_utf8;
 
 struct RawWindowEvent {
     SDL_Event event{};
@@ -128,17 +122,18 @@ IrisViewer* validate_handle(void* handle) noexcept {
 
 const char* build_window_title(bool textMode, bool pixelPerfect) noexcept {
     if (textMode) {
-        return pixelPerfect ? as_utf8(u8"IrisDesk 远程桌面 · 中文输入 · 像素对齐")
-                            : as_utf8(u8"IrisDesk 远程桌面 · 中文输入 · 适配缩放");
+        return pixelPerfect ? as_utf8(u8"IrisDesk（中文输入，像素对齐）")
+                            : as_utf8(u8"IrisDesk（中文输入）");
     }
-    return pixelPerfect ? as_utf8(u8"IrisDesk 远程桌面 · 键码直通 · 像素对齐")
-                        : as_utf8(u8"IrisDesk 远程桌面 · 键码直通 · 适配缩放");
+    return pixelPerfect ? as_utf8(u8"IrisDesk（像素对齐）") : "IrisDesk";
 }
 
 void update_window_title(IrisViewer& v) noexcept {
-    if (v.window) {
-        SDL_SetWindowTitle(v.window, build_window_title(v.textMode, v.pixelPerfect));
-    }
+    if (!v.window) return;
+    const auto& bar = v.toolbar;
+    const bool fullscreen = (SDL_GetWindowFlags(v.window) & SDL_WINDOW_FULLSCREEN) != 0;
+    const char* hint = iris_toolbar::hint(bar.hover, bar.armed(), v.textMode, fullscreen, v.pixelPerfect);
+    SDL_SetWindowTitle(v.window, hint ? hint : build_window_title(v.textMode, v.pixelPerfect));
 }
 
 bool ensure_sdl_video_initialized() noexcept {
@@ -675,14 +670,18 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
             case SDL_EVENT_WINDOW_MOVED:
                 remember_windowed_rect(v);
                 break;
+            case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+                update_window_title(v);
+                if (v.textMode) update_ime_candidate_area(v);
+                needsRedraw = true;
+                break;
             case SDL_EVENT_WINDOW_MAXIMIZED:
             case SDL_EVENT_WINDOW_RESIZED:
                 remember_windowed_rect(v);
                 [[fallthrough]];
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
-            case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
-            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
             case SDL_EVENT_WINDOW_RESTORED:
             case SDL_EVENT_WINDOW_SHOWN:
             case SDL_EVENT_WINDOW_EXPOSED:
@@ -868,6 +867,7 @@ void process_viewer_batch(IrisViewer& v, const std::vector<RawWindowEvent>& batc
         }
     }
 
+    if (before.armed() != bar.armed() || before.hover != bar.hover) update_window_title(v);
     if (v.hasFrame && (needsRedraw || before.expanded() != bar.expanded() ||
                        before.armed() != bar.armed() || before.hover != bar.hover)) {
         render_current_frame(v);
@@ -1174,8 +1174,11 @@ IRIS_VIEWER_API int iris_view_poll(void* handle, IrisEvent* out) {
             return 1;
         }
 #endif
-        // Even a static desktop can have an expiring disconnect prompt.
-        if (v->toolbar.expire(SDL_GetTicks()) && v->hasFrame) render_current_frame(*v);
+        // The disconnect hint can expire without a new frame or input event.
+        if (v->toolbar.expire(SDL_GetTicks())) {
+            update_window_title(*v);
+            if (v->hasFrame) render_current_frame(*v);
+        }
         if (v->pendingEvents.empty()) {
             // First consume any events already posted by the host OS/Tauri event loop.
             drain_sdl_event_queue();
