@@ -102,13 +102,15 @@ jobs:
           c++ -std=c++17 -I.native/minirtc/src -I.native/minirtc/src/qos \
             native/test_relay_startup.cc -o "$RUNNER_TEMP/test-relay-startup"
           "$RUNNER_TEMP/test-relay-startup"
-      - name: Check macOS TURN probe timing and backoff
+      - name: Check direct and TURN desktop bandwidth probes
         if: runner.os == 'macOS'
         run: |
           M=.native/minirtc
-          c++ -std=c++17 -Wall -Wextra -Werror -isystem "$M/src" -isystem "$M/src/common" -isystem "$M/src/qos" \
-            native/test_relay_probe.cc "$M/build/macosx/$(uname -m)/release/libminirtc.a" -o "$RUNNER_TEMP/test-relay-probe"
-          "$RUNNER_TEMP/test-relay-probe"
+          for test in direct_probe relay_probe smooth_latency; do
+            c++ -std=c++17 -Wall -Wextra -Werror -isystem "$M/src" -isystem "$M/src/common" -isystem "$M/src/qos" \
+              "native/test_$test.cc" "$M/build/macosx/$(uname -m)/release/libminirtc.a" -o "$RUNNER_TEMP/test-$test"
+            "$RUNNER_TEMP/test-$test"
+          done
       - name: Locate MiniRTC during shared library tests
         if: runner.os == 'Windows'
         run: Add-Content -Path $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\native\out"
