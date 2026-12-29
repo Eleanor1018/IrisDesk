@@ -4,6 +4,8 @@
 #include <cassert>
 #include <initializer_list>
 #include <set>
+#include <string>
+#include <utility>
 
 using namespace iris_toolbar;
 
@@ -21,6 +23,19 @@ int main() {
     assert(shortcut(SDL_SCANCODE_D, SDL_KMOD_CTRL | SDL_KMOD_ALT) == Item::None);
     assert(shortcut(SDL_SCANCODE_D, chord | SDL_KMOD_GUI) == Item::None);
     assert(shortcut(SDL_SCANCODE_D, chord | SDL_KMOD_MODE) == Item::None);
+
+    assert(!hint(Item::None, false, false, false, false));
+    assert(!hint(Item::Handle, false, false, false, false));
+    for (auto [item, key] : {std::pair{Item::Ime, 'I'}, {Item::Fullscreen, 'F'}, {Item::Scale, 'P'},
+                             {Item::Tools, 'T'}, {Item::Disconnect, 'D'}}) {
+        assert(std::string(hint(item, false, false, false, false)).back() == key);
+        // A pending disconnect outranks whatever the pointer is over.
+        assert(std::string(hint(item, true, false, false, false)).find("Esc") != std::string::npos);
+    }
+    assert(hint(Item::None, true, false, false, false));
+    for (auto item : {Item::Ime, Item::Fullscreen, Item::Scale}) {
+        assert(std::string(hint(item, false, false, false, false)) != hint(item, false, true, true, true));
+    }
 
     for (float scale : {1.0f, 1.25f, 1.5f, 2.0f}) {
         const Layout layout(320, 200, scale);

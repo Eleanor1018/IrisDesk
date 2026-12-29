@@ -62,8 +62,8 @@ impl Tray {
     pub fn update(&self, control: Option<bool>) {
         let text = match control {
             None => "IrisDesk",
-            Some(true) => "IrisDesk · 正在共享，允许操作",
-            Some(false) => "IrisDesk · 正在共享，仅观看",
+            Some(true) => "IrisDesk 正在共享（允许操作）",
+            Some(false) => "IrisDesk 正在共享（仅观看）",
         };
         let _ = self.icon.set_tooltip(Some(text));
         let stop = match control {
