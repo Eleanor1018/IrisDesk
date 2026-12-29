@@ -1,0 +1,203 @@
+diff --git a/thirdparty/libnice/patches/iris_parallel_checks.patch b/thirdparty/libnice/patches/iris_parallel_checks.patch
+new file mode 100644
+--- /dev/null
++++ b/thirdparty/libnice/patches/iris_parallel_checks.patch
+@@ -0,0 +1,183 @@
++--- a/agent/component.h
+++++ b/agent/component.h
++@@ -191,6 +191,5 @@
++   NicePathPreference path_preference;
++   gboolean path_check_used;
++-  gint first_host_family; /* IPv4 or IPv6 of the first ordinary host check. */
++-  gboolean host_checks_interleaved;
+++  guint direct_checks_started; /* Host v4, mapped v4, v6. */
++   gint64 relay_nomination_after;
++   gint64 ready_wait_started;
++--- a/agent/component.c
+++++ b/agent/component.c
++@@ -537,6 +537,5 @@
++   cmp->direct_recheck_remaining = 0;
++   cmp->direct_recheck_count = 0;
++-  cmp->first_host_family = 0;
++-  cmp->host_checks_interleaved = FALSE;
+++  cmp->direct_checks_started = 0;
++   cmp->relay_nomination_after = 0;
++   cmp->direct_check_valid = FALSE;
++--- a/agent/conncheck.c
+++++ b/agent/conncheck.c
++@@ -799,51 +799,96 @@
++ static gboolean priv_is_ordinary_exit_slot (const CandidateCheckPair *p);
++
+++enum {
+++  DIRECT_V4 = 1,
+++  DIRECT_V4_MAPPING = 2,
+++  DIRECT_V6 = 4
+++};
+++
+++static guint
+++priv_direct_kind (const CandidateCheckPair *pair)
+++{
+++  if (pair->local->type != NICE_CANDIDATE_TYPE_HOST ||
+++      (pair->remote->type != NICE_CANDIDATE_TYPE_HOST &&
+++       pair->remote->type != NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE) ||
+++      pair->local->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
+++      pair->remote->transport != NICE_CANDIDATE_TRANSPORT_UDP ||
+++      ((NiceCandidateImpl *) pair->local)->punch_internal ||
+++      g_str_has_prefix (pair->remote->foundation, "px-"))
+++    return 0;
+++
+++  if (nice_address_ip_version (&pair->local->addr) == 6)
+++    return DIRECT_V6;
+++  return pair->remote->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ?
+++      DIRECT_V4_MAPPING : DIRECT_V4;
+++}
+++
++ static gboolean
++-priv_is_direct_udp_slot (const CandidateCheckPair *pair)
++-{
++-  return priv_is_ordinary_exit_slot (pair) &&
++-      pair->local->type == NICE_CANDIDATE_TYPE_HOST &&
++-      (pair->remote->type == NICE_CANDIDATE_TYPE_HOST ||
++-       pair->remote->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE) &&
++-      pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++-      pair->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++-      !((NiceCandidateImpl *) pair->local)->punch_internal &&
++-      !g_str_has_prefix (pair->remote->foundation, "px-");
++-}
++-
++-/* Keep the highest-priority first check. A second family may trickle
++- * in later: let it use one ordinary slot as soon as it is waiting.
++- * Never unfreeze a pair or displace a reconnect hint or nomination. */
+++priv_spread_checks (NiceAgent *agent, NiceComponent *component)
+++{
+++  return component && !component->selected_pair.local &&
+++      !agent->reliable && !agent->force_relay && !agent->direct_peer_ip &&
+++      agent->compatibility == NICE_COMPATIBILITY_RFC5245 &&
+++      agent->proxy_type == NICE_PROXY_TYPE_NONE;
+++}
+++
+++/* RFC 8838 section 12, rule 1. A new foundation can arrive while other
+++ * ordinary checks are waiting. Only admit its top pair, never a recheck. */
+++static void
+++priv_admit_trickle_pair (NiceAgent *agent, NiceStream *stream,
+++    NiceComponent *component, CandidateCheckPair *pair)
+++{
+++  GSList *i;
+++  guint kind;
+++
+++  if (!agent->use_ice_trickle || stream->n_components != 1 ||
+++      agent->streams->next || !component->direct_checks_started ||
+++      pair->state != NICE_CHECK_FROZEN || !priv_spread_checks (agent, component))
+++    return;
+++  kind = priv_direct_kind (pair);
+++  if (!kind || (component->direct_checks_started & kind))
+++    return;
+++
+++  /* The checklist is already sorted in descending pair priority. */
+++  for (i = stream->conncheck_list; i && i->data != pair; i = i->next) {
+++    CandidateCheckPair *other = i->data;
+++    if (!strcmp (other->foundation, pair->foundation))
+++      return;
+++  }
+++  if (i)
+++    SET_PAIR_STATE (agent, pair, NICE_CHECK_WAITING);
+++}
+++
+++/* Keep the first ICE priority and any reconnect hint. In subsequent paced
+++ * slots try the other family and IPv4's mapped port before repeating a
+++ * private host check. An IPv4 host check alone does not test NAT traversal. */
++ static CandidateCheckPair *
++ priv_interleave_host_checks (NiceAgent *agent, NiceStream *stream,
++     NiceComponent *component, CandidateCheckPair *pair, gboolean preferred)
++ {
++-  gint family;
++   GSList *item;
++-
++-  if (!component || component->host_checks_interleaved ||
++-      component->selected_pair.local || agent->reliable || agent->force_relay ||
++-      agent->compatibility != NICE_COMPATIBILITY_RFC5245 ||
++-      agent->direct_peer_ip || agent->proxy_type != NICE_PROXY_TYPE_NONE ||
++-      !priv_is_direct_udp_slot (pair))
+++  guint seen, best = 0;
+++
+++  if (!priv_spread_checks (agent, component) ||
+++      !priv_is_ordinary_exit_slot (pair) || !priv_direct_kind (pair))
++     return pair;
++
++-  family = nice_address_ip_version (&pair->local->addr);
++-  if (!component->first_host_family) {
++-    component->first_host_family = family;
++-    return pair;
++-  }
++-  if (!preferred && component->first_host_family == family) {
+++  seen = component->direct_checks_started;
+++  if (seen && !preferred && seen != (DIRECT_V4 | DIRECT_V4_MAPPING | DIRECT_V6)) {
++     for (item = stream->conncheck_list; item; item = item->next) {
++       CandidateCheckPair *other = item->data;
++-      if (other->component_id == component->id && priv_is_direct_udp_slot (other) &&
++-          nice_address_ip_version (&other->local->addr) != family) {
+++      guint kind;
+++      if (other->component_id != component->id || !priv_is_ordinary_exit_slot (other))
+++        continue;
+++      kind = priv_direct_kind (other);
+++      /* V6, mapped V4, then host V4. Preserve ICE order within each kind. */
+++      if (!(seen & kind) && kind > best) {
++         pair = other;
++-        break;
+++        best = kind;
+++        if (best == DIRECT_V6)
+++          break;
++       }
++     }
++   }
++-  component->host_checks_interleaved =
++-      component->first_host_family != nice_address_ip_version (&pair->local->addr);
+++  component->direct_checks_started |= priv_direct_kind (pair);
++   return pair;
++ }
++@@ -1703,15 +1748,15 @@
++               stream->n_components == 1 && p_valid == 1 &&
++               (p_waiting || p_inprogress || p_frozen) &&
++-              !direct_possible && this_component_pair->local->transport ==
+++              this_component_pair->local->transport ==
++                   NICE_CANDIDATE_TRANSPORT_UDP &&
++               (this_component_pair->local->type == NICE_CANDIDATE_TYPE_RELAYED ||
++                this_component_pair->remote->type == NICE_CANDIDATE_TYPE_RELAYED)) {
++-            /* Only relays remain. Give trickled direct candidates a short
++-             * head start if the remote is still gathering (e.g. a dead TURN
++-             * endpoint). Keep checking and nominating direct upgrades. */
+++            /* A silent direct path can keep retransmitting for seconds.
+++             * Give it the normal head start, then nominate the verified
+++             * relay. Both peers negotiated continued direct upgrades. */
++             gint64 now = g_get_monotonic_time ();
++             if (!component->relay_nomination_after)
++               component->relay_nomination_after = now + 250 * 1000;
++-            stopping_criterion = stream->peer_gathering_done ||
+++            stopping_criterion = (!direct_possible && stream->peer_gathering_done) ||
++                 now >= component->relay_nomination_after;
++           } else if (first_nomination &&
++@@ -3232,6 +3277,8 @@
++       stream_id, component->id);
++
++-  if (initial_state == NICE_CHECK_FROZEN)
+++  if (initial_state == NICE_CHECK_FROZEN) {
++     priv_conn_check_unfreeze_maybe (agent, pair);
+++    priv_admit_trickle_pair (agent, stream, component, pair);
+++  }
++
++   /* implement the hard upper limit for number of
+diff --git a/thirdparty/libnice/xmake.lua b/thirdparty/libnice/xmake.lua
+--- a/thirdparty/libnice/xmake.lua
++++ b/thirdparty/libnice/xmake.lua
+@@ -92,4 +92,11 @@
+     add_configs("multi_stun", {description = "Same-socket multi-endpoint STUN discovery", default = true, type = "boolean", readonly = true})
+
++    if is_plat("windows", "linux", "macosx") then
++        add_patches("0.1.24", path.join(os.scriptdir(), "patches", "iris_parallel_checks.patch"),
++            "27c6cc5f0f02290b87c84097981fddedb14ecf95761fdca27711be4565bdb318")
++        add_configs("iris_parallel_checks", {description = "Race direct UDP paths and bound relay fallback",
++            default = "27c6cc5f0f02", type = "string", readonly = true})
++    end
++
+     add_deps("meson~host", "pkgconf", {host = true})
+     add_deps("glib 2.84.1", "openssl3 3.3.2")
