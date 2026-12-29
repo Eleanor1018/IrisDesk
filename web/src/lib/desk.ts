@@ -7,10 +7,12 @@ const DESK_NUMBER_PATTERN = /^\d{9}$/;
 const DESK_PIN_PATTERN = /^[2-9A-HJ-NP-Z]{10}$/;
 const DIGITS_ONLY_DRAFT_PATTERN = /^[\d\s\-－—]+$/;
 const DESK_INVITE_PREFIX_PATTERN = /^iris1(?:[\s\-－—]|$)/i;
-const DESK_INVITE_HYPHEN_PATTERN =
-  /^iris1[-－—]+(\d{3}[\s\-－—]?\d{3}[\s\-－—]?\d{3})[-－—]+([2-9a-hj-np-z]{5}[\s\-－—]?[2-9a-hj-np-z]{5})$/i;
-const DESK_INVITE_SPACE_PATTERN =
-  /^iris1\s+(\d{3}\s?\d{3}\s?\d{3})\s+([2-9a-hj-np-z]{5}[\s\-－—]?[2-9a-hj-np-z]{5})$/i;
+// Chat apps often add a caption around the copied code, so it may sit anywhere
+// in the text. A longer alphanumeric run on either side is a different token.
+const DESK_INVITE_PATTERN =
+  /(?<![0-9a-z])iris1[\s\-－—]+(\d{3}[\s\-－—]?\d{3}[\s\-－—]?\d{3})[\s\-－—]+([2-9a-hj-np-z]{5}[\s\-－—]?[2-9a-hj-np-z]{5})(?![0-9a-z])/gi;
+const EMBEDDED_LEGACY_PATTERN =
+  /(?<![0-9A-Za-z])(?:WAN1-[0-9A-Za-z_]+-[2-9A-HJ-NP-Z]{8}|iris-lan-v1\.[A-Za-z0-9+/=._-]{8,})(?![0-9A-Za-z])/g;
 
 const IRIS_TOKEN_PATTERN = /\bIRIS1[-－—]\d{9}[-－—][0-9A-Za-z]{4,}\b/gi;
 const WAN_TOKEN_PATTERN = /\bWAN1-[A-Za-z0-9+/=._-]{8,}/g;
@@ -41,7 +43,7 @@ export function isValidDeskPin(value: string): boolean {
 }
 
 export function sanitizeDeskPinDraft(raw: string): string {
-  return raw.replace(/\s+/g, '').toUpperCase();
+  return raw.replace(/[\s\-－—]+/g, '').toUpperCase();
 }
 
 export function formatDeskNumber(deskNumber: string): string {
@@ -73,20 +75,40 @@ export function formatDeskInvite(deskNumber: string, deskPin: string): string {
 
 export function parseDeskInvite(raw: string): ParsedDeskInvite | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const match =
-    DESK_INVITE_HYPHEN_PATTERN.exec(trimmed) ?? DESK_INVITE_SPACE_PATTERN.exec(trimmed);
-  if (!match) return null;
-  const rawNumber = match[1] ?? '';
-  const rawPin = match[2] ?? '';
-  const deskNumber = normalizeDeskNumber(rawNumber);
-  const deskPin = normalizeDeskPin(rawPin);
-  if (!deskNumber || !deskPin) return null;
-  return {
-    deskNumber,
-    deskPin,
-    invite: `IRIS1-${deskNumber}-${deskPin}`,
-  };
+  if (!trimmed || isLanInvite(trimmed) || isWanInvite(trimmed)) return null;
+  const found = new Map<string, ParsedDeskInvite>();
+  for (const match of trimmed.matchAll(DESK_INVITE_PATTERN)) {
+    const deskNumber = normalizeDeskNumber(match[1] ?? '');
+    const deskPin = normalizeDeskPin(match[2] ?? '');
+    if (!deskNumber || !deskPin) continue;
+    const invite = `IRIS1-${deskNumber}-${deskPin}`;
+    found.set(invite, { deskNumber, deskPin, invite });
+  }
+  // Two different codes in one message leave the target ambiguous.
+  if (found.size !== 1) return null;
+  return [...found.values()][0] ?? null;
+}
+
+/** Returns the only legacy share code in a pasted message, without its caption. */
+export function extractLegacyInvite(raw: string): string {
+  const found = new Set(raw.match(EMBEDDED_LEGACY_PATTERN) ?? []);
+  return found.size === 1 ? ([...found][0] ?? '') : '';
+}
+
+/** Explains what is already wrong with a draft. Incomplete input is not an error yet. */
+export function describeDeskNumberDraft(raw: string): string {
+  const kind = classifyConnectInput(raw);
+  if (kind === 'unknown') return '请输入 9 位数字的设备 ID，或粘贴完整的共享码。';
+  if (kind !== 'desk-id') return '';
+  const count = raw.replace(/\D/g, '').length;
+  return count > DESK_NUMBER_LENGTH ? `设备 ID 是 9 位数字，当前有 ${count} 位。` : '';
+}
+
+export function describeDeskPinDraft(raw: string): string {
+  const pin = sanitizeDeskPinDraft(raw);
+  if (/[01IO]/.test(pin)) return '验证码不含 0、1、I、O，请核对相似的字符。';
+  if (/[^2-9A-Z]/.test(pin)) return '验证码只包含大写字母和数字。';
+  return pin.length > DESK_PIN_LENGTH ? `验证码是 10 位，当前有 ${pin.length} 位。` : '';
 }
 
 export function isDeskInvitePrefix(raw: string): boolean {
@@ -108,7 +130,7 @@ export type ConnectInputKind =
   | 'desk-id'
   | 'legacy-lan'
   | 'legacy-wan'
-  | 'legacy-other';
+  | 'unknown';
 
 export function classifyConnectInput(raw: string): ConnectInputKind {
   const trimmed = raw.trim();
@@ -118,11 +140,11 @@ export function classifyConnectInput(raw: string): ConnectInputKind {
   if (parseDeskInvite(trimmed)) return 'desk-invite';
   if (isDeskInvitePrefix(trimmed)) return 'desk-invite-invalid';
   if (DIGITS_ONLY_DRAFT_PATTERN.test(trimmed) && /\d/.test(trimmed)) return 'desk-id';
-  return 'legacy-other';
+  return 'unknown';
 }
 
 export function isLegacyConnectKind(kind: ConnectInputKind): boolean {
-  return kind === 'legacy-lan' || kind === 'legacy-wan' || kind === 'legacy-other';
+  return kind === 'legacy-lan' || kind === 'legacy-wan';
 }
 
 export function shouldShowPinField(rawTarget: string, networkMode: NetworkMode): boolean {
@@ -282,31 +304,13 @@ export function resolveConnectSubmission(
     };
   }
 
-  if (params.networkMode === 'public') {
-    if (!params.hasValidPublicServer) {
-      return {
-        ok: false,
-        error: '请先配置公网服务，或切换至局域网。',
-        focus: 'target',
-      };
-    }
-    return {
-      ok: true,
-      kind: 'legacy',
-      invite: trimmedTarget,
-      server: params.activePublicServer,
-      identity: params.effectiveIdentity,
-      secrets: [trimmedTarget],
-    };
-  }
-
   return {
-    ok: true,
-    kind: 'legacy',
-    invite: trimmedTarget,
-    server: '',
-    identity: params.effectiveIdentity,
-    secrets: [trimmedTarget],
+    ok: false,
+    error:
+      params.networkMode === 'public'
+        ? '请输入 9 位数字的设备 ID，或粘贴完整的共享码。'
+        : '无法识别这段共享码，请重新复制完整内容。',
+    focus: 'target',
   };
 }
 
