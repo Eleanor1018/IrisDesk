@@ -67,6 +67,7 @@ fn reject_code(host: &AppHandle, viewer: &AppHandle, pin: &str, relay: bool) -> 
 
 fn streaming(host: &AppHandle, viewer: &AppHandle, round: usize, relay: bool, control: bool) {
     let (hid, vid) = (host.id(), viewer.id());
+    let expected = if control { probe().to_vec() } else { vec![] };
     wait("verified media and contacts", host, viewer, |h, v| {
         for (s, peer) in [(h, &vid), (v, &hid)] {
             if s.phase != Phase::Streaming
@@ -84,12 +85,13 @@ fn streaming(host: &AppHandle, viewer: &AppHandle, round: usize, relay: bool, co
             let p = &s.peers[0];
             assert!(p.id == *peer && p.access == Access::Ask && p.endpoint == s.directory);
         }
-        PRESENTED.load(SeqCst) == round && RECEIVED.lock().unwrap().len() >= probe().len()
+        PRESENTED.load(SeqCst) == round && RECEIVED.lock().unwrap().len() >= expected.len()
     });
     assert_eq!(STARTS.load(SeqCst), round);
     assert_eq!(CAPTURES.load(SeqCst), 1);
     assert_eq!(INPUTS.load(SeqCst), usize::from(control));
-    assert!(*RECEIVED.lock().unwrap() == probe());
+    // Consume exactly this round's probe. Late events fail the next check.
+    assert_eq!(std::mem::take(&mut *RECEIVED.lock().unwrap()), expected);
     let (h, v) = (host.snapshot(), viewer.snapshot());
     println!("DESK media {} {}", h.route, v.route);
 }
@@ -103,8 +105,29 @@ fn approval(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), S
     confirm(host, viewer, control)
 }
 
-pub fn run(relay: bool) -> Result<(), String> {
+fn recover(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
+    let (h, v) = (host.snapshot(), viewer.snapshot());
+    assert!(h.desk_connected && v.desk_connected);
+    assert!(v.timing.connect_ms > 0 && v.timing.recovery_ms == 0);
+    std::fs::write("cut-turn", b"").unwrap();
+    wait("old control and capture released", host, viewer, |a, b| {
+        assert!(a.desk_pin.is_empty() && b.desk_pin.is_empty());
+        a.reconnecting && b.reconnecting && CAPTURES.load(SeqCst) == 0 && INPUTS.load(SeqCst) == 0
+    });
+    // No new user dial or PIN. The paired policy still requires approval,
+    // and the new round must honor the narrower view-only grant.
+    approval(host, viewer, false)?;
+    streaming(host, viewer, 4, true, false);
+    let resumed = viewer.snapshot();
+    assert!(!resumed.reconnecting && !host.snapshot().reconnecting);
+    assert_eq!(resumed.timing.connect_ms, v.timing.connect_ms);
+    assert!(resumed.timing.recovery_ms > 0);
+    Ok(())
+}
+
+pub fn run(relay: bool, handover: bool) -> Result<(), String> {
     let origin = desk::origin().ok_or("missing build origin")?;
+    assert!(!handover || relay && origin.starts_with("wss://127.0.0.1:"));
     assert!(std::env::var("IRISDESK_DESK_ORIGIN").as_deref() == Ok(origin));
     let mut seeds = [[0u8; 32]; 2];
     for seed in &mut seeds {
@@ -178,11 +201,27 @@ pub fn run(relay: bool) -> Result<(), String> {
         false,
         None,
     )?;
-    approval(&host, &viewer, false)?;
-    streaming(&host, &viewer, 3, relay, false);
-    end(&host, &viewer, Role::Viewer);
-    assert!(*RECEIVED.lock().unwrap() == probe());
+    approval(&host, &viewer, handover)?;
+    streaming(&host, &viewer, 3, relay, handover);
     println!("DESK paired-redial");
+    if handover {
+        recover(&host, &viewer)?;
+    }
+    end(&host, &viewer, Role::Viewer);
+    assert!(RECEIVED.lock().unwrap().is_empty());
+    if handover {
+        // A stalled /desk-v1 can time out after media has already resumed.
+        // Wait for both registrations to publish fresh codes on the new route.
+        wait("IDs republished", &host, &viewer, |a, b| {
+            a.desk_connected
+                && b.desk_connected
+                && published(a)
+                && published(b)
+                && a.desk_number == h.desk_number
+                && b.desk_number == v.desk_number
+        });
+        println!("DESK paired-recovered");
+    }
 
     for (app, name) in [(&host, "host"), (&viewer, "viewer")] {
         desk::configure_desk(app.clone(), desk::Mode::Lan);

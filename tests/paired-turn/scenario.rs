@@ -54,8 +54,9 @@ fn wait_state(
 
 fn main() -> Result<(), String> {
     let benchmark = std::env::args().nth(1);
-    if let Some(mode @ ("desk-auto" | "desk-relay")) = benchmark.as_deref() {
-        return desk_live::run(mode == "desk-relay").map_err(|_| "desk check failed".into());
+    if let Some(mode @ ("desk-auto" | "desk-relay" | "desk-handover")) = benchmark.as_deref() {
+        return desk_live::run(mode != "desk-auto", mode == "desk-handover")
+            .map_err(|_| "desk check failed".into());
     }
     let force = benchmark.as_deref() != Some("auto");
     let server = if let Some(mode) = &benchmark {
