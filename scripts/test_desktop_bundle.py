@@ -22,7 +22,33 @@ class DesktopBundleTest(unittest.TestCase):
                     "wss://localhost", "wss://127.0.0.1:8443", "wss://[::1]"):
             self.assertFalse(desktop_bundle.valid_origin(bad), bad)
 
-    def test_export_head_and_simulate_both_installers(self):
+    def test_profile_is_fail_closed_for_personal_builds(self):
+        self.assertEqual(desktop_bundle.profile(""), "self-hosted")
+        with self.assertRaises(SystemExit):
+            desktop_bundle.profile("", required=True)
+        with self.assertRaises(SystemExit):
+            desktop_bundle.profile("wss://desk.example.org/d/credential")
+        profile = desktop_bundle.profile("wss://desk.example.org")
+        self.assertRegex(profile, r"^personal-[0-9a-f]{12}$")
+        self.assertNotEqual(profile, desktop_bundle.profile("wss://desk.example.org:8443"))
+
+    def test_no_stale_package_or_incorrect_binary_is_published(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "app").mkdir()
+            (root / "app/Cargo.toml").write_text('[package]\nversion = "1.0.0"')
+            raw = root / "target/release/bundle/deb"
+            raw.mkdir(parents=True)
+            (raw / "old.deb").touch()
+            with (patch.object(desktop_bundle, "ROOT", root), patch("sys.platform", "linux"),
+                  patch("shutil.which", side_effect=str), patch("subprocess.run") as run):
+                for side_effect in (None, [None, TimeoutError]):
+                    run.side_effect = side_effect
+                    with self.assertRaises((SystemExit, TimeoutError)):
+                        desktop_bundle.build_installer("", "a" * 40, root / "dist")
+                    self.assertEqual(list((root / "dist").iterdir()), [])
+
+    def test_export_head_and_simulate_installers(self):
         origin = "wss://desk.example.org:8443"
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
@@ -36,15 +62,36 @@ class DesktopBundleTest(unittest.TestCase):
                              f"{digest}  {archive.name}\n")
             with zipfile.ZipFile(archive) as kit:
                 self.assertIsNone(kit.testzip())
-                prefix = archive.name.removesuffix("-Windows-Linux-source.zip")
+                prefix = archive.name.split("-personal-")[0]
                 for name in ("Cargo.lock", "scripts/native.py", "app/build.rs", "web/package-lock.json"):
                     self.assertIn(f"{prefix}/{name}", kit.namelist())
-                script = kit.extract(f"{prefix}/build-desktop.py", output)
-            for platform, bundle in (("win32", "nsis"), ("linux", "deb")):
-                with (self.subTest(platform=platform), patch("sys.platform", platform),
-                      patch.dict(os.environ), patch("os.chdir"), patch("shutil.which", side_effect=str),
-                      patch("subprocess.run") as run):
-                    runpy.run_path(script, run_name="__main__")
-                    last = run.call_args
-                    self.assertEqual(last.args[0][-2:], ["--bundles", bundle])
-                    self.assertEqual(last.kwargs["env"][desktop_bundle.ORIGIN_ENV], origin)
+                root = output / prefix
+                for name in ("build-desktop.py", "app/Cargo.toml"):
+                    kit.extract(f"{prefix}/{name}", output)
+
+            def simulate(command, **kwargs):
+                if "--bundles" in command:
+                    self.assertEqual(command[-1], bundle)
+                    self.assertEqual(kwargs["env"][desktop_bundle.ORIGIN_ENV], origin)
+                    if bundle != "app":
+                        raw = root / "target/release/bundle" / bundle
+                        raw.mkdir(parents=True)
+                        (raw / f"IrisDesk.{ext}").write_bytes(b"installer")
+                if "--verify-desktop-build" in command:
+                    self.assertEqual(kwargs["env"][desktop_bundle.ORIGIN_ENV], origin)
+                    self.assertEqual(command[-1], prefix.removeprefix("IrisDesk-"))
+                if command[0] == "bash":
+                    command[-1].write_bytes(b"installer")
+
+            for system, (_, bundle, ext) in desktop_bundle.PLATFORMS.items():
+                with (self.subTest(system=system), patch("sys.platform", system),
+                      patch.dict(os.environ, {desktop_bundle.ORIGIN_ENV: "wss://other.example.org"}),
+                      patch.object(desktop_bundle, "ROOT", root),
+                      patch("os.chdir"), patch("shutil.which", side_effect=str),
+                      patch("subprocess.run", side_effect=simulate) as run):
+                    runpy.run_path(str(root / "build-desktop.py"), run_name="__main__")
+                    self.assertTrue(any("--verify-desktop-build" in c.args[0] for c in run.call_args_list))
+                    artifact, = (root / "target/desktop-dist").glob(f"*.{ext}")
+                    self.assertIn(desktop_bundle.profile(origin), artifact.name)
+                    self.assertEqual(artifact.read_bytes(), b"installer")
+                    self.assertTrue(Path(str(artifact) + ".sha256").exists())

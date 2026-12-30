@@ -2,6 +2,10 @@ name: Desktop builds
 on:
   workflow_dispatch:
     inputs:
+      require_gateway:
+        description: 'Require a personal build and fail if the public gateway is missing'
+        type: boolean
+        default: false
       desk_origin:
         description: 'Optional public device gateway origin (wss://host:port, no private path)'
         type: string
@@ -33,14 +37,12 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            bundle: deb
           - os: windows-2022
-            bundle: nsis
           - os: macos-15
-            bundle: app
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
+      IRISDESK_REQUIRE_GATEWAY: ${{ inputs.require_gateway && 'true' || 'false' }}
       IRISDESK_DESK_ORIGIN: ${{ inputs.desk_origin || vars.IRISDESK_DESK_ORIGIN }}
     steps:
       - uses: actions/checkout@v5
@@ -52,6 +54,14 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Validate the requested installer profile
+        id: profile
+        shell: bash
+        run: |
+          flavor=$(python -B scripts/desktop_bundle.py --profile)
+          echo "flavor=$flavor" >> "$GITHUB_OUTPUT"
+      - name: Test the build kit
+        run: python -B -m unittest scripts.test_desktop_bundle scripts.test_link_trials
       - uses: xmake-io/github-action-setup-xmake@3a1a5dddfc7fa625d9a698738334bf55655a861a
         with:
           xmake-version: '3.1.3'
@@ -116,7 +126,7 @@ jobs:
         run: Add-Content -Path $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\native\out"
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: npm run tauri -- build --bundles ${{ matrix.bundle }}
+      - run: python -B scripts/desktop_bundle.py --build
       - name: Verify the installed Linux library search path
         if: runner.os == 'Linux'
         run: |
@@ -125,14 +135,8 @@ jobs:
           cat "$RUNNER_TEMP/iris-libs"
           grep -F "libiris_native.so => $RUNNER_TEMP/iris/" "$RUNNER_TEMP/iris-libs"
           if grep -E 'not found|undefined symbol:' "$RUNNER_TEMP/iris-libs"; then exit 1; fi
-      - name: Preserve app permissions in a verified disk image
-        if: runner.os == 'macOS'
-        run: scripts/dmg.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: IrisDesk-${{ matrix.os }}
+          name: IrisDesk-${{ matrix.os }}-${{ steps.profile.outputs.flavor }}
           if-no-files-found: error
-          path: |
-            target/release/bundle/deb/*.deb
-            target/release/bundle/nsis/*.exe
-            target/release/bundle/*.dmg
+          path: target/desktop-dist/

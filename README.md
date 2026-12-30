@@ -113,11 +113,23 @@ export IRISDESK_DESK_ORIGIN='wss://desk.example.org:8443'
 $env:IRISDESK_DESK_ORIGIN = 'wss://desk.example.org:8443'
 ```
 
-若想在其他电脑上打包同一版本，设置上述环境变量后，用 Python 3.11+ 运行 `python3 scripts/desktop_bundle.py`。它只导出当前 Git 提交，生成带有公开接入地址的私用源码包和校验文件。将 ZIP 解压到短路径，备好相应编译工具后，在 Windows 运行 `py -3 build-desktop.py`，在 Linux 运行 `python3 build-desktop.py`。
+### 生成同一版本的个人安装包
 
-GitHub Actions 的 Desktop builds 可使用手动输入 `desk_origin` 或仓库变量 `IRISDESK_DESK_ORIGIN`。省略时构建自托管版。网关部署、注册限额和单台撤销见[设备接入说明](deploy/desk.md)，集成验证见[双端测试](tests/paired-turn/README.md)。
+设置上面的网关地址后，用 Python 3.11+ 运行 `python3 scripts/desktop_bundle.py`。该命令从当前 Git 提交导出一份私用源码 ZIP 和 SHA-256 文件，不含未提交的改动。校验 ZIP 后，解压到短路径。各端按上面的说明安装构建依赖，进入解压后的目录执行下表中的命令。首次构建会下载依赖。
 
-打包使用 `npm run tauri -- build --bundles app`。macOS 运行 `scripts/dmg.sh` 可生成带本地临时签名的磁盘镜像。Windows 将打包目标换成 `nsis`，Linux 使用 `deb`。产物保存在 `target/release/bundle/`。本地调试版没有开发者证书或公证。跨机测试前须确认构建来源。
+| 平台 | 构建命令 | 安装包 |
+| --- | --- | --- |
+| macOS | `python3 build-desktop.py` | DMG，本地临时签名，未经公证 |
+| Windows | `py -3 build-desktop.py` | NSIS EXE |
+| Ubuntu | `python3 build-desktop.py` | DEB |
+
+安装包和校验文件保存在 `target/desktop-dist/`。打包时程序在打开窗口和个人资料之前核对编译时的网关与版本。跨机联测前，核对文件名中的版本、`personal-` 后的网关摘要以及结尾的提交号。各端文件内容不同，需分别使用各自的 SHA-256 校验文件。摘要用于辨认配置，不能验证发布者身份。个人版源码包和安装包都包含网关地址，请仅在预期使用者之间分发。
+
+### 从工作区或 CI 打包
+
+在已完成前端和原生库构建的干净工作区中运行 `python3 scripts/desktop_bundle.py --build`。通过 `--profile` 可以先检查打包类型。没有网关地址时生成 `self-hosted` 版，需自行配置服务。只允许生成个人版时，在构建前设置 `IRISDESK_REQUIRE_GATEWAY=true`，缺少地址会直接退出。
+
+GitHub Actions 的 Desktop builds 可使用手动输入 `desk_origin` 或仓库变量 `IRISDESK_DESK_ORIGIN`，勾选 `require_gateway` 可避免误发自托管版。公开工作流的日志和下载包可能会公开该地址。网关部署、注册限额和单台撤销见[设备接入说明](deploy/desk.md)，集成验证见[双端测试](tests/paired-turn/README.md)。
 
 ## 项目结构
 
