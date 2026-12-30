@@ -55,6 +55,14 @@ cargo run --locked -p irisdesk -- --tray-smoke
 | P5 | 在新用户环境安装、运行、删除已存地址、重启。启用身份并现场核对后记住设备。重启，切换 LAN / WSS，改名并重连。保持设备选中，关闭对方身份或替换密钥，应在建立画面之前停止。检查权限提示、退出及卸载。连接期间尝试更换公网服务，应提示先结束当前会话。 |
 | P6 | 在 Linux X11 上与 Mac 和 Windows 分别交换主控端。核对多屏根窗口、锁屏、缩放和中文输入。[Wayland 共享端](wayland.md)分别验证仅观看和允许操作，覆盖取消选屏、部分授权、缩放、多屏定位、锁屏和撤权。 |
 
+### Mac 与 Windows 分网记录
+
+两台设备分别接入不同网络，确认两端个人包的网关摘要和提交号相同。运行 `python3 -B scripts/link_trials.py init trials.csv` 生成 80 个空记录。方向按主控到共享端填写，`mac-win` 和 `win-mac` 各测 20 次自动选路与 20 次强制中继。一次从拨号到出画或报错算一场，内部重试不另计。只填写实机观察，不混入回环测试。不要记录设备号、密码或日志。
+
+- 成功时按实际媒体路径填写 `route`，直连用 `ipv4` 或 `ipv6`，中继用 `turn` 或已确认的 `turn-udp`、`turn-tcp`、`turn-tls`。在 `first_frame_ms` 中填首帧耗时的整数毫秒数。自动回落中继仍计为中继。
+- 失败时留空耗时，在 `failure_stage` 填 `directory`、`signaling`、`ice`、`security`、`approval`、`capture`、`first-frame` 或 `unknown`。尚未测试的行留空。
+- 运行 `python3 -B scripts/link_trials.py summary trials.csv` 查看各组成功率、缺测数量、失败阶段及各实际路径的首帧中位数和 P95。自动模式不足 20 次直连出画时，可从该组第 21 号起追加补测，保留原始失败和中继记录。
+
 ## 桌面端回归检查
 
 - 先从设备页拨号，再用共享码邀请。手动拒绝、正常停止和网络故障应分别产生不同的提示。关闭旧提示时恰好收到新请求，当前请求应继续等待批准。
