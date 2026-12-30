@@ -4,9 +4,9 @@ use std::{
     sync::atomic::Ordering::SeqCst,
     time::{Duration, Instant},
 };
-mod first_share;
 mod desk_live;
 mod detail;
+mod first_share;
 mod latency;
 
 fn wait(
@@ -62,7 +62,9 @@ fn main() -> Result<(), String> {
     let server = if let Some(mode) = &benchmark {
         assert!(matches!(mode.as_str(), "auto" | "relay"));
         let mut line = String::new();
-        std::io::stdin().read_line(&mut line).map_err(|_| "missing endpoint")?;
+        std::io::stdin()
+            .read_line(&mut line)
+            .map_err(|_| "missing endpoint")?;
         iris_wan::endpoint(line.trim())?
     } else {
         let server = std::env::var("IRIS_WSS_URL").unwrap();
@@ -88,12 +90,13 @@ fn main() -> Result<(), String> {
     wait("mutual presence", &host, &viewer, |h, v| {
         h.peers[0].online && v.peers[0].online
     });
-    let text_test = benchmark.is_none()
-        && std::env::var("IRIS_FIXTURE_TEXT_SIZE").is_ok_and(|s| !s.is_empty());
+    let text_test =
+        benchmark.is_none() && std::env::var("IRIS_FIXTURE_TEXT_SIZE").is_ok_and(|s| !s.is_empty());
     let hw = std::env::var("IRIS_FIXTURE_SOFTWARE_HOST").as_deref() != Ok("1");
     if text_test {
         if !hw {
-            host.state::<Devices>().set_host_media(Quality::Text, false)?;
+            host.state::<Devices>()
+                .set_host_media(Quality::Text, false)?;
         }
         println!("DETAIL host hardware preference={hw}");
     }
@@ -104,7 +107,11 @@ fn main() -> Result<(), String> {
     calls::dial_peer(
         viewer.clone(),
         hid.clone(),
-        if measuring { Quality::Smooth } else { Quality::Text },
+        if measuring {
+            Quality::Smooth
+        } else {
+            Quality::Text
+        },
         true,
         force,
         false,
@@ -125,12 +132,18 @@ fn main() -> Result<(), String> {
         });
         let (h, v) = (host.snapshot(), viewer.snapshot());
         if let Some(start) = interrupted {
-            println!("PASS interruption to resumed stream ({:?})", start.elapsed());
+            println!(
+                "PASS interruption to resumed stream ({:?})",
+                start.elapsed()
+            );
         }
         assert!(v.timing.connect_ms > 0);
         assert_eq!(v.timing.recovery_ms > 0, round > 1);
         assert_eq!(h.timing.connect_ms, 0);
-        println!("TIMING connect={}ms recovery={}ms", v.timing.connect_ms, v.timing.recovery_ms);
+        println!(
+            "TIMING connect={}ms recovery={}ms",
+            v.timing.connect_ms, v.timing.recovery_ms
+        );
         assert!(h.peer_id == vid && v.peer_id == hid);
         assert!(h.control_granted && v.control_granted);
         assert!(!h.reconnecting && !v.reconnecting);
@@ -155,8 +168,10 @@ fn main() -> Result<(), String> {
             }
         }
         if benchmark.is_some() {
-            println!("MEASURE {}/{} {}/{} {}", h.route, h.path_detail, v.route, v.path_detail,
-                     v.timing.connect_ms);
+            println!(
+                "MEASURE {}/{} {}/{} {}",
+                h.route, h.path_detail, v.route, v.path_detail, v.timing.connect_ms
+            );
             break;
         }
         if measuring {
@@ -169,20 +184,32 @@ fn main() -> Result<(), String> {
         if round == 1 {
             if text_test {
                 let mut reported = false;
-                wait("native text detail restored without new captures", &host, &viewer, |h, v| {
-                    if !h.hardware.is_empty() {
-                        if !reported {
-                            println!("DETAIL host encoder={}", h.hardware);
-                            reported = true;
+                wait(
+                    "native text detail restored without new captures",
+                    &host,
+                    &viewer,
+                    |h, v| {
+                        if !h.hardware.is_empty() {
+                            if !reported {
+                                println!("DETAIL host encoder={}", h.hardware);
+                                reported = true;
+                            }
+                            if cfg!(target_os = "macos") {
+                                let expected = if hw {
+                                    "VideoToolbox (H.264 HW)"
+                                } else {
+                                    "OpenH264"
+                                };
+                                assert!(
+                                    h.hardware.contains(expected),
+                                    "expected {expected} encoder"
+                                );
+                            }
                         }
-                        if cfg!(target_os = "macos") {
-                            let expected = if hw { "VideoToolbox (H.264 HW)" } else { "OpenH264" };
-                            assert!(h.hardware.contains(expected), "expected {expected} encoder");
-                        }
-                    }
-                    assert!(h.phase == Phase::Streaming && v.phase == Phase::Streaming);
-                    reported && detail::refined()
-                });
+                        assert!(h.phase == Phase::Streaming && v.phase == Phase::Streaming);
+                        reported && detail::refined()
+                    },
+                );
             }
             interrupted = Some(Instant::now());
             std::fs::write("cut-turn", b"").unwrap();
@@ -227,9 +254,17 @@ fn main() -> Result<(), String> {
                 });
                 let local = if side == "host" { &host } else { &viewer };
                 local.state::<Controller>().shutdown(false);
-                wait("offline stop honored after re-login", &host, &viewer, |h, v| {
-                    host.finished() && viewer.finished() && h.peers[0].online && v.peers[0].online
-                });
+                wait(
+                    "offline stop honored after re-login",
+                    &host,
+                    &viewer,
+                    |h, v| {
+                        host.finished()
+                            && viewer.finished()
+                            && h.peers[0].online
+                            && v.peers[0].online
+                    },
+                );
                 assert!(interrupted.unwrap().elapsed() < Duration::from_secs(20));
                 assert_eq!(STARTS.load(SeqCst), 1);
                 assert_eq!(PRESENTED.load(SeqCst), 1);
