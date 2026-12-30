@@ -41,9 +41,11 @@ def identities():
 def report(log, handover):
     # Don't forward native logging, errors, identifiers, credentials or invitations.
     stages = (b"registered", b"wrong-code", b"approved-control", b"replay-denied",
-              b"reverse-view", b"paired-redial")
+              b"reverse-view")
     if handover:
-        stages += (b"paired-recovered",)
+        stages += (b"restored", b"paired-redial", b"paired-recovered", b"revoked")
+    else:
+        stages += (b"paired-redial",)
     stages += (b"complete",)
     passed = 0
     for line in log.splitlines():

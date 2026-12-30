@@ -24,6 +24,29 @@ fn device(dir: &Path, seed: [u8; 32], mode: desk::Mode) -> AppHandle {
     app
 }
 
+fn close_device(app: &AppHandle) {
+    desk::configure_desk(app.clone(), desk::Mode::Lan);
+    let controller = app.state::<Controller>();
+    controller.shutdown(true);
+    controller.lobby.reset(false);
+    app.state::<calls::Hub>().clear();
+}
+
+fn reopen(app: AppHandle, dir: &Path, seed: [u8; 32]) -> AppHandle {
+    close_device(&app);
+    drop(app);
+    let app = AppHandle::open_seeded(&dir.join("devices.sqlite"), seed);
+    *app.state::<Controller>().profile.lock().unwrap() = service::Profile::open(dir);
+    let saved = app.snapshot();
+    assert_eq!(saved.peers.len(), 1);
+    assert_eq!(saved.peers[0].access, Access::Ask);
+    assert!(!saved.directory.is_empty() && saved.directory == saved.default_server);
+    desk::reconfigure(&app);
+    restore_directory(app.clone());
+    desk::configure_desk(app.clone(), desk::Mode::Share);
+    app
+}
+
 fn published(s: &Status) -> bool {
     assert!(s.desk_error.is_empty() && s.service_error.is_empty());
     s.desk_connected
@@ -192,6 +215,22 @@ pub fn run(relay: bool, handover: bool) -> Result<(), String> {
     end(&viewer, &host, Role::Host);
     println!("DESK reverse-view");
 
+    let (host, viewer) = if handover {
+        let host = reopen(host, &root.path().join("host"), seeds[0]);
+        let viewer = reopen(viewer, &root.path().join("viewer"), seeds[1]);
+        wait("contacts restored", &host, &viewer, |a, b| {
+            published(a)
+                && published(b)
+                && a.desk_number == h.desk_number
+                && b.desk_number == v.desk_number
+                && a.peers[0].online
+                && b.peers[0].online
+        });
+        println!("DESK restored");
+        (host, viewer)
+    } else {
+        (host, viewer)
+    };
     calls::dial_peer(
         viewer.clone(),
         host.id(),
@@ -221,14 +260,33 @@ pub fn run(relay: bool, handover: bool) -> Result<(), String> {
                 && b.desk_number == v.desk_number
         });
         println!("DESK paired-recovered");
+        // Forgetting a contact must withdraw both direct access and visibility.
+        calls::set_access(host.clone(), viewer.id(), Access::Control)?;
+        assert_eq!(
+            host.state::<Devices>().access(&viewer.id())?,
+            Access::Control
+        );
+        forget_peer(viewer.id(), host.state(), host.state(), host.state())?;
+        wait("pairing revoked", &host, &viewer, |a, b| {
+            a.peers.is_empty() && b.peers.len() == 1 && !b.peers[0].online
+        });
+        assert!(host.state::<Devices>().access(&viewer.id()).is_err());
+        assert!(calls::dial_peer(
+            viewer.clone(),
+            host.id(),
+            Quality::Text,
+            true,
+            true,
+            false,
+            None
+        )
+        .is_err());
+        assert_eq!(STARTS.load(SeqCst), 4);
+        println!("DESK revoked");
     }
 
     for (app, name) in [(&host, "host"), (&viewer, "viewer")] {
-        desk::configure_desk(app.clone(), desk::Mode::Lan);
-        let controller = app.state::<Controller>();
-        controller.shutdown(true);
-        controller.lobby.reset(false);
-        app.state::<calls::Hub>().clear();
+        close_device(app);
         let db = std::fs::read(root.path().join(name).join("devices.sqlite")).unwrap();
         for secret in [
             origin,
