@@ -358,7 +358,7 @@ impl Call {
                         Duration::ZERO
                     };
             }
-            let msg = if let Some(dial) = self.pending_dial.take() {
+            let mut msg = if let Some(dial) = self.pending_dial.take() {
                 dial
             } else {
                 let wake = (Instant::now() + Duration::from_millis(100)).min(end);
@@ -376,12 +376,26 @@ impl Call {
             }
             // A host can fail before it has published any offer. The viewer
             // still owns the next Dial and must never reuse the old invite.
-            if !options.host() && self.recovery.requested(&msg, false) && self.retry_open() {
-                login = None;
-                dialed = false;
-                self.advance()?;
-                dial = Instant::now() + self.recovery.backoff();
-                continue;
+            if !options.host() && self.recovery.requested(&msg, false) {
+                if let Err(limit) = self.advance() {
+                    // The host has moved on. Honor a current reply already
+                    // in flight, but don't wait for a now impossible offer.
+                    msg = self
+                        .rx
+                        .try_iter()
+                        .take(self.rx.len())
+                        .find(|reply| {
+                            reply.call == self.id
+                                && reply.round == self.recovery.round
+                                && matches!(reply.note, Note::Offer(_) | Note::Busy)
+                        })
+                        .ok_or(limit)?;
+                } else {
+                    login = None;
+                    dialed = false;
+                    dial = Instant::now() + self.recovery.backoff();
+                    continue;
+                }
             }
             if msg.round != self.recovery.round {
                 continue;
@@ -405,8 +419,8 @@ impl Call {
     }
 
     pub fn advance(&mut self) -> Result<(), String> {
-        self.offer = None;
         self.recovery.advance(Instant::now())?;
+        self.offer = None;
         Ok(())
     }
 
@@ -642,6 +656,34 @@ mod tests {
         call.presented();
         call.advance().unwrap();
         assert!(call.retry_requested(true, true));
+    }
+
+    #[test]
+    fn exhausted_redial_without_a_queued_offer_reports_the_limit_immediately() {
+        for (attempts, reason) in [(1, "首次连接未成功，请重新连接"), (3, RECOVERY_LIMIT)]
+        {
+            let (inbox, mut call, mut options) = offline_call();
+            if attempts == 3 {
+                call.presented();
+            }
+            for _ in 0..attempts {
+                call.advance().unwrap();
+            }
+            inbox
+                .tx
+                .try_send(Letter {
+                    call: inbox.id.clone(),
+                    round: attempts + 1,
+                    note: Note::Dial,
+                    hints: Hints::default(),
+                })
+                .unwrap();
+            // A further wait would now return a disconnected-inbox error.
+            drop(inbox);
+            let result = call.prepare(&mut options, &Shared::default(), &AtomicBool::new(false));
+            assert_eq!(result.err().as_deref(), Some(reason));
+            assert!(options.invite.is_empty());
+        }
     }
 
     #[test]
