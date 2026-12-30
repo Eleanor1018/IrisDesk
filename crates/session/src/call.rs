@@ -133,26 +133,33 @@ impl Recovery {
         }
     }
 
+    // Consult the same limit before discarding a transport and when actually
+    // advancing. A peer may have replenished its own budget before we have.
+    fn next_round(&self, now: Instant) -> Result<u32, &'static str> {
+        // An ICE failure before either side can ask for permission gets
+        // one fresh offer within the original dial window.
+        if let Some(start) = self.first_dial {
+            if self.attempts != 0 || now >= start + FIRST_DIAL_WINDOW {
+                return Err("首次连接未成功，请重新连接");
+            }
+        } else if self.attempts >= 3 || self.deadline.is_some_and(|end| now >= end) {
+            return Err(RECOVERY_LIMIT);
+        }
+        self.round.checked_add(1).ok_or(RECOVERY_LIMIT)
+    }
+
     fn retry_open(&self, now: Instant) -> bool {
-        self.first_dial
-            .is_none_or(|start| self.attempts == 0 && now < start + FIRST_DIAL_WINDOW)
+        self.next_round(now).is_ok()
     }
 
     fn advance(&mut self, now: Instant) -> Result<(), String> {
-        // An ICE failure before either side can ask for permission gets
-        // one fresh offer within the original dial window.
-        if !self.retry_open(now) {
-            return Err("首次连接未成功，请重新连接".into());
-        }
-        let until = self
-            .first_dial
-            .map_or(now + Duration::from_secs(60), |start| {
-                start + FIRST_DIAL_WINDOW
-            });
-        if self.attempts >= 3 || now >= *self.deadline.get_or_insert(until) {
-            return Err(RECOVERY_LIMIT.into());
-        }
-        self.round = self.round.checked_add(1).ok_or(RECOVERY_LIMIT)?;
+        self.round = self.next_round(now)?;
+        self.deadline.get_or_insert_with(|| {
+            self.first_dial
+                .map_or(now + Duration::from_secs(60), |start| {
+                    start + FIRST_DIAL_WINDOW
+                })
+        });
         self.attempts += 1;
         Ok(())
     }
@@ -369,7 +376,7 @@ impl Call {
             }
             // A host can fail before it has published any offer. The viewer
             // still owns the next Dial and must never reuse the old invite.
-            if !options.host() && self.recovery.requested(&msg, false) {
+            if !options.host() && self.recovery.requested(&msg, false) && self.retry_open() {
                 login = None;
                 dialed = false;
                 self.advance()?;
@@ -438,21 +445,22 @@ impl Call {
     }
 
     pub fn retry_requested(&mut self, can_start: bool, gathering_stalled: bool) -> bool {
-        if !self.retry_open() {
-            return false;
-        }
-        if can_start && gathering_stalled && self.recovery.round == 0 {
-            return true;
-        }
         if !can_start && !self.recovering() {
             return false;
         }
-        // Keep a matching Dial for prepare() instead of waiting for a resend.
+        // A silent TURN socket can stall after a network switch just as on
+        // the first dial. Leave the final attempt its full remaining time.
+        let open = self.retry_open();
+        if open && can_start && gathering_stalled {
+            return true;
+        }
+        // Keep an eligible Dial for prepare(). Drain ineligible hints even on
+        // the last attempt so they cannot restart a newly presented stream.
         self.pending_dial = self
             .rx
             .try_iter()
             .take(16)
-            .find(|msg| msg.call == self.id && self.recovery.requested(msg, can_start));
+            .find(|msg| open && msg.call == self.id && self.recovery.requested(msg, can_start));
         self.pending_dial.is_some()
     }
 }
@@ -620,6 +628,57 @@ mod tests {
     }
 
     #[test]
+    fn stalled_gathering_can_replace_a_recovery_transport_but_not_the_last_one() {
+        let (_inbox, mut call, _) = offline_call();
+        call.presented();
+        for _ in 0..2 {
+            call.advance().unwrap();
+            assert!(!call.retry_requested(false, true));
+            assert!(!call.retry_requested(true, false));
+            assert!(call.retry_requested(true, true));
+        }
+        call.advance().unwrap();
+        assert!(!call.retry_requested(true, true));
+        call.presented();
+        call.advance().unwrap();
+        assert!(call.retry_requested(true, true));
+    }
+
+    #[test]
+    fn a_next_dial_cannot_displace_the_last_eligible_offer() {
+        let (inbox, mut call, mut options) = offline_call();
+        call.presented();
+        for _ in 0..3 {
+            call.advance().unwrap();
+        }
+        let dial = Letter {
+            call: inbox.id.clone(),
+            round: 4,
+            note: Note::Dial,
+            hints: Hints::default(),
+        };
+        inbox.tx.try_send(dial.clone()).unwrap();
+        inbox
+            .tx
+            .try_send(Letter {
+                round: 3,
+                note: Note::Offer("current".into()),
+                ..dial.clone()
+            })
+            .unwrap();
+        call.prepare(&mut options, &Shared::default(), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(options.invite, "current");
+        assert!(!call.retry_open());
+        inbox.tx.try_send(dial.clone()).unwrap();
+        assert!(!call.retry_requested(true, false));
+        call.presented();
+        assert!(!call.retry_requested(true, false));
+        inbox.tx.try_send(dial).unwrap();
+        assert!(call.retry_requested(true, false));
+    }
+
+    #[test]
     fn recovery_budget_resets_only_after_presentation_without_reusing_rounds() {
         let start = Instant::now();
         let mut recovery = Recovery::default();
@@ -632,6 +691,8 @@ mod tests {
         let later = start + Duration::from_secs(120);
         recovery.advance(later).unwrap();
         assert_eq!(recovery.round, 4);
+        assert!(recovery.retry_open(later + Duration::from_secs(59)));
+        assert!(!recovery.retry_open(later + Duration::from_secs(60)));
         assert!(recovery.advance(later + Duration::from_secs(60)).is_err());
     }
 
