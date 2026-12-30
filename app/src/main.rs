@@ -413,6 +413,18 @@ fn restore_directory(handle: tauri::AppHandle) {
 }
 
 fn main() {
+    // Check the compiled defaults before opening a window or a user profile.
+    // The build environment is only an expectation, never a runtime override.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--verify-desktop-build")) {
+        let gateway = std::env::var_os("IRISDESK_DESK_ORIGIN").unwrap_or_default();
+        if gateway != desk::origin().unwrap_or_default()
+            || args.next().as_deref() != Some(std::ffi::OsStr::new(env!("CARGO_PKG_VERSION")))
+        {
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut context = tauri::generate_context!();
     let tray_smoke = cfg!(debug_assertions) && std::env::args_os().any(|v| v == "--tray-smoke");
     let smoke = tray_smoke
