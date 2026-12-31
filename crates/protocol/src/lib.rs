@@ -129,7 +129,8 @@ pub enum Message {
 }
 
 const MAX_PACKET: usize = 32 * 1024;
-const MAX_JSON: usize = MAX_PACKET - 8 - 32; // sequence and authentication tag
+const TAG_BYTES: usize = 32;
+const MAX_JSON: usize = MAX_PACKET - 8 - TAG_BYTES;
 
 impl Message {
     pub const CLIPBOARD_LIMIT: usize = 16 * 1024;
@@ -360,7 +361,8 @@ impl Wire {
             if changed {
                 let packet = &mut pending.bytes;
                 packet[..8].copy_from_slice(&seq.to_be_bytes());
-                let (body, tag) = packet.split_at_mut(packet.len() - 32);
+                let body_len = packet.len() - TAG_BYTES;
+                let (body, tag) = packet.split_at_mut(body_len);
                 tag.copy_from_slice(
                     &self
                         .mac(self.host, Lane::Control, body)
@@ -406,7 +408,7 @@ impl Wire {
         if !(41..=MAX_PACKET).contains(&packet.len()) {
             return Err(INVALID.into());
         }
-        let (body, tag) = packet.split_at(packet.len() - 32);
+        let (body, tag) = packet.split_at(packet.len() - TAG_BYTES);
         self.mac(!self.host, lane, body)
             .verify_slice(tag)
             .map_err(|_| INVALID)?;
