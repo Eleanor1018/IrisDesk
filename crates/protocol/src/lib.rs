@@ -494,6 +494,30 @@ mod tests {
     }
 
     #[test]
+    fn inbound_tiles_require_matching_capability_direction_and_lane() {
+        let (mut host, mut viewer) = negotiate_detail(true, true, true, true, true);
+        // Both test handshakes use the same key. Only one allowed text tiles.
+        let (mut legacy_host, mut legacy) = negotiate(true, true, true);
+        let mut packet = Vec::new();
+        host.enqueue(tiles()).unwrap();
+        host.flush(|bytes, lane| {
+            assert_eq!(lane, Lane::File);
+            packet.extend_from_slice(bytes);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(legacy.read(&packet, Lane::File).is_err());
+        assert!(host.read(&packet, Lane::File).is_err());
+        assert!(viewer.read(&packet, Lane::Control).is_err());
+        assert!(viewer.read(&packet, Lane::Motion).is_err());
+        assert_eq!(viewer.read(&packet, Lane::File).unwrap(), Some(tiles()));
+        assert_eq!(viewer.read(&packet, Lane::File).unwrap(), None);
+        // Rejection did not consume the first ordinary file sequence.
+        legacy_host.enqueue(data()).unwrap();
+        deliver(&mut legacy_host, &mut legacy, Lane::File);
+    }
+
+    #[test]
     fn stale_tiles_never_block_a_file_or_leave_a_sequence_gap() {
         let (mut host, mut viewer) = negotiate_detail(true, true, true, true, true);
         for blocked in [Lane::File, Lane::Control] {
