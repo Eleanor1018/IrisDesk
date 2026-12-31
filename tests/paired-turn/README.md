@@ -2,6 +2,8 @@
 
 本机运行两个临时客户端、IrisDesk 在线目录、CrossDesk 信令和 Pion TURN/TCP。默认测试从已配对状态开始，两个身份预先互存到独立的内存数据库。会话建立并完成首帧确认后，夹具关闭本次测试已经建立的中继 TCP 连接，保留监听端口与信令，等待双方自行恢复。全程使用真实 MiniRTC，不改动心跳、超时或重连状态。
 
+`--require-tiles` 只用于健康回环的文字测试。它要求主控端在没有新解码帧的轮次实际呈现精修画面。只达到原分辨率或高对比度不能通过。
+
 可加 `--ipv6-wss` 让两端通过 `[::1]` 建立信令及目录连接，证书同时包含两种回环地址。例如 `python3 tests/paired-turn/verify.py --ipv6-wss --slow-turn --handover drop` 可检查断线后能否重新登录和出画。测试中继仍使用 IPv4，公网 IPv6 媒体需要另行验收。
 
 ## 准备
@@ -130,6 +132,7 @@ python3 tests/paired-turn/verify.py --first-share --slow-turn
 python3 tests/paired-turn/verify.py --static-text
 python3 tests/paired-turn/verify.py --static-text 2560x1600
 python3 tests/paired-turn/verify.py --static-text 2940x1912
+python3 tests/paired-turn/verify.py --static-text 2940x1912 --require-tiles
 python3 tests/paired-turn/verify.py --static-text --software-host
 ```
 
