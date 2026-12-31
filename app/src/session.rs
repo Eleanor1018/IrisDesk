@@ -742,7 +742,14 @@ impl Session<'_> {
             }
             Message::Shortcut(screen, id) if host && self.control && self.live_tools.is_some() => {
                 if self.can_inject(screen) && self.switching.is_none() {
-                    self.shortcut(id)?;
+                    if let Err(error) = self.shortcut(id) {
+                        // A failed chord need not stop viewing. Only continue
+                        // after confirming release and the live desktop. Keep
+                        // platform diagnostics on the host.
+                        self.pause_input()?;
+                        self.capture.as_ref().ok_or(UNEXPECTED)?.check()?;
+                        self.tools.as_mut().ok_or(UNEXPECTED)?.warn(error);
+                    }
                 }
             }
             msg @ (Message::File(_)
