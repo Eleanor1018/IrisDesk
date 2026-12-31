@@ -179,6 +179,7 @@ struct Capture {
     current.cbSize = sizeof(current);
     const RECT &rect = current.rcMonitor;
     return factory->IsCurrent() && GetMonitorInfoW(monitor, &current) &&
+        bool(current.dwFlags & MONITORINFOF_PRIMARY) == bool(selected.primary) &&
         rect.left == selected.x && rect.top == selected.y &&
         rect.right - rect.left == selected.width && rect.bottom - rect.top == selected.height;
   }

@@ -194,6 +194,7 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
         const auto id = static_cast<CGDirectDisplayID>(selected.id);
         IrisDisplay now{};
         return describe_display(id, now) && now.id == selected.id &&
+               now.primary == selected.primary &&
                now.x == selected.x && now.y == selected.y &&
                now.width == selected.width && now.height == selected.height &&
                now.pixel_width == selected.pixel_width && now.pixel_height == selected.pixel_height &&
@@ -202,6 +203,13 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
 
     void fail_session() {
         status.store(-1, std::memory_order_release);
+    }
+
+    void stop_for_layout() {
+        // Permission/lock failures are sticky, including a user stop racing
+        // a mode set or a late sample callback.
+        int healthy = 0;
+        status.compare_exchange_strong(healthy, IRIS_CAPTURE_LAYOUT_CHANGED);
     }
 
     bool copy_nv12_from_pixel_buffer(CVPixelBufferRef pb) {
@@ -300,7 +308,10 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             return;
         }
         if (frame_status == SCFrameStatusSuspended || frame_status == SCFrameStatusStopped) {
-            fail_session();
+            if (is_session_locked_or_off_console() || check_display_unchanged())
+                fail_session();
+            else
+                stop_for_layout();
             return;
         }
         if (frame_status != SCFrameStatusComplete) {
@@ -314,8 +325,12 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             }
         }
 
-        if (!check_display_unchanged() || is_session_locked_or_off_console()) {
+        if (is_session_locked_or_off_console()) {
             fail_session();
+            return;
+        }
+        if (!check_display_unchanged()) {
+            stop_for_layout();
             return;
         }
 
@@ -392,10 +407,13 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
     (void)stream;
-    (void)error;
     std::lock_guard<std::mutex> lock(_mu);
     if (_capture != nullptr && !_capture->stopping.load(std::memory_order_acquire)) {
-        _capture->fail_session();
+        if (error.code == SCStreamErrorUserStopped || error.code == SCStreamErrorUserDeclined ||
+            iris_capture_mac::is_session_locked_or_off_console() || _capture->check_display_unchanged())
+            _capture->fail_session();
+        else
+            _capture->stop_for_layout();
     }
 }
 
@@ -683,8 +701,7 @@ int iris_capture_status(void* handle) {
             }
             // SCStream can stop before its next sample on a mode change.
             if (!ctx->check_display_unchanged()) {
-                ctx->fail_session();
-                return IRIS_CAPTURE_LAYOUT_CHANGED;
+                ctx->stop_for_layout();
             }
             return ctx->status.load(std::memory_order_acquire);
         }

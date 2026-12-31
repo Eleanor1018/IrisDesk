@@ -287,7 +287,8 @@ class X11 final : public Capture {
       IrisDisplay current[32];
       const int count = monitors(layout, deadline, current, 32);
       if (std::none_of(current, current + count, [this](const IrisDisplay &d) {
-            return d.id == selected_.id && d.x == selected_.x && d.y == selected_.y &&
+            return d.id == selected_.id && d.primary == selected_.primary &&
+                   d.x == selected_.x && d.y == selected_.y &&
                    d.width == selected_.width && d.height == selected_.height;
           }))
         return count > 0 ? layout_changed() : false;
