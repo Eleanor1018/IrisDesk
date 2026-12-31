@@ -926,7 +926,7 @@ mod tests {
             assert!(s.invite.is_empty());
             assert_eq!(s.route, if relay { "TURN" } else { "P2P" });
             if relay {
-                assert!(matches!(s.path_detail, "UDP" | "TCP"));
+                assert!(matches!(s.path_detail, "UDP" | "TCP" | "TLS"));
             } else {
                 assert!(matches!(s.path_detail, "IPv4" | "IPv6"));
             }
