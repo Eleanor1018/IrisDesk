@@ -250,10 +250,15 @@ pub mod native {
     }
     pub static HOLD_SECOND_CAPTURE: AtomicBool = AtomicBool::new(false);
     pub static SECOND: AtomicBool = AtomicBool::new(false);
+    pub static THIRD_ATTACHED: AtomicBool = AtomicBool::new(false);
+    pub static MODE_CHANGED: AtomicBool = AtomicBool::new(false);
+    pub static REBOUND: AtomicBool = AtomicBool::new(false);
+    pub static RESIZED: AtomicBool = AtomicBool::new(false);
     pub struct Capture(Instant, Cell<Option<u64>>, u64);
     impl Capture {
         pub fn displays() -> Vec<Display> {
-            vec![
+            let resized = MODE_CHANGED.load(SeqCst);
+            let mut list = vec![
                 Display {
                     id: 1,
                     width: 960,
@@ -261,17 +266,45 @@ pub mod native {
                     primary: true,
                 },
                 Display {
-                    id: 2,
+                    id: if resized { 22 } else { 2 },
+                    width: if resized { 960 } else { 640 },
+                    height: if resized { 640 } else { 480 },
+                    primary: false,
+                },
+            ];
+            if THIRD_ATTACHED.load(SeqCst) {
+                list.push(Display {
+                    id: 3,
                     width: 640,
                     height: 480,
                     primary: false,
-                },
-            ]
+                });
+            }
+            list
         }
         pub fn display_id(&self) -> u64 {
             self.2
         }
+        pub fn layout_changed(&self) -> Result<bool, String> {
+            Ok(self.2 == 2 && MODE_CHANGED.load(SeqCst))
+        }
+        pub fn output_id(&self) -> u64 {
+            if self.2 == 22 {
+                2
+            } else {
+                self.2
+            }
+        }
+        pub fn reopen(_: bool, output: u64) -> Result<Self, String> {
+            assert_eq!(output, 2, "must not reopen the primary");
+            assert!(MODE_CHANGED.load(SeqCst));
+            assert_eq!(CAPTURES.fetch_add(1, SeqCst), 0);
+            Ok(Self(Instant::now(), Cell::new(None), 22))
+        }
         pub fn configure_input(&self, _: &mut Input) -> Result<(), String> {
+            if self.2 == 22 {
+                REBOUND.store(true, SeqCst);
+            }
             Ok(())
         }
         pub fn start_on(_: bool, portal: Option<bool>, id: u64) -> Result<Self, String> {
@@ -314,7 +347,7 @@ pub mod native {
             Default::default()
         }
         pub fn take(&self) -> Option<CapturedFrame> {
-            if self.2 == 2 && HOLD_SECOND_CAPTURE.load(SeqCst) {
+            if self.2 != 1 && HOLD_SECOND_CAPTURE.load(SeqCst) {
                 return None;
             }
             if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
@@ -329,7 +362,12 @@ pub mod native {
             if self.1.replace(Some(tick)) == Some(tick) {
                 return None;
             }
-            let (w, h) = if self.2 == 1 { (960, 540) } else { (640, 480) };
+            let (w, h) = match self.2 {
+                1 => (960, 540),
+                2 => (640, 480),
+                22 => (960, 640),
+                _ => panic!("unexpected display capture"),
+            };
             let mut pixels = vec![128u8; w * h * 3 / 2];
             pixels[..w * h].fill(218);
             let x = (tick as usize * 9) % (w - 192);
@@ -400,6 +438,9 @@ pub mod native {
             }
             if frame.width * 3 == frame.height * 4 {
                 SECOND.store(true, SeqCst);
+            }
+            if frame.width * 2 == frame.height * 3 {
+                RESIZED.store(true, SeqCst);
             }
             if !self.shown.replace(true) {
                 if PRESENTED.load(SeqCst) == 1 && STARTS.load(SeqCst) == 1 {

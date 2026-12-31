@@ -14,6 +14,7 @@
 #include "capture_frame.hpp"
 #include "capture_timing.hpp"
 #include "cursor.hpp"
+#include "display_identity.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -60,17 +61,41 @@ bool interactive_desktop() {
   return unlocked;
 }
 
+// HMONITOR and \\.\DISPLAYn can be recycled when the primary display changes.
+// Only a unique active monitor interface is eligible for automatic recovery.
+uint64_t output_id(HMONITOR monitor, const wchar_t *device) {
+  uint64_t result = 0;
+  for (DWORD index = 0;; ++index) {
+    DISPLAY_DEVICEW entry{};
+    entry.cb = sizeof(entry);
+    if (!EnumDisplayDevicesW(device, index, &entry, EDD_GET_DEVICE_INTERFACE_NAME))
+      break;
+    if (!(entry.StateFlags & DISPLAY_DEVICE_ACTIVE))
+      continue;
+    if (result || !entry.DeviceID[0]) {
+      result = 0;
+      break;
+    }
+    iris::display::Identity panel;
+    panel.append(entry.DeviceID, std::wcslen(entry.DeviceID) * sizeof(wchar_t));
+    result = panel.id() | 1;
+  }
+  // Virtual/mirrored outputs without a unique path can still be explicitly
+  // selected. Mark their ephemeral identity as ineligible for reopening.
+  return result ? result : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(monitor)) << 1;
+}
+
 bool describe_display(HMONITOR monitor, IrisDisplay &display) {
-  MONITORINFO info{};
+  MONITORINFOEXW info{};
   info.cbSize = sizeof(info);
-  if (!monitor || !GetMonitorInfoW(monitor, &info))
+  if (!monitor || !GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO *>(&info)))
     return false;
   const RECT &rect = info.rcMonitor;
   const int width = rect.right - rect.left;
   const int height = rect.bottom - rect.top;
   if (width < 2 || height < 2)
     return false;
-  display = {reinterpret_cast<uintptr_t>(monitor), static_cast<int>(rect.left),
+  display = {output_id(monitor, info.szDevice), static_cast<int>(rect.left),
              static_cast<int>(rect.top), width, height, width, height,
              (info.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0};
   return true;
@@ -154,12 +179,18 @@ struct Capture {
   std::atomic<int> status{0};
   std::thread worker;
 
+  bool same_layout() const {
+    MONITORINFO current{};
+    current.cbSize = sizeof(current);
+    const RECT &rect = current.rcMonitor;
+    return factory->IsCurrent() && GetMonitorInfoW(monitor, &current) &&
+        bool(current.dwFlags & MONITORINFOF_PRIMARY) == bool(selected.primary) &&
+        rect.left == selected.x && rect.top == selected.y &&
+        rect.right - rect.left == selected.width && rect.bottom - rect.top == selected.height;
+  }
+
   bool still_authorized() const {
-    IrisDisplay current{};
-    return factory->IsCurrent() && describe_display(monitor, current) &&
-        current.x == selected.x && current.y == selected.y &&
-        current.width == selected.width && current.height == selected.height &&
-        interactive_desktop();
+    return same_layout() && interactive_desktop();
   }
 
   bool start_device(IDXGIAdapter1 *adapter, IDXGIOutput *output) {
@@ -183,10 +214,8 @@ struct Capture {
   }
 
   bool open(uint64_t requested) {
-    monitor = requested ? reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(requested))
-                        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    if (!describe_display(monitor, selected) || (requested && selected.id != requested) ||
-        !interactive_desktop() ||
+    const auto primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (!interactive_desktop() ||
         FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
       return false;
     for (UINT i = 0;; ++i) {
@@ -202,8 +231,11 @@ struct Capture {
           return false;
         DXGI_OUTPUT_DESC desc{};
         if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop &&
-            desc.Monitor == monitor)
-          return start_device(adapter.Get(), output.Get());
+            (requested || desc.Monitor == primary) && describe_display(desc.Monitor, selected) &&
+            (!requested || selected.id == requested)) {
+          monitor = desc.Monitor;
+          return start_device(adapter.Get(), output.Get()) && still_authorized();
+        }
       }
     }
   }
@@ -342,7 +374,11 @@ static void *start_capture(int fps, iris::capture::Output output,
       } catch (...) {
         // Fail the session, including allocation failures during readback.
       }
-      self->status.store(-1);
+      // ACCESS_LOST alone may be UAC or a desktop switch. Require independent
+      // evidence of a layout change and an unlocked interactive desktop.
+      const bool changed = (self->selected.id & 1) && !self->same_layout() &&
+                           interactive_desktop();
+      self->status.store(changed ? IRIS_CAPTURE_LAYOUT_CHANGED : -1);
     });
     return capture.release();
   } catch (...) {

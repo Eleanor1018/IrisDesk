@@ -119,7 +119,7 @@ fn shortcuts_are_target_scoped_and_checked_again_after_dequeue() {
     assert!(bus.snapshot().unwrap().shortcuts.is_empty());
     viewer.shortcut_screen(Some(45));
     assert!(bus.snapshot().unwrap().shortcuts.is_empty());
-    let queued = viewer.messages().try_recv().unwrap();
+    let queued = viewer.next_command().unwrap();
     assert!(viewer.command(queued, 44).is_err());
     drop(viewer);
     let mut legacy = viewer_tools(bus.clone());
@@ -152,13 +152,13 @@ fn shortcuts_wait_for_presentation_and_cannot_cross_screen_generations() {
         .shortcut(Shortcut::SwitchApp)
         .is_err());
     viewer.shortcut_screen(Some(8));
-    let old = viewer.messages().try_recv().unwrap();
+    let old = viewer.next_command().unwrap();
     assert!(viewer.command(old, 8).is_err());
     bus.endpoint(&token)
         .unwrap()
         .shortcut(Shortcut::SwitchApp)
         .unwrap();
-    let fresh = viewer.messages().try_recv().unwrap();
+    let fresh = viewer.next_command().unwrap();
     assert_eq!(
         viewer.command(fresh, 8).unwrap(),
         Some(Message::Shortcut(8, Shortcut::SwitchApp))

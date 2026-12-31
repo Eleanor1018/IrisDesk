@@ -33,6 +33,8 @@
 #include <mutex>
 #include <utility>
 
+#include "capture.h"
+#include "display_identity.hpp"
 #include "capture_pixel_buffer.hpp"
 #include "capture_timing.hpp"
 
@@ -66,7 +68,12 @@ bool describe_display(CGDirectDisplayID display_id, IrisDisplay& result) {
         return false;
     }
     // Quartz input uses logical display bounds, independently of Retina scaling.
-    result = {display_id, static_cast<int>(bounds.origin.x), static_cast<int>(bounds.origin.y),
+    iris::display::Identity panel;
+    panel.add(CGDisplayVendorNumber(display_id));
+    panel.add(CGDisplayModelNumber(display_id));
+    panel.add(CGDisplaySerialNumber(display_id));
+    const uint64_t output = (panel.id() << 32) | display_id;
+    result = {output, static_cast<int>(bounds.origin.x), static_cast<int>(bounds.origin.y),
               static_cast<int>(bounds.size.width), static_cast<int>(bounds.size.height),
               static_cast<int>(pw), static_cast<int>(ph), CGDisplayIsMain(display_id) ? 1 : 0};
     return true;
@@ -136,7 +143,8 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
     bool check_display_unchanged() const {
         const auto id = static_cast<CGDirectDisplayID>(selected.id);
         IrisDisplay now{};
-        return describe_display(id, now) &&
+        return describe_display(id, now) && now.id == selected.id &&
+               now.primary == selected.primary &&
                now.x == selected.x && now.y == selected.y &&
                now.width == selected.width && now.height == selected.height &&
                now.pixel_width == selected.pixel_width && now.pixel_height == selected.pixel_height &&
@@ -145,6 +153,13 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
 
     void fail_session() {
         status.store(-1, std::memory_order_release);
+    }
+
+    void stop_for_layout() {
+        // Permission/lock failures are sticky, including a user stop racing
+        // a mode set or a late sample callback.
+        int healthy = 0;
+        status.compare_exchange_strong(healthy, IRIS_CAPTURE_LAYOUT_CHANGED);
     }
 
     void publish(CVPixelBufferRef pb, SteadyClock::time_point now) {
@@ -192,7 +207,10 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             return;
         }
         if (frame_status == SCFrameStatusSuspended || frame_status == SCFrameStatusStopped) {
-            fail_session();
+            if (is_session_locked_or_off_console() || check_display_unchanged())
+                fail_session();
+            else
+                stop_for_layout();
             return;
         }
         if (frame_status != SCFrameStatusComplete) {
@@ -206,8 +224,12 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             }
         }
 
-        if (!check_display_unchanged() || is_session_locked_or_off_console()) {
+        if (is_session_locked_or_off_console()) {
             fail_session();
+            return;
+        }
+        if (!check_display_unchanged()) {
+            stop_for_layout();
             return;
         }
 
@@ -272,10 +294,13 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
     (void)stream;
-    (void)error;
     std::lock_guard<std::mutex> lock(_mu);
     if (_capture != nullptr && !_capture->stopping.load(std::memory_order_acquire)) {
-        _capture->fail_session();
+        if (error.code == SCStreamErrorUserStopped || error.code == SCStreamErrorUserDeclined ||
+            iris_capture_mac::is_session_locked_or_off_console() || _capture->check_display_unchanged())
+            _capture->fail_session();
+        else
+            _capture->stop_for_layout();
     }
 }
 
@@ -305,7 +330,7 @@ void* iris_capture_start(int fps, iris::capture::PackedSample frame, void* user)
 
 static void* start_capture(int fps, iris::capture::Output output,
                            uint64_t requested, IrisDisplay* selected) {
-    if (fps <= 0 || (!output.packed && !output.native) || !selected || requested > UINT32_MAX) {
+    if (fps <= 0 || (!output.packed && !output.native) || !selected) {
         return nullptr;
     }
 
@@ -313,7 +338,7 @@ static void* start_capture(int fps, iris::capture::Output output,
         @autoreleasepool {
             // Preflight Screen Recording permission; explicitly request only on start.
             if (!CGPreflightScreenCaptureAccess()) {
-                if (!CGRequestScreenCaptureAccess() || !CGPreflightScreenCaptureAccess()) {
+                if (requested || !CGRequestScreenCaptureAccess() || !CGPreflightScreenCaptureAccess()) {
                     return nullptr;
                 }
             }
@@ -324,7 +349,8 @@ static void* start_capture(int fps, iris::capture::Output output,
 
             const auto display_id = requested ? static_cast<CGDirectDisplayID>(requested)
                                                : CGMainDisplayID();
-            if (!iris_capture_mac::describe_display(display_id, *selected)) {
+            if (!iris_capture_mac::describe_display(display_id, *selected) ||
+                (requested && requested != selected->id)) {
                 return nullptr;
             }
             const size_t phys_w = selected->pixel_width;
@@ -574,16 +600,16 @@ int iris_capture_status(void* handle) {
     if (@available(macOS 14.0, *)) {
         @autoreleasepool {
             auto* ctx = static_cast<iris_capture_mac::MacCapture*>(handle);
-            if (ctx->status.load(std::memory_order_acquire) != 0) {
-                return -1;
-            }
             if (!CGPreflightScreenCaptureAccess() ||
-                iris_capture_mac::is_session_locked_or_off_console() ||
-                !ctx->check_display_unchanged()) {
+                iris_capture_mac::is_session_locked_or_off_console()) {
                 ctx->fail_session();
                 return -1;
             }
-            return 0;
+            // SCStream can stop before its next sample on a mode change.
+            if (!ctx->check_display_unchanged()) {
+                ctx->stop_for_layout();
+            }
+            return ctx->status.load(std::memory_order_acquire);
         }
     }
 

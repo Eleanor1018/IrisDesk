@@ -50,6 +50,7 @@ struct Session<'a> {
     tools: Option<Tools>,
     holding_video: bool,
     switching: Option<(Capture, u8, Instant)>,
+    reopening: Option<(u64, Instant)>,
     first_frame: Option<CapturedFrame>,
     awaiting_screen: Option<Instant>,
     remote_end: Option<EndReason>,
@@ -137,6 +138,7 @@ pub fn run(
         tools: None,
         holding_video: false,
         switching: None,
+        reopening: None,
         first_frame: None,
         awaiting_screen: None,
         remote_end: None,
@@ -397,11 +399,9 @@ impl Session<'_> {
                     self.network_lost = self.step == Step::Granted;
                     return Err("未按时确认或收到首帧，已断开".into());
                 }
-                if let Some(c) = &self.capture {
-                    if now >= check_at {
-                        c.check()?;
-                        check_at = now + Duration::from_millis(200)
-                    }
+                if now >= check_at {
+                    self.check_capture(now)?;
+                    check_at = now + Duration::from_millis(200)
                 }
                 // Never execute stale input after liveness expires.
                 if !health.alive(self.step, now, self.call.as_deref()) {
@@ -925,6 +925,7 @@ impl Session<'_> {
         self.control
             && self.step == Step::Active
             && self.awaiting_screen.is_none()
+            && self.reopening.is_none()
             && !self.revoked.contains(Permission::Control)
     }
 
@@ -978,7 +979,7 @@ impl Session<'_> {
         }
         // A switch owns the first image through presentation. A pending
         // dialog request alone must not discard that image or block retries.
-        if self.switching.is_some() || self.awaiting_screen.is_some() {
+        if self.switching.is_some() || self.awaiting_screen.is_some() || self.reopening.is_some() {
             return Err("正在切换屏幕，请稍后重试".into());
         }
         self.pause_input()?;
@@ -999,6 +1000,40 @@ impl Session<'_> {
         }
         self.input.as_mut().ok_or(UNEXPECTED)?.pause()
     }
+    fn check_capture(&mut self, now: Instant) -> Result<(), String> {
+        let Some(capture) = &self.capture else {
+            return Ok(());
+        };
+        if !capture.layout_changed()? {
+            return Ok(());
+        }
+        // Older clients cannot acknowledge an input coordinate change. Portal
+        // ownership is never transferable to a new capture or desktop.
+        let output = capture.output_id();
+        if self.portal || output == 0 || !self.tools_enabled || self.tools.is_none() || self.awaiting_screen.is_some() {
+            return Err("显示器布局已变化，请重新连接并选择屏幕".into());
+        }
+        self.pause_input()?;
+        self.reopening = Some((output, now));
+        self.switching = None;
+        self.refresh = None;
+        self.detail_source = Default::default();
+        self.decoded = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.repeats = Default::default();
+        }
+        self.first_frame = None;
+        self.capture = None; // DXGI requires releasing the old duplication first.
+        let revoke = self
+            .tools
+            .as_mut()
+            .ok_or(UNEXPECTED)?
+            .suspend_displays(self.screen);
+        self.transport.send(revoke)?;
+        Ok(())
+    }
+
     fn tick_tools(
         &mut self,
         now: Instant,
@@ -1013,7 +1048,13 @@ impl Session<'_> {
             return Err("切换屏幕后未收到画面确认".into());
         }
         let mut tools = self.tools.take().ok_or(UNEXPECTED)?;
-        while let Ok(cmd) = tools.messages().try_recv() {
+        if let Some(capture) = &self.capture {
+            if let Some(layout) = tools.poll_displays(capture, self.screen) {
+                self.switching = None;
+                self.transport.send(layout)?;
+            }
+        }
+        while let Some(cmd) = tools.next_command() {
             if matches!(cmd, Command::Shortcut(..)) && !self.input_ready() {
                 tools.warn("当前无法发送快捷键".into());
                 continue;
@@ -1022,7 +1063,7 @@ impl Session<'_> {
                 let _ = ack.try_send(self.prepare_dialog());
                 continue;
             }
-            if matches!(cmd, Command::AllowSwitch(false)) {
+            if matches!(cmd, Command::AllowSwitch(false)) && self.reopening.is_none() {
                 self.switching = None;
             }
             match tools.command(cmd, self.screen) {
@@ -1031,7 +1072,24 @@ impl Session<'_> {
                 Err(e) => tools.warn(e),
             }
         }
-        if self.awaiting_screen.is_none()
+        if let Some((output, since)) = self.reopening {
+            // Let a mode set coalesce without sleeping through stop, health
+            // or authorization checks. Never fall back to the new primary.
+            if since.elapsed() > Duration::from_secs(10) {
+                return Err("无法恢复原显示器，已停止共享".into());
+            }
+            if self.switching.is_none()
+                && since.elapsed() >= Duration::from_millis(250)
+                && !self.bus.paused()
+                && !self.holding_video
+                && !stop.load(Ordering::Acquire)
+            {
+                let next = Capture::reopen(self.options.text(), output)?;
+                let index = tools.restored_display(&next)?;
+                self.switching = Some((next, index, Instant::now()));
+                started_capture = true;
+            }
+        } else if self.awaiting_screen.is_none()
             && self.switching.is_none()
             && !self.holding_video
             && !self.bus.paused()
@@ -1054,8 +1112,12 @@ impl Session<'_> {
         // has a frame. A failed picker must never fall back to another screen.
         if let Some((next, index, since)) = self.switching.take() {
             if since.elapsed() > Duration::from_secs(8) || next.check().is_err() {
+                if self.reopening.is_some() {
+                    return Err("无法恢复原显示器，已停止共享".into());
+                }
                 tools.warn("无法采集所选屏幕，仍在共享原屏幕".into());
             } else if let Some(frame) = next.take() {
+                self.reopening = None;
                 if let Some(input) = &mut self.input {
                     next.configure_input(input)?;
                 }
@@ -1095,6 +1157,7 @@ impl Session<'_> {
         if self.bus.paused()
             || self.holding_video
             || self.switching.is_some()
+            || self.reopening.is_some()
             || self.awaiting_screen.is_some()
             || !self.transport.wire.file_ready()
             || self.tools.as_ref().is_some_and(Tools::transferring)

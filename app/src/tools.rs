@@ -53,7 +53,7 @@ impl Snapshot {
 #[derive(Clone)]
 pub struct Endpoint {
     pub state: Snapshot,
-    tx: Sender<Command>,
+    tx: Sender<(String, Command)>,
     revoked: Arc<Revocations>,
 }
 
@@ -107,7 +107,9 @@ impl Endpoint {
                 return Err(WRONG.into());
             }
         }
-        self.tx.try_send(cmd).map_err(|_| STALE.into())
+        self.tx
+            .try_send((self.state.token.clone(), cmd))
+            .map_err(|_| STALE.into())
     }
 }
 
@@ -191,9 +193,58 @@ impl Bus {
     }
 }
 
+type Displays = Vec<(u64, Monitor)>;
+
+fn displays() -> Displays {
+    Capture::displays()
+        .into_iter()
+        .map(|d| {
+            (
+                d.id,
+                Monitor {
+                    width: d.width,
+                    height: d.height,
+                    primary: d.primary,
+                },
+            )
+        })
+        .collect()
+}
+
+// Enumerating RandR/logind or Windows device paths can block. The worker
+// owns no capture, screen pixels, inputs or session handles. Dropping the
+// sender wakes it on shutdown, including while a static screen stays idle.
+struct DisplayWatch {
+    updates: Receiver<Displays>,
+    _stop: Sender<()>,
+}
+
+impl DisplayWatch {
+    fn start() -> Option<Self> {
+        let (tx, updates) = bounded(1);
+        let (stop, stopped) = bounded(0);
+        std::thread::Builder::new()
+            .name("iris-displays".into())
+            .spawn(move || {
+                while let Err(crossbeam_channel::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(Duration::from_secs(1))
+                {
+                    if tx.is_empty() && tx.try_send(displays()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            updates,
+            _stop: stop,
+        })
+    }
+}
+
 pub struct Tools {
     bus: Bus,
-    rx: Receiver<Command>,
+    rx: Receiver<(String, Command)>,
     state: Snapshot,
     shortcut_profile: Option<DesktopProfile>,
     files: Files,
@@ -202,6 +253,7 @@ pub struct Tools {
     player: Option<audio::Player>,
     ids: Vec<u64>,
     switch: Option<u8>,
+    watch: Option<DisplayWatch>,
     publish_at: Instant,
     next_file: Instant,
     notify_after: Instant,
@@ -250,18 +302,13 @@ impl Tools {
             }
         }
         let mut ids = Vec::new();
+        let mut watch = None;
         if let Some(source) = capture.filter(|c| !state.permissions_only && c.display_id() != 0) {
-            let list = Capture::displays();
-            if let Some(pos) = list.iter().position(|d| d.id == source.display_id()) {
+            watch = DisplayWatch::start();
+            let list = displays();
+            if let Some(pos) = list.iter().position(|d| d.0 == source.display_id()) {
                 state.selected = pos as u8;
-                for d in list {
-                    ids.push(d.id);
-                    state.displays.push(Monitor {
-                        width: d.width,
-                        height: d.height,
-                        primary: d.primary,
-                    });
-                }
+                (ids, state.displays) = list.into_iter().unzip();
             }
         }
         *bus.current.lock().unwrap() = Some(Endpoint {
@@ -280,6 +327,7 @@ impl Tools {
             player: None,
             ids,
             switch: None,
+            watch,
             publish_at: Instant::now(),
             next_file: Instant::now(),
             notify_after: Instant::now(),
@@ -360,8 +408,64 @@ impl Tools {
         Some((index, *self.ids.get(index as usize)?))
     }
 
-    pub fn messages(&self) -> &Receiver<Command> {
-        &self.rx
+    pub fn next_command(&self) -> Option<Command> {
+        // An OS confirmation for "screen 2" can finish after the list was
+        // renumbered. Keep non-display commands and revocations deliverable.
+        self.rx.try_iter().find_map(|(token, cmd)| {
+            (token == self.state.token
+                || !matches!(cmd, Command::Display(_) | Command::AllowSwitch(true)))
+            .then_some(cmd)
+        })
+    }
+
+    fn replace_displays(&mut self, list: Displays, selected: u8) {
+        self.switch = None;
+        self.state.allow_switch = false;
+        self.state.selected = selected;
+        (self.ids, self.state.displays) = list.into_iter().unzip();
+        let mut slot = self.bus.current.lock().unwrap();
+        if let Some(ep) = slot.as_mut().filter(|e| e.state.token == self.state.token) {
+            self.state.token = format!("{:032x}", rand::random::<u128>());
+            ep.state = self.state.clone();
+        }
+    }
+
+    pub fn suspend_displays(&mut self, screen: u64) -> Message {
+        self.watch = None;
+        self.replace_displays(Vec::new(), 0);
+        self.layout(screen)
+    }
+
+    pub fn restored_display(&mut self, capture: &Capture) -> Result<u8, String> {
+        let list = displays();
+        let index = list
+            .iter()
+            .position(|d| d.0 == capture.display_id())
+            .ok_or("原显示器已移除，已停止共享")? as u8;
+        self.watch = DisplayWatch::start();
+        self.replace_displays(list, index);
+        Ok(index)
+    }
+
+    pub fn poll_displays(&mut self, capture: &Capture, screen: u64) -> Option<Message> {
+        let list = self.watch.as_ref()?.updates.try_recv().ok()?;
+        self.reconcile_displays(list, capture.display_id(), screen)
+    }
+
+    fn reconcile_displays(&mut self, list: Displays, active: u64, screen: u64) -> Option<Message> {
+        if self
+            .ids
+            .iter()
+            .copied()
+            .eq(list.iter().map(|entry| entry.0))
+        {
+            return None;
+        }
+        // Never treat a stale scan or a missing active display as a request
+        // to switch. Native capture checks the selected output independently.
+        let index = list.iter().position(|entry| entry.0 == active)?;
+        self.replace_displays(list, index as u8);
+        Some(self.layout(screen))
     }
 
     pub fn command(&mut self, cmd: Command, screen: u64) -> Result<Option<Message>, String> {
@@ -437,6 +541,9 @@ impl Tools {
                     })
                 {
                     return Err(WRONG.into());
+                }
+                if displays.is_empty() && !self.state.displays.is_empty() {
+                    self.replace_displays(Vec::new(), 0);
                 }
                 self.state.allow_switch = displays.len() > 1;
                 self.state.displays = displays;
@@ -551,6 +658,75 @@ mod tests {
     mod permissions;
 
     #[test]
+    fn renumbering_invalidates_switches_without_losing_revocations_or_leaking_new_displays() {
+        let mut host = Tools::open(Bus::default(), None);
+        host.state.host = true;
+        let panel = |id| {
+            (
+                id,
+                Monitor {
+                    width: 1920,
+                    height: 1080,
+                    primary: id == 1,
+                },
+            )
+        };
+        host.replace_displays(vec![panel(1), panel(2)], 1);
+        let old = host.bus.endpoint(&host.state.token).unwrap();
+        let mut viewer = Tools::open(Bus::default(), None);
+        let grant = host
+            .command(Command::AllowSwitch(true), 47)
+            .unwrap()
+            .unwrap();
+        viewer.receive(grant, 47).unwrap();
+        host.receive(Message::Switch(47, 0), 47).unwrap();
+        assert_eq!(host.switch, Some(0));
+        assert!(host
+            .reconcile_displays(vec![panel(1), panel(2)], 2, 47)
+            .is_none());
+        let changed = host
+            .reconcile_displays(vec![panel(2), panel(3)], 2, 47)
+            .unwrap();
+        assert_eq!(host.state.selected, 0);
+        assert_eq!(host.ids, [2, 3]);
+        assert!(host.take_switch().is_none());
+        assert!(!host.state.allow_switch);
+        assert!(host.bus.endpoint(&old.state.token).is_err());
+        viewer.receive(changed, 47).unwrap();
+        assert!(viewer.state.displays.is_empty());
+        host.receive(Message::Switch(47, 1), 47).unwrap();
+        assert!(host.take_switch().is_none());
+        old.send(Command::AllowSwitch(true)).unwrap();
+        old.send(Command::Display(1)).unwrap();
+        old.send(Command::AllowSwitch(false)).unwrap();
+        assert!(matches!(
+            host.next_command(),
+            Some(Command::AllowSwitch(false))
+        ));
+        assert!(host.next_command().is_none());
+    }
+
+    #[test]
+    fn unavailable_screen_suspends_selection_without_a_primary_fallback() {
+        let mut host = Tools::open(Bus::default(), None);
+        host.state.host = true;
+        let monitor = Monitor {
+            width: 1280,
+            height: 720,
+            primary: true,
+        };
+        host.replace_displays(vec![(10, monitor.clone())], 0);
+        assert!(host
+            .reconcile_displays(vec![(11, monitor)], 10, 20)
+            .is_none());
+        assert_eq!(host.ids, [10]);
+        assert!(matches!(host.suspend_displays(20),
+            Message::Layout { screen: 20, displays, .. } if displays.is_empty()));
+        assert!(host.command(Command::Display(0), 20).is_err());
+        assert!(host.command(Command::AllowSwitch(true), 20).is_err());
+    }
+
+    #[test]
     fn revoking_switch_access_clears_viewer_layout_and_pending_switches() {
         let mut host = Tools::open(Bus::default(), None, host_access(false), Arc::default());
         host.ids = vec![100, 200];
@@ -593,9 +769,9 @@ mod tests {
         let bus = Bus::default();
         let tools = viewer_tools(bus.clone());
         let ep = bus.endpoint(&tools.state.token).unwrap();
-        let rx = tools.messages().clone();
+        let rx = tools.rx.clone();
         let reply = std::thread::spawn(move || {
-            let Command::Pause(ack) = rx.recv().unwrap() else {
+            let (_, Command::Pause(ack)) = rx.recv().unwrap() else {
                 panic!("expected pause")
             };
             ack.send(Err("release failed".into())).unwrap();

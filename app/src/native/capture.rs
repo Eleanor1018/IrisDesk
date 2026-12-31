@@ -61,6 +61,14 @@ struct NativeDisplay {
 }
 
 impl NativeDisplay {
+    fn replacement(output: u64, displays: &[Self]) -> Result<u64, String> {
+        let mut matches = displays.iter().filter(|d| d.id == output);
+        match (matches.next(), matches.next()) {
+            (Some(display), None) if display.usable() => Ok(display.key()),
+            _ => Err("无法确认原显示器，已停止共享，请重新选择屏幕".into()),
+        }
+    }
+
     // A platform can recycle a monitor handle after a topology change.
     // Bind each local choice to its original desktop and pixel geometry.
     // This process-local lookup key is never an authorization credential.
@@ -195,6 +203,17 @@ impl Capture {
         self.selected.key()
     }
 
+    // Unlike the layout-specific display_id, this tag follows only the
+    // original output across coordinate / pixel changes. Never expose it.
+    pub fn output_id(&self) -> u64 {
+        self.selected.id
+    }
+
+    pub fn reopen(text: bool, output: u64) -> Result<Self, String> {
+        let key = NativeDisplay::replacement(output, &NativeDisplay::enumerate())?;
+        Self::start_on(text, None, key)
+    }
+
     pub fn configure_input(&self, input: &mut iris_input::Input) -> Result<(), String> {
         self.check()?;
         let d = self.selected;
@@ -300,14 +319,22 @@ impl Capture {
         })
     }
 
-    pub fn check(&self) -> Result<(), String> {
-        if unsafe { iris_capture_status(self.handle.as_ptr()) } != 0 {
-            return Err(match self.portal_control {
+    pub fn layout_changed(&self) -> Result<bool, String> {
+        match unsafe { iris_capture_status(self.handle.as_ptr()) } {
+            0 => Ok(false),
+            1 if self.portal_control.is_none() => Ok(true),
+            _ => Err(match self.portal_control {
                 Some(true) => "系统未授予或已停止屏幕与键鼠共享",
                 Some(false) => "已取消共享或系统已停止屏幕采集",
                 None => "桌面或权限已变化，共享已停止",
             }
-            .into());
+            .into()),
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.layout_changed()? {
+            return Err("显示器布局已变化，请重新选择屏幕".into());
         }
         Ok(())
     }
@@ -403,6 +430,41 @@ mod tests {
         let moved = NativeDisplay { x: 0, ..retina };
         assert_ne!(retina.key(), moved.key());
         assert_eq!(NativeDisplay::default().key(), 0);
+    }
+
+    #[test]
+    fn recovery_requires_the_original_unique_output_even_if_the_primary_looks_identical() {
+        use super::NativeDisplay;
+        let original = NativeDisplay {
+            id: 31,
+            width: 1440,
+            height: 900,
+            pixel_width: 2880,
+            pixel_height: 1800,
+            ..Default::default()
+        };
+        let primary = NativeDisplay {
+            id: 57,
+            primary: 1,
+            ..original
+        };
+        let resized = NativeDisplay {
+            x: -1440,
+            pixel_width: 1440,
+            pixel_height: 900,
+            ..original
+        };
+        let replacement = |list: &[NativeDisplay]| NativeDisplay::replacement(original.id, list);
+        assert_ne!(original.key(), resized.key());
+        assert_eq!(replacement(&[primary, resized]).unwrap(), resized.key());
+        assert!(replacement(&[primary]).is_err());
+        assert!(replacement(&[original, resized]).is_err());
+        assert!(replacement(&[NativeDisplay {
+            width: 0,
+            ..original
+        }])
+        .is_err());
+        assert!(NativeDisplay::replacement(0, &[NativeDisplay::default()]).is_err());
     }
 
     #[test]
