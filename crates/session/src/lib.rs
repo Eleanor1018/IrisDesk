@@ -4,7 +4,7 @@
 
 pub mod call;
 
-use iris_protocol::Message;
+use iris_protocol::{DesktopProfile, Message};
 use std::time::{Duration, Instant};
 
 pub const HEARTBEAT: Duration = Duration::from_secs(1);
@@ -48,6 +48,7 @@ pub struct Grant {
     pub clipboard: bool,
     pub report_size: bool,
     pub desktop_tools: bool,
+    pub live_tools: Option<DesktopProfile>,
 }
 
 const UNEXPECTED: &str = "会话消息与当前授权状态不符";
@@ -67,11 +68,13 @@ impl Step {
         if let Message::Request {
             report_end,
             desktop_tools,
+            live_tools,
             ..
         } = &mut msg
         {
             *report_end = true;
             *desktop_tools = tools;
+            *live_tools = tools;
         }
         *self = Self::Requested;
         Ok((check, msg))
@@ -91,6 +94,7 @@ impl Step {
             screen,
             report_size,
             desktop_tools,
+            live_tools,
             ..
         } = msg
         else {
@@ -99,6 +103,8 @@ impl Step {
         if *self != Self::Requested
             || (clipboard && !requested_clipboard)
             || (desktop_tools && !tools)
+            || (live_tools.is_some() && !desktop_tools)
+            || (!control && live_tools.is_some_and(|p| p != DesktopProfile::RevokeOnly))
         {
             return Err(UNEXPECTED.into());
         }
@@ -112,6 +118,7 @@ impl Step {
             clipboard,
             report_size,
             desktop_tools,
+            live_tools,
         })
     }
 }

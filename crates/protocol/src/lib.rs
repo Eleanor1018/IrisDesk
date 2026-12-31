@@ -23,6 +23,36 @@ pub enum Action {
     Text(String),
 }
 
+/// Active sessions can remove an existing grant, never replace it.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Permission {
+    Control,
+    Clipboard,
+}
+
+/// A closed set of actions. The host maps these to its own native key codes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Shortcut {
+    SwitchApp,
+    ShowDesktop,
+    TaskView,
+    TaskManager,
+    Search,
+    MissionControl,
+    AppWindows,
+}
+
+/// Only disclosed after the viewer opts in. A clipboard-only grant does
+/// not need to identify the host's keyboard platform.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopProfile {
+    RevokeOnly,
+    Mac,
+    Windows,
+    Linux,
+}
+
 /// Never relay OS error strings, device paths or clipboard contents.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
 pub enum EndReason {
@@ -51,6 +81,8 @@ pub enum Message {
         #[serde(default)]
         desktop_tools: bool,
         #[serde(default)]
+        live_tools: bool,
+        #[serde(default)]
         file_stream: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce: Option<[u8; 32]>,
@@ -67,6 +99,8 @@ pub enum Message {
         // Negotiated per transport. Older/mobile peers never see new messages.
         #[serde(default)]
         desktop_tools: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_tools: Option<DesktopProfile>,
         #[serde(default)]
         file_stream: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +109,8 @@ pub enum Message {
     Presented(u64),
     Decoded(u64, i32, i32),
     Input(u64, Action),
+    Shortcut(u64, Shortcut),
+    Revoke(Permission),
     Clipboard(String),
     File(Transfer),
     // Opus frames travel on the lossy lane in the opposite direction to mouse
@@ -116,6 +152,7 @@ impl Message {
             report_end: false,
             nonce: None,
             desktop_tools: false,
+            live_tools: false,
             file_stream: false,
             proof: None,
         }
@@ -135,6 +172,7 @@ impl Message {
             screen,
             report_size: true,
             desktop_tools: false,
+            live_tools: None,
             file_stream: false,
             proof: None,
         }
@@ -191,6 +229,11 @@ impl FileStream {
     }
 }
 
+struct Pending {
+    permission: Option<Permission>,
+    bytes: Vec<u8>,
+}
+
 pub struct Wire {
     files: FileStream,
     identity: identity::Identity,
@@ -198,7 +241,7 @@ pub struct Wire {
     key: [u8; 32],
     tx: [u64; 3],
     rx: [u64; 3],
-    reliable: VecDeque<Vec<u8>>,
+    reliable: VecDeque<Pending>,
     motion: Option<Vec<u8>>,
 }
 
@@ -286,9 +329,49 @@ impl Wire {
             ) {
                 self.motion = None
             }
-            self.reliable.push_back(packet);
+            let permission = match message {
+                Message::Input(..) | Message::Shortcut(..) => Some(Permission::Control),
+                Message::Clipboard(_) => Some(Permission::Clipboard),
+                _ => None,
+            };
+            self.reliable.push_back(Pending {
+                permission,
+                bytes: packet,
+            });
         }
         Ok(())
+    }
+
+    /// WouldBlock accepted no bytes. Drop only the revoked traffic and
+    /// resequence the unsent tail, preserving file, audio and display state.
+    pub fn discard(&mut self, permission: Permission) {
+        if permission == Permission::Control && !self.host {
+            self.motion = None;
+        }
+        let mut queue = std::mem::take(&mut self.reliable);
+        let mut seq = self.tx[0] - queue.len() as u64;
+        let mut changed = false;
+        queue.retain_mut(|pending| {
+            if pending.permission == Some(permission) {
+                changed = true;
+                return false;
+            }
+            seq += 1;
+            if changed {
+                let packet = &mut pending.bytes;
+                packet[..8].copy_from_slice(&seq.to_be_bytes());
+                let (body, tag) = packet.split_at_mut(packet.len() - 32);
+                tag.copy_from_slice(
+                    &self
+                        .mac(self.host, Lane::Control, body)
+                        .finalize()
+                        .into_bytes(),
+                );
+            }
+            true
+        });
+        self.tx[0] = seq;
+        self.reliable = queue;
     }
     pub fn cancel(&mut self) {
         // WouldBlock accepts no bytes, so unsent sequence numbers can be reclaimed.
@@ -304,7 +387,7 @@ impl Wire {
         mut send: impl FnMut(&[u8], Lane) -> Result<bool, String>,
     ) -> Result<(), String> {
         while let Some(msg) = self.reliable.front() {
-            if !send(msg, Lane::Control)? {
+            if !send(&msg.bytes, Lane::Control)? {
                 return Ok(());
             }
             self.reliable.pop_front();
@@ -505,6 +588,7 @@ mod tests {
             grant,
             Message::Grant {
                 desktop_tools: false,
+                live_tools: None,
                 ..
             }
         ));
@@ -512,9 +596,113 @@ mod tests {
             Message::request(true, true, 0),
             Message::Request {
                 desktop_tools: false,
+                live_tools: false,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn live_tools_are_reliable_and_verbs_are_closed() {
+        let mut viewer = Wire::new(false, [4; 32]);
+        let mut host = Wire::new(true, [4; 32]);
+        viewer
+            .enqueue(Message::Shortcut(13, Shortcut::TaskManager))
+            .unwrap();
+        viewer
+            .flush(|bytes, lane| {
+                assert_eq!(lane, Lane::Control);
+                assert_eq!(
+                    host.read(bytes, lane)?,
+                    Some(Message::Shortcut(13, Shortcut::TaskManager))
+                );
+                Ok(true)
+            })
+            .unwrap();
+        assert!(serde_json::from_str::<Message>(r#"{"Shortcut":[13,"ctrlAltDel"]}"#).is_err());
+        assert!(serde_json::from_str::<Message>(r#"{"Revoke":{"Control":true}}"#).is_err());
+    }
+
+    #[test]
+    fn revocation_discards_only_blocked_traffic_with_no_reliable_gap() {
+        for revoke in [Permission::Control, Permission::Clipboard] {
+            let mut viewer = Wire::new(false, [4; 32]);
+            let mut host = Wire::new(true, [4; 32]);
+            viewer.enqueue(Message::Alive).unwrap();
+            viewer
+                .flush(|bytes, lane| {
+                    host.read(bytes, lane)?;
+                    Ok(true)
+                })
+                .unwrap();
+            viewer.enqueue(Message::Presented(13)).unwrap();
+            viewer
+                .enqueue(Message::Input(13, Action::Key(4, true)))
+                .unwrap();
+            viewer
+                .enqueue(Message::Clipboard("private".into()))
+                .unwrap();
+            viewer
+                .enqueue(Message::Shortcut(13, Shortcut::Search))
+                .unwrap();
+            viewer.enqueue(Message::Switch(13, 1)).unwrap();
+            viewer
+                .enqueue(Message::Input(13, Action::Move(1, 2)))
+                .unwrap();
+            viewer.flush(|_, _| Ok(false)).unwrap();
+            viewer.discard(revoke);
+            viewer.discard(revoke);
+            viewer.enqueue(Message::Alive).unwrap();
+            let mut messages = vec![];
+            viewer
+                .flush(|packet, lane| {
+                    messages.push(host.read(packet, lane)?.unwrap());
+                    Ok(true)
+                })
+                .unwrap();
+            let expected = match revoke {
+                Permission::Control => vec![
+                    Message::Presented(13),
+                    Message::Clipboard("private".into()),
+                    Message::Switch(13, 1),
+                    Message::Alive,
+                ],
+                Permission::Clipboard => vec![
+                    Message::Presented(13),
+                    Message::Input(13, Action::Key(4, true)),
+                    Message::Shortcut(13, Shortcut::Search),
+                    Message::Switch(13, 1),
+                    Message::Alive,
+                    Message::Input(13, Action::Move(1, 2)),
+                ],
+            };
+            assert_eq!(messages, expected);
+        }
+    }
+
+    #[test]
+    fn host_discards_pending_copies_without_disrupting_audio() {
+        let mut host = Wire::new(true, [9; 32]);
+        let mut viewer = Wire::new(false, [9; 32]);
+        host.enqueue(Message::Clipboard("private".into())).unwrap();
+        host.enqueue(Message::Audio(1, "audio".into())).unwrap();
+        host.discard(Permission::Clipboard);
+        host.discard(Permission::Control);
+        host.enqueue(Message::Revoke(Permission::Clipboard))
+            .unwrap();
+        let mut messages = vec![];
+        host.flush(|bytes, lane| {
+            messages.push(viewer.read(bytes, lane)?.unwrap());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            messages,
+            [
+                Message::Revoke(Permission::Clipboard),
+                Message::Audio(1, "audio".into())
+            ]
+        );
     }
 
     #[test]
@@ -544,7 +732,7 @@ mod tests {
         let mut a = Wire::new(true, [2; 32]);
         let mut b = Wire::new(false, [2; 32]);
         a.enqueue(Message::Alive).unwrap();
-        let mut p = a.reliable[0].clone();
+        let mut p = a.reliable[0].bytes.clone();
         assert!(a.read(&p, Lane::Control).is_err());
         assert!(b.read(&p, Lane::Motion).is_err());
         assert!(Wire::new(false, [3; 32]).read(&p, Lane::Control).is_err());

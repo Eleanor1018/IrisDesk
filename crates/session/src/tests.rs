@@ -73,6 +73,38 @@ fn viewer_rejects_escalation_identity_change_and_replayed_grant() {
 }
 
 #[test]
+fn shortcut_profiles_require_desktop_tools_and_a_control_grant() {
+    let grant = |tools, control, profile| {
+        let mut msg = Message::grant(control, true, 99);
+        if let Message::Grant {
+            desktop_tools,
+            live_tools,
+            ..
+        } = &mut msg
+        {
+            *desktop_tools = tools;
+            *live_tools = profile;
+        }
+        msg
+    };
+    for offered in [true, false] {
+        let mut step = Step::Connecting;
+        let (_, request) = step.request(true, true, offered).unwrap();
+        assert!(matches!(request, Message::Request { live_tools, .. } if live_tools == offered));
+        for (tools, control) in [(false, true), (true, false)] {
+            let invalid = grant(tools, control, Some(DesktopProfile::Mac));
+            assert!(step.grant(invalid, "", "", true, offered).is_err());
+        }
+        let profile = offered.then_some(DesktopProfile::RevokeOnly);
+        let valid = grant(offered, false, profile);
+        assert_eq!(
+            step.grant(valid, "", "", true, offered).unwrap().live_tools,
+            profile
+        );
+    }
+}
+
+#[test]
 fn heartbeats_wait_for_handshake_and_do_not_extend_receive_deadline() {
     let now = Instant::now();
     let mut clock = Health::new(now);
