@@ -6,6 +6,11 @@
 #include <new>
 #include <string_view>
 
+#if defined(IRIS_DESKTOP) && (defined(__APPLE__) || defined(_WIN32))
+#include "capture.h"
+#include "native_video_frame.h"
+#endif
+
 namespace {
 struct Peer {
   void *user;
@@ -196,6 +201,34 @@ int iris_frame(Peer *p, const char *id, size_t n, const char *bytes,
   f.height = h;
   return MiniRtcSendVideoFrameToPeer(p->rtc, &f, "desktop", id, n);
 }
+#if defined(IRIS_DESKTOP) && (defined(__APPLE__) || defined(_WIN32))
+void *iris_frame_retain(const void *descriptor, int width, int height) {
+  const auto *frame = minirtc::GetNativeVideoFrame(
+      static_cast<const MiniRtcNativeVideoFrame *>(descriptor));
+  if (!frame || width <= 0 || height <= 0 ||
+      frame->width != static_cast<unsigned>(width) ||
+      frame->height != static_cast<unsigned>(height))
+    return nullptr;
+  return new (std::nothrow) minirtc::NativeVideoFrameRef(frame);
+}
+void iris_frame_release(void *handle) {
+  delete static_cast<minirtc::NativeVideoFrameRef *>(handle);
+}
+int iris_native_frame(Peer *p, const char *id, size_t n, const void *handle) {
+  const auto *ref = static_cast<const minirtc::NativeVideoFrameRef *>(handle);
+  if (!ref || !ref->Get())
+    return -1;
+  MiniRtcVideoFrame f{};
+  f.native_frame = ref->Get();
+  f.width = f.native_frame->width;
+  f.height = f.native_frame->height;
+  if (!minirtc::GetNv12FrameSize(f.width, f.height, &f.size))
+    return -1;
+  // The queue takes its own reference. Leave the timestamp unset so retries
+  // of the same surface get a fresh presentation timestamp each time.
+  return MiniRtcSendVideoFrameToPeer(p->rtc, &f, "desktop", id, n);
+}
+#endif
 int iris_send(Peer *p, const char *id, size_t n, const char *msg, size_t size,
               int lane) {
   if (lane == 1)

@@ -13,7 +13,7 @@
  *   - Frame callbacks execute on an internal capture thread strictly during
  *     the handle lifetime; iris_capture_stop synchronously stops and drains
  *     in-flight callbacks before returning.
- *   - Each callback delivers a tightly packed, contiguous, module-owned NV12
+ *   - The packed callbacks deliver a tightly packed, contiguous, module-owned NV12
  *     buffer in BT.601 video range (Y plane: width * height bytes, immediately
  *     followed by interleaved UV plane: width * (height / 2) bytes), valid for
  *     the duration of the callback.
@@ -64,6 +64,17 @@ IRIS_CAPTURE_API void* iris_capture_start_on(
     int fps,
     void (*frame)(void* user, const unsigned char* nv12, int width, int height),
     void* user, uint64_t display, IrisDisplay* selected);
+
+#if defined(__APPLE__) || defined(_WIN32)
+/* Borrowed descriptor, not a pixel address. Retain during the callback to
+ * obtain an independent, immutable handle for use after capture stops.
+ * iris_frame_release must be called exactly once per successful retain. */
+typedef void (*IrisNativeSample)(void* user, const void* descriptor, int width, int height);
+IRIS_CAPTURE_API void* iris_capture_start_native_on(
+    int fps, IrisNativeSample frame, void* user, uint64_t display, IrisDisplay* selected);
+void* iris_frame_retain(const void* descriptor, int width, int height);
+void iris_frame_release(void* handle);
+#endif
 
 IRIS_CAPTURE_API void* iris_capture_start(
     int fps,
