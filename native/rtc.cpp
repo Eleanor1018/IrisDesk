@@ -227,6 +227,19 @@ void *iris_frame_retain(const void *descriptor, int width, int height) {
 void iris_frame_release(void *handle) {
   delete static_cast<minirtc::NativeVideoFrameRef *>(handle);
 }
+int iris_frame_copy_nv12(const void *handle, unsigned char *dst, size_t size,
+                         int width, int height) {
+  const auto *ref = static_cast<const minirtc::NativeVideoFrameRef *>(handle);
+  const auto *frame = ref ? ref->Get() : nullptr;
+  size_t required = 0;
+  if (!frame || !dst || width <= 0 || height <= 0 ||
+      frame->width != static_cast<unsigned>(width) ||
+      frame->height != static_cast<unsigned>(height) ||
+      !minirtc::GetNv12FrameSize(frame->width, frame->height, &required) ||
+      size != required)
+    return -1;
+  return frame->copy_to_nv12(frame->owner, dst, size);
+}
 int iris_native_frame(Peer *p, const char *id, size_t n, const void *handle) {
   const auto *ref = static_cast<const minirtc::NativeVideoFrameRef *>(handle);
   if (!ref || !ref->Get())

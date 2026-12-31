@@ -1,15 +1,18 @@
 // Offline macOS check. After preparing MiniRTC, run from .native/minirtc:
-// xmake build iris_test_capture && xmake run iris_test_capture
+// xmake build -j 1 iris_test_capture && xmake run iris_test_capture
 // No peer, display, permission request, socket or viewer is created.
 #include "capture_pixel_buffer.hpp"
+#include "capture_timing.hpp"
 #include "openh264_decoder.h"
 #include "openh264_encoder.h"
 #include "video_toolbox_encoder.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <vector>
 
 namespace {
 using namespace minirtc;
@@ -46,6 +49,25 @@ CVPixelBufferRef surface(bool shared) {
   return pb;
 }
 
+void packed_callback() {
+  auto pb = surface(true);
+  int count = 0;
+  iris::capture::Output out{[](void *user, const unsigned char *nv12, int x, int y) {
+    CHECK(x == w && y == h && nv12[w * h - 1] == 72 && nv12[w * h] == 128);
+    ++*static_cast<int *>(user);
+  }, nullptr, &count};
+  iris::capture::Timing timing;
+  CHECK(timing.snapshot().samples == 0);
+  for (int i = 0; i < 2; ++i) {
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(iris::capture::deliver(out, pb, w, h));
+    timing.record(start);
+  }
+  auto stats = timing.snapshot();
+  CHECK(count == 2 && stats.samples == 2 && stats.total_us >= stats.max_us);
+  CVPixelBufferRelease(pb);
+}
+
 RawFrame captured(bool shared) {
   auto pb = surface(shared);
   void *held = nullptr;
@@ -62,12 +84,16 @@ RawFrame captured(bool shared) {
   if (shared) {
     CHECK(frame->type == MiniRtcNativeVideoFrameCVPixelBuffer);
     CHECK(frame->payload.cv_pixel_buffer == pb);
-    // Neither encoding nor VT scaling may materialize the source.
   } else {
     CHECK(frame->type == MiniRtcNativeVideoFrameCpuNv12);
     auto other = output.acquire(w, h);
     CHECK(other && other->YPlane() != frame->payload.cpu_nv12.y_plane);
   }
+  std::vector<uint8_t> snapshot(w * h * 3 / 2);
+  CHECK(iris_frame_copy_nv12(held, snapshot.data(), snapshot.size() - 1, w, h) != 0);
+  CHECK(iris_frame_copy_nv12(held, snapshot.data(), snapshot.size(), h, w) != 0);
+  CHECK(iris_frame_copy_nv12(held, snapshot.data(), snapshot.size(), w, h) == 0);
+  CHECK(snapshot[w * h - 1] == 72 && snapshot.back() == 128);
   RawFrame queued(*frame);
   iris_frame_release(held);
   return queued;
@@ -104,6 +130,7 @@ void roundtrip(MediaCodec &encoder, RawFrame input, const std::shared_ptr<System
 
 int main() {
   auto clock = std::make_shared<SystemClock>();
+  packed_callback();
   auto source = captured(true);
   CHECK(!source.Buffer());
   auto fallback = captured(false);
@@ -123,6 +150,7 @@ int main() {
   config.relay_path = true; // Select the hardware-required VT session locally.
   VideoToolboxEncoder vt(clock);
   CHECK(vt.Init(config) == 0);
+  // Neither encoding nor VT scaling may materialize the source.
   auto descriptor = *source.NativeFrame();
   descriptor.copy_to_nv12 = [](void *, uint8_t *, size_t) -> int { std::abort(); };
   RawFrame native(descriptor);

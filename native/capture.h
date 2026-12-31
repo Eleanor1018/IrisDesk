@@ -1,6 +1,7 @@
 #ifndef IRIS_DESK_CAPTURE_H
 #define IRIS_DESK_CAPTURE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -74,6 +75,10 @@ IRIS_CAPTURE_API void* iris_capture_start_native_on(
     int fps, IrisNativeSample frame, void* user, uint64_t display, IrisDisplay* selected);
 void* iris_frame_retain(const void* descriptor, int width, int height);
 void iris_frame_release(void* handle);
+/* Optional snapshot of one retained frame. On success all size bytes were
+ * written as packed NV12. Callers must discard the destination on error. */
+int iris_frame_copy_nv12(const void* handle, unsigned char* dst, size_t size,
+                         int width, int height);
 #endif
 
 IRIS_CAPTURE_API void* iris_capture_start(
