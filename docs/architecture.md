@@ -70,6 +70,24 @@ flowchart TD
 - [中继首帧补丁](../native/relay-startup.patch)允许 H.264 在没有拥塞、起始预算至少 800 kbps 时，对像素数不超过 960 × 540 的画面先尝试一次原尺寸编码。仍按往返时延限制首帧字节数，超预算时回退。
 - 可选设备签名绑定邀请密钥、主控端本次随机数、角色和授权消息。主控端选择设备后必须匹配完整公钥，界面的短 ID 只作辨认。Wayland 共享端只在本机明确确认本次控制后使用 RemoteDesktop 和 ScreenCast 联合会话。观看模式只使用 ScreenCast。两个模式都禁用剪贴板。输入随采集销毁，不能跨会话复用。详见 [Wayland 授权流程](wayland.md)。
 
+## 桌面视频缓冲与计时
+
+共享端在采集回调内保留最新一帧。发送队列和静止刷新分别持有引用，替换、超时或撤销时释放。重发时使用新的发送时间戳。Rust 只在会话线程决定是否发送，指针不会进入 IPC。
+
+- macOS 使用 MiniRTC 的 `DescribePixelBuffer` 传递 ScreenCaptureKit 的 NV12 IOSurface。布局和颜色符合要求时，VideoToolbox 可直接编码，按需通过 `VTPixelTransferSession` 缩放。软件编码或原生缩放失败时，MiniRTC 才按行读取 NV12。非 IOSurface、全范围或 BT.709 缓冲先转换为 BT.601 视频范围。尺寸或平面无效时停止共享。
+- Windows 仍经 DXGI 暂存纹理读回 BGRA、旋转和合成指针。libyuv 直接写入 MiniRTC 的 NV12 池，Rust 保留引用。编码器不接受该描述符或需要 CPU 缩放时，仍会复制像素。Linux 采集和各平台的解码、SDL 纹理上传保留原有 CPU 缓冲。
+- 桌面本地状态的 `videoTiming` 按阶段报告累计 `samples`、`totalUs` 和 `maxUs`。用相邻两次快照的总微秒增量除以样本增量得到区间平均值。没有新增样本时跳过。重连重新计数，切换采集器后 `capture` 单独重新计数。
+
+| 阶段 | 单调时钟测量范围 |
+| --- | --- |
+| `capture` | 处理采集帧到回调返回，包括必要的读回或转换，排除等待新画面和限帧休眠 |
+| `prepare` | 编码前的按需复制和缩放 |
+| `encode` | 调用编码器至第一份有效输出，含异步硬件处理 |
+| `decode` | 调用解码器至接受解码结果 |
+| `present` | 成功的 `iris_view_present` 调用，不含主线程排队或显示器扫描 |
+
+[编解码统计补丁](../native/video-timing.patch)随本地媒体统计返回计数。只统计产生输出的编码输入。`pixelBufferFrames` 表示编码器收到 CVPixelBuffer 的次数，`scaledPixelBufferFrames` 是其中原生缩放的次数。`materializedFrames` 表示编码前将原生描述符转成 CPU 缓冲的次数。各阶段可能跳帧或补帧，样本无需一一对应。计时只覆盖本端处理，不能相加推算网络或端到端延迟。
+
 ## 桌面会话工具
 
 双方在 Request 和 Grant 中协商 desktop_tools。旧版或移动端缺少此字段时保持原协议。通过首帧确认后才创建工具通道，重连时销毁。界面只提交当前会话标识和操作，不能提供文件路径。需要本机确认时先暂停远程输入并核实按键释放，系统选择框关闭前阻止新的共享。
