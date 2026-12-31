@@ -91,17 +91,25 @@ impl Tile {
     }
 }
 
+// Previous source pixels are never cached. An unchanged tile saves a
+// stroke scan, but it may still need repair on a new lossy decode.
+#[derive(Clone, Copy)]
+struct Signature {
+    crc: u32,
+    strokes: usize,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     grid: Option<Grid>,
-    hashes: Vec<u32>,
+    tiles: Vec<Signature>,
 }
 
 pub(super) struct Scan {
     frame: Frame,
     grid: Grid,
-    hashes: Vec<u32>,
-    best: Vec<(Reverse<usize>, usize)>,
+    signatures: Vec<Signature>,
+    best: Vec<(bool, Reverse<usize>, usize)>,
     scratch: Vec<u8>,
 }
 
@@ -111,7 +119,7 @@ impl Scan {
         Some(Self {
             frame,
             grid,
-            hashes: Vec::with_capacity(grid.count()),
+            signatures: Vec::with_capacity(grid.count()),
             best: Vec::with_capacity(MAX_TILES + 1),
             scratch: Vec::with_capacity(SIDE * SIDE * 3 / 2),
         })
@@ -120,20 +128,23 @@ impl Scan {
     // Commit the new grid only after the entire scan. Aborting on a fresh
     // capture must not leave a mix of signatures from two different screens.
     pub fn advance(&mut self, history: &mut History) -> bool {
-        let end = self.grid.count().min(self.hashes.len() + SLICE);
-        for index in self.hashes.len()..end {
+        let end = self.grid.count().min(self.signatures.len() + SLICE);
+        for index in self.signatures.len()..end {
             let tile = self.grid.tile(index).unwrap();
             self.scratch.clear();
             tile.pack(&self.frame, &mut self.scratch);
             // Change hint only. Pixel messages are authenticated by Wire.
-            let hash = crc32fast::hash(&self.scratch);
-            self.hashes.push(hash);
-            if history.grid == Some(self.grid) && history.hashes[index] == hash {
-                continue;
-            }
-            let score = tile.strokes(&self.scratch);
-            if score > 0 {
-                let key = (Reverse(score), index);
+            let crc = crc32fast::hash(&self.scratch);
+            let previous = history
+                .tiles
+                .get(index)
+                .filter(|old| history.grid == Some(self.grid) && old.crc == crc);
+            let strokes = previous.map_or_else(|| tile.strokes(&self.scratch), |old| old.strokes);
+            self.signatures.push(Signature { crc, strokes });
+            if strokes > 0 {
+                // A new H.264 frame replaces every displayed pixel. Prioritize
+                // edits, then use spare capacity to restore unchanged text.
+                let key = (previous.is_some(), Reverse(strokes), index);
                 let pos = self.best.partition_point(|item| *item < key);
                 if pos < MAX_TILES {
                     self.best.insert(pos, key);
@@ -145,14 +156,14 @@ impl Scan {
             return false;
         }
         history.grid = Some(self.grid);
-        history.hashes = std::mem::take(&mut self.hashes);
+        history.tiles = std::mem::take(&mut self.signatures);
         true
     }
 
     pub fn encode(&self, limit: usize) -> Option<Vec<u8>> {
         let mut raw = Vec::with_capacity(MAX_RAW);
         let mut ends = Vec::new();
-        for &(_, index) in &self.best {
+        for &(_, _, index) in &self.best {
             raw.extend_from_slice(&(index as u16).to_be_bytes());
             self.grid.tile(index)?.pack(&self.frame, &mut raw);
             ends.push(raw.len());
