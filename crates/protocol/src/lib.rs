@@ -1,11 +1,13 @@
 //! The invitation key is unique to one connection. Authentication binds the role,
 //! message lane and version to the payload, even across signaling retries.
 #![forbid(unsafe_code)]
+mod detail;
 #[cfg(feature = "directory")]
 mod directory;
 mod identity;
 pub mod transfer;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+pub use detail::Detail;
 use hmac::{Hmac, Mac};
 pub use identity::{valid_peer_id, DeviceKey, Proof};
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,8 @@ pub enum Message {
         desktop_tools: bool,
         #[serde(default)]
         file_stream: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        text_tiles: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce: Option<[u8; 32]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +73,8 @@ pub enum Message {
         desktop_tools: bool,
         #[serde(default)]
         file_stream: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        text_tiles: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<Proof>,
     },
@@ -77,6 +83,7 @@ pub enum Message {
     Input(u64, Action),
     Clipboard(String),
     File(Transfer),
+    Detail(Detail),
     // Opus frames travel on the lossy lane in the opposite direction to mouse
     // motion. A fresh generation prevents stale audio after toggling sharing.
     Sound(Option<u64>),
@@ -117,6 +124,7 @@ impl Message {
             nonce: None,
             desktop_tools: false,
             file_stream: false,
+            text_tiles: false,
             proof: None,
         }
     }
@@ -136,6 +144,7 @@ impl Message {
             report_size: true,
             desktop_tools: false,
             file_stream: false,
+            text_tiles: false,
             proof: None,
         }
     }
@@ -156,6 +165,10 @@ struct FileStream {
     supported: bool,
     offered: bool,
     active: bool,
+    want_tiles: bool,
+    offered_tiles: bool,
+    tiles: bool,
+    pending_tiles: bool,
     pending: Option<Vec<u8>>,
 }
 
@@ -165,29 +178,38 @@ impl FileStream {
             Message::Request {
                 desktop_tools,
                 file_stream,
+                text_tiles,
                 ..
             } => {
                 self.offered = *desktop_tools && *file_stream;
+                self.offered_tiles = self.offered && *text_tiles;
             }
             Message::Grant {
                 desktop_tools,
                 file_stream,
+                text_tiles,
                 ..
             } => {
                 self.active = self.supported && self.offered && *desktop_tools && *file_stream;
+                self.tiles = self.active && self.want_tiles && self.offered_tiles && *text_tiles;
             }
             _ => {}
         }
     }
 
-    fn lane(&self, msg: &Message) -> Lane {
-        match msg {
+    fn lane(&self, msg: &Message, from_host: bool) -> Result<Lane, String> {
+        Ok(match msg {
+            Message::Detail(_) if !self.tiles => return Err(INVALID.into()),
+            Message::Detail(Detail::Ready { .. }) if from_host => Lane::Control,
+            Message::Detail(Detail::Pull { .. }) if !from_host => Lane::Control,
+            Message::Detail(Detail::Tiles { .. }) if from_host => Lane::File,
+            Message::Detail(_) => return Err(INVALID.into()),
             Message::Input(_, Action::Move(..)) | Message::Audio(..) => Lane::Motion,
             // Only data moves. Offers, acceptance, acknowledgements and
             // cancellation stay on control. Finish already waits for all ACKs.
             Message::File(Transfer::Data { .. }) if self.active => Lane::File,
             _ => Lane::Control,
-        }
+        })
     }
 }
 
@@ -237,6 +259,13 @@ impl Wire {
     pub fn enable_file_stream(&mut self) {
         self.files.supported = true;
     }
+    /// Opt in on each new desktop transport, before either handshake message.
+    pub fn enable_text_tiles(&mut self) {
+        self.files.want_tiles = true;
+    }
+    pub fn text_tiles(&self) -> bool {
+        self.files.tiles
+    }
     pub fn file_ready(&self) -> bool {
         self.reliable.is_empty() && self.files.pending.is_none()
     }
@@ -245,20 +274,24 @@ impl Wire {
             Message::Request {
                 desktop_tools,
                 file_stream,
+                text_tiles,
                 ..
             } => {
                 *file_stream = self.files.supported && *desktop_tools;
+                *text_tiles = *file_stream && self.files.want_tiles;
             }
             Message::Grant {
                 desktop_tools,
                 file_stream,
+                text_tiles,
                 ..
             } => {
                 *file_stream = self.files.supported && self.files.offered && *desktop_tools;
+                *text_tiles = *file_stream && self.files.want_tiles && self.files.offered_tiles;
             }
             _ => {}
         }
-        let lane = self.files.lane(&message);
+        let lane = self.files.lane(&message, self.host)?;
         if lane == Lane::File && self.files.pending.is_some() {
             return Err("文件通道繁忙".into());
         }
@@ -276,6 +309,7 @@ impl Wire {
         packet.extend_from_slice(&self.mac(self.host, lane, &packet).finalize().into_bytes());
         self.files.observe(&message);
         if lane == Lane::File {
+            self.files.pending_tiles = matches!(message, Message::Detail(_));
             self.files.pending = Some(packet)
         } else if lane == Lane::Motion {
             self.motion = Some(packet)
@@ -294,10 +328,13 @@ impl Wire {
         // WouldBlock accepts no bytes, so unsent sequence numbers can be reclaimed.
         self.tx[0] -= self.reliable.len() as u64;
         self.reliable.clear();
+        self.discard_bulk();
+        self.motion = None;
+    }
+    fn discard_bulk(&mut self) {
         if self.files.pending.take().is_some() {
             self.tx[Lane::File as usize] -= 1;
         }
-        self.motion = None;
     }
     pub fn flush(
         &mut self,
@@ -305,6 +342,9 @@ impl Wire {
     ) -> Result<(), String> {
         while let Some(msg) = self.reliable.front() {
             if !send(msg, Lane::Control)? {
+                if self.files.pending_tiles {
+                    self.discard_bulk();
+                }
                 return Ok(());
             }
             self.reliable.pop_front();
@@ -315,6 +355,10 @@ impl Wire {
         if let Some(msg) = &self.files.pending {
             if send(msg, Lane::File)? {
                 self.files.pending = None;
+            } else if self.files.pending_tiles {
+                // A refinement is only useful on this tick. WouldBlock
+                // accepts no bytes, so the next file can reuse the sequence.
+                self.discard_bulk();
             }
         }
         Ok(())
@@ -336,7 +380,7 @@ impl Wire {
             return Err(INVALID.into());
         }
         let msg = serde_json::from_slice(&body[8..]).map_err(|_| INVALID)?;
-        if self.files.lane(&msg) != lane {
+        if self.files.lane(&msg, !self.host)? != lane {
             return Err(INVALID.into());
         }
         self.verify_handshake(&msg)?;
@@ -350,8 +394,23 @@ mod tests {
     use super::*;
 
     fn negotiate(host_support: bool, viewer_support: bool, tools: bool) -> (Wire, Wire) {
+        negotiate_detail(host_support, viewer_support, tools, false, false)
+    }
+    fn negotiate_detail(
+        host_support: bool,
+        viewer_support: bool,
+        tools: bool,
+        host_text: bool,
+        viewer_text: bool,
+    ) -> (Wire, Wire) {
         let mut host = Wire::new(true, [7; 32]);
         let mut viewer = Wire::new(false, [7; 32]);
+        if host_text {
+            host.enable_text_tiles();
+        }
+        if viewer_text {
+            viewer.enable_text_tiles();
+        }
         if host_support {
             host.enable_file_stream();
         }
@@ -392,6 +451,69 @@ mod tests {
             offset: 0,
             chunk: transfer::Chunk::encode(&[1; 128]),
         })
+    }
+
+    fn tiles() -> Message {
+        Message::Detail(Detail::Tiles {
+            screen: u64::MAX,
+            sample: u64::MAX,
+            width: 16384,
+            height: 1200,
+            size: transfer::CHUNK_BYTES as u16,
+            pixels: transfer::Chunk::encode(&[255; transfer::CHUNK_BYTES]),
+        })
+    }
+
+    #[test]
+    fn text_tiles_require_two_text_desktops_with_bulk_support() {
+        for mask in 0..32 {
+            let (mut host, mut viewer) = negotiate_detail(
+                mask & 1 != 0,
+                mask & 2 != 0,
+                mask & 4 != 0,
+                mask & 8 != 0,
+                mask & 16 != 0,
+            );
+            assert_eq!(host.text_tiles(), mask == 31);
+            assert_eq!(viewer.text_tiles(), mask == 31);
+            let pull = || {
+                Message::Detail(Detail::Pull {
+                    screen: 42,
+                    sample: 5,
+                })
+            };
+            assert!(viewer.enqueue(tiles()).is_err());
+            assert!(host.enqueue(pull()).is_err());
+            assert_eq!(host.enqueue(tiles()).is_ok(), mask == 31);
+            assert_eq!(viewer.enqueue(pull()).is_ok(), mask == 31);
+            if mask == 31 {
+                deliver(&mut viewer, &mut host, Lane::Control);
+                deliver(&mut host, &mut viewer, Lane::File);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_tiles_never_block_a_file_or_leave_a_sequence_gap() {
+        let (mut host, mut viewer) = negotiate_detail(true, true, true, true, true);
+        for blocked in [Lane::File, Lane::Control] {
+            host.enqueue(tiles()).unwrap();
+            host.enqueue(Message::Alive).unwrap();
+            host.flush(|bytes, lane| {
+                if lane == blocked {
+                    return Ok(false);
+                }
+                assert_eq!(viewer.read(bytes, lane)?, Some(Message::Alive));
+                Ok(true)
+            })
+            .unwrap();
+            if blocked == Lane::Control {
+                deliver(&mut host, &mut viewer, Lane::Control);
+            }
+            assert!(host.file_ready());
+            host.enqueue(data()).unwrap();
+            deliver(&mut host, &mut viewer, Lane::File);
+        }
     }
 
     #[test]
