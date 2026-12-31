@@ -117,26 +117,53 @@ fn refine(source: &mut Source, original: Frame, base: Frame, relay: bool) -> (Fr
 }
 
 #[test]
-fn high_dpi_repairs_only_changed_glyphs_including_partial_edge_tiles() {
+fn high_dpi_reapplies_body_text_after_a_clock_change_at_the_partial_edge() {
     let mut source = Source::default();
     let mut frame = blank(2940, 1912);
     glyph(&mut frame, 0, 0);
     let mut base = decoded(&frame);
     let (initial, _) = refine(&mut source, frame.clone(), decoded(&frame), false);
     assert_eq!(initial.bytes[0], frame.bytes[0]);
-    assert!(offer(&mut source, frame.clone(), Instant::now(), false).is_none());
-
+    // A new video decode replaces the entire presentation buffer, including
+    // the body text that stayed exactly the same on the source.
+    source.cancel();
     glyph(&mut frame, 2930, 1902);
     glyph(&mut base, 2930, 1902);
     let base = decoded(&base);
     let mut expected = base.bytes.to_vec();
+    for row in (0..64).chain(1912..1912 + 32) {
+        let span = row * 2940..row * 2940 + 64;
+        expected[span.clone()].copy_from_slice(&frame.bytes[span]);
+    }
     for row in (1856..1912).chain(1912 + 928..1912 + 956) {
         let span = row * 2940 + 2880..(row + 1) * 2940;
         expected[span.clone()].copy_from_slice(&frame.bytes[span]);
     }
     let (result, size) = refine(&mut source, frame, base, true);
     assert!(size <= 4096);
+    assert_eq!(result.bytes[0], initial.bytes[0]);
     assert!(result.bytes.as_ref() == expected);
+}
+
+#[test]
+fn changed_text_wins_the_budget_but_unchanged_text_can_be_restored() {
+    let mut source = Source::default();
+    let mut frame = blank(17 * 64, 64);
+    for x in (0..16 * 64).step_by(64) {
+        glyph(&mut frame, x, 0);
+        glyph(&mut frame, x, 16);
+    }
+    let _ = refine(&mut source, frame.clone(), decoded(&frame), false);
+    // A fresh decode of an identical source also needs a new refinement.
+    let (again, _) = refine(&mut source, frame.clone(), decoded(&frame), false);
+    assert_eq!(again.bytes[0], frame.bytes[0]);
+    // This last block has fewer edges. Its changed pixels take precedence
+    // over even a denser unchanged block, without increasing the tile limit.
+    glyph(&mut frame, 16 * 64, 0);
+    let (result, _) = refine(&mut source, frame.clone(), decoded(&frame), false);
+    assert_eq!(result.bytes[16 * 64], frame.bytes[16 * 64]);
+    assert_eq!(result.bytes[0], frame.bytes[0]);
+    assert_ne!(result.bytes[15 * 64], frame.bytes[15 * 64]);
 }
 
 #[test]
