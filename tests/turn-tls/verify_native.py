@@ -39,8 +39,18 @@ def replace(path, old, new, count=1):
     path.write_text(text.replace(old, new))
 
 
-def build(tmp, mirror):
-    # Only ephemeral copies see the test port or the process-local CA.
+def enable_ipv6_loopback(mini):
+    # libnice pairs relays with host addresses of the same family and
+    # normally excludes ::1. Keep this fixture usable on IPv4-only Macs.
+    before = "network_epoch_ = PreferUnscopedLocalAddresses(agent, cache_paths);"
+    replace(mini / "src/ice/ice_agent.cpp", before, before + """
+      NiceAddress loopback{};
+      nice_address_set_from_string(&loopback, "::1");
+      nice_agent_add_local_address(agent, &loopback);""")
+
+
+def build(tmp, mirror, ipv6):
+    # Only ephemeral copies see the test ports, loopback or process-local CA.
     server = tmp / "server"
     server.mkdir()
     sp.run(["git", "init", "-q"], cwd=server, check=True)
@@ -58,14 +68,12 @@ def build(tmp, mirror):
     (tmp / "scripts").mkdir()
     shutil.copyfile(REPO / "scripts/native.py", tmp / "scripts/native.py")
     shutil.copytree(REPO / "native", tmp / "native", ignore=shutil.ignore_patterns("out"))
-    sp.run([sys.executable, "-B", "-c", "from scripts.native import prepare; prepare()"],
+    sp.run([sys.executable, "-B", "-c", "from scripts.native import prepare; prepare(); prepare()"],
            cwd=tmp, check=True)
-    for patch in ("turn-libnice.patch", "turn-minirtc.patch"):
-        sp.run(["git", "apply", PATCHES / patch], cwd=mini, check=True)
-    sp.run(["git", "apply", "-R", "--check", REPO / "native/relay-nomination.patch"],
-           cwd=mini, check=True)
-    replace(tmp / "native/rtc.cpp", "MiniRtcCreatePeerWithVideoCodec(", "MiniRtcCreatePeerWithTurnTls443(")
     replace(mini / "src/ice/cohosted_turn.h", "port != 443", "port != 24443", 2)
+    replace(mini / "src/ice/cohosted_turn.h", "port != 8443", "port != 28443")
+    if ipv6:
+        enable_ipv6_loopback(mini)
     replace(mini / "src/ws/ws_client_tls.cpp",
             "if (LoadMacSystemAnchorCertificates(ctx)) return ctx;",
             'const char *ca = std::getenv("IRIS_LAB_CA");\n'
@@ -74,21 +82,22 @@ def build(tmp, mirror):
            cwd=mini, check=True)
     sp.run(["xmake", "b", "-y", "-j", JOBS, "iris_native"], cwd=mini, check=True)
     shutil.copyfile(HERE / "mux.go", tmp / "mux.go")
-    replace(tmp / "mux.go", 'loopback+":0"', 'loopback+":24443"')
     sp.run(["go", "build", "-buildvcs=false", "-o", "mux", "mux.go"], cwd=tmp,
            env=dict(os.environ, GOWORK="off", CGO_ENABLED="0", GOPROXY="off"), check=True)
     return server / "out/credential_server_fixture"
 
 
-def exercise(tmp, binary, signal_port, relay_port, case, turn_ca):
+def exercise(tmp, binary, signal_port, relay_port, case, turn_ca, host):
     library = tmp / "native/out/libiris_native.dylib"
     require(library.is_file(), "Missing test library")
+    wss_port = 28443 if case == "dense" else 24443
     env = dict(HOME=str(tmp), TMPDIR=str(tmp), PATH="/usr/bin:/bin",
-               IRIS_WSS_URL=f"wss://{IP}:24443", IRIS_FORCE_TURN="1",
+               IRIS_WSS_URL=f"wss://{host}:{wss_port}", IRIS_FORCE_TURN="1",
                DYLD_LIBRARY_PATH=str(library.parent), DYLD_PRINT_LIBRARIES="1",
                SSL_CERT_FILE=str(tmp / "fixture.crt"), IRIS_LAB_CA=str(turn_ca))
     target = "dense_desktop_roundtrip" if case == "dense" else "wss_roundtrip"
-    mux = sp.Popen([tmp / "mux", str(signal_port), relay_port], cwd=tmp, env={"IRIS_CHECK_TURN_HELLO": "1"},
+    mux = sp.Popen([tmp / "mux", str(signal_port), relay_port], cwd=tmp,
+                   env={"IRIS_LAB_RELAY_CASE": case, "IRIS_LAB_IPV6": "1" if host == "[::1]" else "0"},
                    stdin=sp.DEVNULL, stdout=sp.PIPE)
     try:
         require(select.select([mux.stdout], [], [], 5)[0] and mux.stdout.readline() == b"24443\n",
@@ -102,19 +111,29 @@ def exercise(tmp, binary, signal_port, relay_port, case, turn_ca):
     require(paths.count(b"WSS") >= 2, "Both clients must connect to WSS")
     require(b"TURN-HELLO" in paths, "The client did not attempt TURN/TLS")
     shown = b"Encrypted invite to first frame:" in child.stdout
-    if case == "wrong-ca":
-        require(b"TURN" not in paths and not shown and child.returncode != 0
+    require(b"UNEXPECTED-DATA" not in paths, "Client sent TURN data without ALPN")
+    if case in ("wrong-ca", "wrong-ip", "no-alpn"):
+        require(b"TURN" not in paths and b"LEGACY" not in paths and not shown and child.returncode != 0
                 and b"test result: FAILED." in child.stdout, "Unexpected untrusted relay result")
     else:
-        require(paths.count(b"TURN") >= 2 and shown and not child.returncode
+        if case == "fallback":
+            require(paths.count(b"LEGACY") >= 2 and b"TURN" not in paths,
+                    "Expected only the original TCP transport after TLS rejection")
+        else:
+            require(paths.count(b"TURN") >= 2 and b"LEGACY" not in paths,
+                    "Both clients must use TURN/TLS")
+        require(shown and not child.returncode
                 and b"1 passed" in child.stdout, "Missing TURN media or decoder acknowledgement")
-    print(f"PASS {case}, WSS={paths.count(b'WSS')} TURN={paths.count(b'TURN')}", flush=True)
+    print(f"PASS {case} {host}, WSS={paths.count(b'WSS')} TURN/TLS={paths.count(b'TURN')} "
+          f"TURN/TCP={paths.count(b'LEGACY')}", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-mirror", type=Path, help="local Git mirror with the pinned commit")
+    parser.add_argument("--ipv6", action="store_true", help="test WSS and TURN/TLS on [::1]")
     args = parser.parse_args()
+    address, host = ("::1", "[::1]") if args.ipv6 else (IP, IP)
     require(sys.platform == "darwin", "This native test requires macOS")
     require((wss.ROOT / "loopback-turn").is_file(), "Build scripts/wss fixtures first")
     os.umask(0o077)
@@ -125,24 +144,29 @@ def main():
                if r.get("executable") and r["target"]["name"] == "iris_link"]
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="iris-tls-"))).resolve()
-        server = build(tmp, args.server_mirror)
-        # Keep the compatibility address unavailable. Only the mux can reach Pion.
-        guard = stack.enter_context(socket.socket())
-        guard.bind((IP, 3478))
+        server = build(tmp, args.server_mirror, args.ipv6)
+        # Keep the compatibility address unavailable until the recovery test.
+        guard = stack.enter_context(socket.socket(socket.AF_INET6 if args.ipv6 else socket.AF_INET))
+        guard.bind((address, 3478))
         unrelated = wss.certificates(tmp, False, True)
+        (tmp / "wrong").mkdir()
+        wrong_ip = wss.certificates(tmp / "wrong", True, False)
         ice = stack.enter_context(wss.relay(SimpleNamespace(turn=True, check=False, check_release=True)))
         url = json.loads(ice["CROSSDESK_ICE_SERVERS"])[0]["urls"][0]
         relay = re.fullmatch(r"turn:127\.0\.0\.1:(\d+)\?transport=tcp", url)[1]
-        ice.update(EXTERNAL_IP=IP, CROSSDESK_TURN_TLS_URL=f"turns:{IP}:24443?transport=tcp",
-                   CROSSDESK_ICE_SERVERS=json.dumps([{"urls": [f"turn:{IP}:3478?transport=tcp"]}]))
+        ice.update(EXTERNAL_IP=address, CROSSDESK_TURN_TLS_URL=f"turns:{host}:24443?transport=tcp",
+                   CROSSDESK_ICE_SERVERS=json.dumps([{"urls": [f"turn:{host}:3478?transport=tcp"]}]))
         log = stack.enter_context((tmp / "startup.log").open("w"))
         signal = sp.Popen([server, "0", tmp], cwd=tmp, stdin=sp.DEVNULL, stdout=log,
                           stderr=sp.STDOUT, env=dict(ice, HOME=str(tmp), TMPDIR=str(tmp), PATH="/usr/bin:/bin"))
         stack.callback(wss.terminate, signal)
         port = wss.wait_for_tls(signal, tmp, False)
-        for case in ("solid", "dense", "wrong-ca"):
-            ca = unrelated if case == "wrong-ca" else tmp / "fixture.crt"
-            exercise(tmp, binary, port, relay, case, ca)
+        trusted = tmp / "fixture.crt"
+        for case, ca in (("solid", trusted), ("dense", trusted), ("wrong-ca", unrelated),
+                         ("wrong-ip", wrong_ip), ("no-alpn", trusted), ("fallback", unrelated)):
+            if case == "fallback":
+                guard.close()
+            exercise(tmp, binary, port, relay, case, ca, host)
 
 
 if __name__ == "__main__":
