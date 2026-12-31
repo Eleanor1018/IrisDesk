@@ -155,13 +155,6 @@ export function useSessionTools() {
         setState(next);
       } catch {
         if (!cancelled) {
-          if (session.current !== undefined) {
-            session.current = undefined;
-            generation.current += 1;
-            busyRef.current = false;
-            setError('');
-            setBusy(false);
-          }
           setState(null);
         }
       } finally {

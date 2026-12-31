@@ -141,6 +141,12 @@ export function SessionTools() {
   }, [shortcutMenuToken, showShortcuts, state]);
 
   useEffect(() => {
+    function clearFocusState() {
+      focusedElRef.current = null;
+      focusedKeyRef.current = null;
+      pendingRestoreRef.current = false;
+      pendingMenuFocusRef.current = null;
+    }
     function handleDocumentMouseDown(e: MouseEvent) {
       const target = e.target;
       if (!(target instanceof Node)) return;
@@ -148,9 +154,7 @@ export function SessionTools() {
         setShortcutMenuToken(null);
       }
       if (sectionRef.current && !sectionRef.current.contains(target)) {
-        focusedElRef.current = null;
-        focusedKeyRef.current = null;
-        pendingRestoreRef.current = false;
+        clearFocusState();
       }
     }
     function handleDocumentFocusIn(e: FocusEvent) {
@@ -160,16 +164,52 @@ export function SessionTools() {
         setShortcutMenuToken(null);
       }
       if (sectionRef.current && !sectionRef.current.contains(target)) {
-        focusedElRef.current = null;
-        focusedKeyRef.current = null;
+        clearFocusState();
+      }
+    }
+    function handleDocumentKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Tab') {
+        clearFocusState();
+      }
+    }
+    function handleWindowBlur() {
+      clearFocusState();
+    }
+    function handleWindowFocus() {
+      const container = sectionRef.current;
+      const active = document.activeElement;
+      if (
+        container &&
+        active instanceof HTMLElement &&
+        container.contains(active) &&
+        active !== container &&
+        !(active as HTMLButtonElement | HTMLSelectElement).disabled
+      ) {
+        focusedElRef.current = active;
+        focusedKeyRef.current = active.dataset.toolFocus ?? null;
         pendingRestoreRef.current = false;
+        if (active.getAttribute('role') !== 'menuitem') {
+          const focusables = getToolbarFocusables(container);
+          const index = focusables.indexOf(active);
+          if (index >= 0) {
+            focusedIndexRef.current = index;
+          }
+        }
       }
     }
     document.addEventListener('mousedown', handleDocumentMouseDown);
     document.addEventListener('focusin', handleDocumentFocusIn);
+    document.addEventListener('focus', handleDocumentFocusIn, true);
+    document.addEventListener('keydown', handleDocumentKeyDown);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('focus', handleWindowFocus);
     return () => {
       document.removeEventListener('mousedown', handleDocumentMouseDown);
       document.removeEventListener('focusin', handleDocumentFocusIn);
+      document.removeEventListener('focus', handleDocumentFocusIn, true);
+      document.removeEventListener('keydown', handleDocumentKeyDown);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('focus', handleWindowFocus);
     };
   }, []);
 
@@ -218,6 +258,16 @@ export function SessionTools() {
       active !== container &&
       !(active as HTMLButtonElement | HTMLSelectElement).disabled
     ) {
+      focusedElRef.current = active;
+      focusedKeyRef.current = active.dataset.toolFocus ?? null;
+      pendingRestoreRef.current = false;
+      if (active.getAttribute('role') !== 'menuitem') {
+        const focusables = getToolbarFocusables(container);
+        const index = focusables.indexOf(active);
+        if (index >= 0) {
+          focusedIndexRef.current = index;
+        }
+      }
       return;
     }
     if (!activeIsInsideContainer && !isFocusLostToDocument(active, container)) {
@@ -353,12 +403,15 @@ export function SessionTools() {
     if (busy || !showShortcuts) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
+      e.stopPropagation();
       openShortcutsMenu(0);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
+      e.stopPropagation();
       openShortcutsMenu(currentState.shortcuts.length - 1);
     } else if (e.key === 'Escape' && isShortcutsOpen) {
       e.preventDefault();
+      e.stopPropagation();
       closeShortcutsMenu(true);
     }
   }
@@ -368,22 +421,28 @@ export function SessionTools() {
     if (count === 0) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
+      e.stopPropagation();
       focusShortcutItem((safeActiveIndex + 1) % count);
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
+      e.stopPropagation();
       focusShortcutItem((safeActiveIndex - 1 + count) % count);
     } else if (e.key === 'Home') {
       e.preventDefault();
+      e.stopPropagation();
       focusShortcutItem(0);
     } else if (e.key === 'End') {
       e.preventDefault();
+      e.stopPropagation();
       focusShortcutItem(count - 1);
     } else if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       closeShortcutsMenu(true);
     } else if (e.key === 'Tab') {
       if (e.shiftKey) {
         e.preventDefault();
+        e.stopPropagation();
         closeShortcutsMenu(true);
       } else {
         shortcutButtonRef.current?.focus();
@@ -420,10 +479,26 @@ export function SessionTools() {
   function handleSectionBlurCapture(e: ReactFocusEvent<HTMLElement>) {
     const container = sectionRef.current;
     const next = e.relatedTarget;
-    if (next instanceof Node && container && !container.contains(next)) {
+    if (next instanceof Node && container && container.contains(next)) {
+      return;
+    }
+    if (next instanceof Node) {
       focusedElRef.current = null;
       focusedKeyRef.current = null;
       pendingRestoreRef.current = false;
+      pendingMenuFocusRef.current = null;
+      return;
+    }
+    const target = e.target;
+    const targetDisabledOrRemoved =
+      target instanceof HTMLElement &&
+      (!target.isConnected ||
+        Boolean((target as HTMLButtonElement | HTMLSelectElement).disabled));
+    if (!targetDisabledOrRemoved && !pendingRestoreRef.current) {
+      focusedElRef.current = null;
+      focusedKeyRef.current = null;
+      pendingRestoreRef.current = false;
+      pendingMenuFocusRef.current = null;
     }
   }
 
@@ -462,6 +537,7 @@ export function SessionTools() {
                 type="button"
                 className={`iris-tools-chip${currentState.muted ? ' iris-tools-chip-muted' : ''}`}
                 data-tool-focus="audio"
+                aria-pressed={currentState.muted}
                 disabled={busy}
                 onClick={() => act({ kind: 'muted', enabled: !currentState.muted })}
               >
@@ -470,7 +546,7 @@ export function SessionTools() {
                 ) : (
                   <Volume2 className="iris-tools-icon" size={15} aria-hidden="true" />
                 )}
-                <span>{currentState.muted ? '取消静音' : '静音'}</span>
+                <span>静音</span>
               </button>
             ) : (
               <span className="iris-tools-passive">
