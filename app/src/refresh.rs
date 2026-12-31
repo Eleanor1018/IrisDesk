@@ -177,6 +177,49 @@ mod tests {
     }
 
     #[test]
+    fn optional_handoff_never_preempts_a_video_retry_or_resize_recovery() {
+        let start = Instant::now();
+        let native = Some((16, 16));
+        for rollback in [false, true] {
+            let mut original = Some(source(start));
+            let mut enhanced = Some(source(start));
+            let mut sent = Vec::new();
+            let mut handoff = None;
+            for ms in (0..=4500).step_by(4) {
+                let now = start + Duration::from_millis(ms);
+                // Recover exactly when the original native window would end.
+                let decoded = if rollback && (2000..2400).contains(&ms) {
+                    Some((8, 8))
+                } else {
+                    native
+                };
+                let baseline = Refresh::next(&mut original, now, false, decoded).is_some();
+                // Even if the handoff fails immediately, every scheduled
+                // H.264 retry must already have been submitted.
+                if Refresh::settled(&mut enhanced, now, decoded).is_some() {
+                    assert!(handoff.replace(ms).is_none());
+                    assert!(original.is_none());
+                }
+                let retried = Refresh::next(&mut enhanced, now, false, decoded).is_some();
+                assert_eq!(baseline, retried, "time {ms} ms");
+                if retried {
+                    sent.push(ms);
+                }
+            }
+            if rollback {
+                assert_eq!(handoff, Some(4400));
+                assert_eq!(
+                    sent,
+                    [400, 800, 1200, 1600, 2000, 2100, 2200, 2300, 2700, 3100, 3500, 3900, 4300]
+                );
+            } else {
+                assert_eq!(handoff, Some(2000));
+                assert_eq!(sent, [400, 800, 1200, 1600]);
+            }
+        }
+    }
+
+    #[test]
     fn continuous_polling_only_resets_idle_on_real_pixel_changes() {
         let start = Instant::now();
         let mut repeats = Repeats::default();
