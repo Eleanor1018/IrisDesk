@@ -1,6 +1,9 @@
 #if defined(_WIN32)
 // DXGI returns the unrotated surface, including on portrait displays.
 // https://learn.microsoft.com/windows/win32/direct3ddxgi/desktop-dup-api
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -8,7 +11,8 @@
 #include <wtsapi32.h>
 #include <libyuv.h>
 #define IRIS_CAPTURE_API __declspec(dllexport)
-#include "capture.h"
+#include "capture_frame.hpp"
+#include "capture_timing.hpp"
 #include "cursor.hpp"
 
 #include <atomic>
@@ -27,7 +31,7 @@
 namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
-using Callback = void (*)(void *, const unsigned char *, int, int);
+using Callback = iris::capture::PackedSample;
 
 bool interactive_desktop() {
   // Never attach the capture thread to another desktop or switch desktops.
@@ -143,7 +147,8 @@ struct Capture {
   IrisDisplay selected{};
   libyuv::RotationMode rotation = libyuv::kRotate0;
   std::vector<unsigned char> rotated;
-  std::vector<unsigned char> nv12;
+  iris::capture::Output output{};
+  iris::capture::Timing timing;
   int width = 0, height = 0;
   std::atomic<bool> stopping{false};
   std::atomic<int> status{0};
@@ -231,7 +236,7 @@ struct Capture {
     return true;
   }
 
-  bool convert() {
+  bool convert(iris::capture::PackedFrame &nv12) {
     D3D11_TEXTURE2D_DESC desc{};
     staging->GetDesc(&desc);
     const int w = static_cast<int>(desc.Width);
@@ -241,8 +246,11 @@ struct Capture {
     height = (swap ? w : h) & ~1;
     if (width != (selected.width & ~1) || height != (selected.height & ~1))
       return false;
-    const auto area = static_cast<size_t>(width) * height;
-    nv12.resize(area * 3 / 2);
+    // Write into the storage retained by the latest slot, retries and the
+    // encode queue. Recycling waits for the last reader on any thread.
+    nv12 = output.acquire(width, height);
+    if (!nv12)
+      return false;
     if (rotation != libyuv::kRotate0)
       rotated.resize(static_cast<size_t>(w) * h * 4);
 
@@ -263,13 +271,13 @@ struct Capture {
     if (ok)
       pointer.draw(bgra, width, height, pitch);
     // libyuv calls BGRA byte order ARGB on little-endian CPUs.
-    ok = ok && libyuv::ARGBToNV12(bgra, pitch, nv12.data(), width,
-                                   nv12.data() + area, width, width, height) == 0;
+    ok = ok && libyuv::ARGBToNV12(bgra, pitch, nv12->YPlane(), width,
+                                   nv12->UvPlane(), width, width, height) == 0;
     context->Unmap(staging.Get(), 0);
     return ok;
   }
 
-  bool run(int fps, Callback frame, void *user) {
+  bool run(int fps) {
     const auto period = std::chrono::nanoseconds(1000000000LL / fps);
     while (!stopping.load()) {
       DXGI_OUTDUPL_FRAME_INFO info{};
@@ -283,18 +291,21 @@ struct Capture {
       if (FAILED(result))
         return false;
       // Include GPU readback and conversion in the frame budget.
-      const auto next = Clock::now() + period;
+      const auto start = Clock::now();
       pointer.update(duplication.Get(), info);
       const bool copied = copy(image.Get());
       image.Reset();
-      if (FAILED(duplication->ReleaseFrame()) || !copied || !convert())
+      iris::capture::PackedFrame nv12;
+      if (FAILED(duplication->ReleaseFrame()) || !copied || !convert(nv12))
         return false;
       if (!still_authorized())
         return false;
       if (stopping.load())
         break;
-      frame(user, nv12.data(), width, height);
-      std::this_thread::sleep_until(next);
+      output.emit(*nv12->Descriptor());
+      timing.record(start);
+      nv12.reset();
+      std::this_thread::sleep_until(start + period);
     }
     return true;
   }
@@ -314,18 +325,19 @@ extern "C" void *iris_capture_start(int fps, Callback frame, void *user) {
   return iris_capture_start_on(fps, frame, user, 0, &selected);
 }
 
-extern "C" void *iris_capture_start_on(
-    int fps, Callback frame, void *user, uint64_t requested, IrisDisplay *selected) {
-  if (!frame || fps < 1 || fps > 144 || !selected)
+static void *start_capture(int fps, iris::capture::Output output,
+                           uint64_t requested, IrisDisplay *selected) {
+  if ((!output.packed && !output.native) || fps < 1 || fps > 144 || !selected)
     return nullptr;
   try {
     auto capture = std::make_unique<Capture>();
     if (!capture->open(requested))
       return nullptr;
     *selected = capture->selected;
-    capture->worker = std::thread([self = capture.get(), fps, frame, user] {
+    capture->output = output;
+    capture->worker = std::thread([self = capture.get(), fps] {
       try {
-        if (self->run(fps, frame, user))
+        if (self->run(fps))
           return;
       } catch (...) {
         // Fail the session, including allocation failures during readback.
@@ -336,6 +348,21 @@ extern "C" void *iris_capture_start_on(
   } catch (...) {
     return nullptr;
   }
+}
+
+extern "C" void *iris_capture_start_on(
+    int fps, Callback frame, void *user, uint64_t requested, IrisDisplay *selected) {
+  return start_capture(fps, {frame, nullptr, user}, requested, selected);
+}
+
+extern "C" void *iris_capture_start_native_on(
+    int fps, IrisNativeSample frame, void *user, uint64_t requested, IrisDisplay *selected) {
+  return start_capture(fps, {nullptr, frame, user}, requested, selected);
+}
+
+extern "C" void iris_capture_timing(void *handle, IrisStageTiming *result) {
+  if (handle && result)
+    *result = static_cast<Capture *>(handle)->timing.snapshot();
 }
 
 extern "C" void iris_capture_stop(void *handle) {

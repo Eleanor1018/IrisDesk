@@ -552,6 +552,7 @@ impl Transport {
                     path_detail,
                     rtt,
                     backend,
+                    codec,
                 } if self.connected && remote == self.remote => {
                     if self.require_relay && !relay {
                         return Err("当前连接未使用指定的 TURN 中继".into());
@@ -571,6 +572,7 @@ impl Transport {
                         s.message = "加密通道已建立，等待对方确认".into();
                     }
                     self.latency.observe(&mut s, relay, path_detail, rtt);
+                    s.video_timing.codec = codec.map(|sample| *sample).unwrap_or_default();
                     if !backend.is_empty() {
                         s.hardware = backend
                     }

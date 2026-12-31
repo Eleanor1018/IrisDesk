@@ -1,13 +1,18 @@
-use super::{Frame, Latest};
+use super::{CapturedFrame, Frame};
+use iris_link::model::StageTiming;
 use std::{
     collections::hash_map::DefaultHasher,
     ffi::c_void,
     hash::{Hash, Hasher},
     ptr::NonNull,
+    sync::Mutex,
 };
 
 type Handle = *mut c_void;
+#[cfg(not(any(target_os = "macos", windows)))]
 type Sample = unsafe extern "C" fn(Handle, *const u8, i32, i32);
+#[cfg(any(target_os = "macos", windows))]
+type Sample = unsafe extern "C" fn(Handle, *const c_void, i32, i32);
 extern "C" {
     #[cfg(target_os = "linux")]
     fn iris_capture_view_only() -> i32;
@@ -17,6 +22,10 @@ extern "C" {
     #[cfg(target_os = "linux")]
     fn iris_capture_input(ctx: Handle, kind: i32, a: i32, b: i32, c: i32, d: i32) -> i32;
     fn iris_capture_displays(output: *mut NativeDisplay, capacity: i32) -> i32;
+    #[cfg_attr(
+        any(target_os = "macos", windows),
+        link_name = "iris_capture_start_native_on"
+    )]
     fn iris_capture_start_on(
         fps: i32,
         callback: Sample,
@@ -26,6 +35,7 @@ extern "C" {
     ) -> Handle;
     fn iris_capture_stop(ctx: Handle);
     fn iris_capture_status(ctx: Handle) -> i32;
+    fn iris_capture_timing(ctx: Handle, result: *mut StageTiming);
 }
 
 /// Opaque local identifier. Only expose session-scoped ordinals to a peer.
@@ -105,22 +115,40 @@ fn display_list(native: &[NativeDisplay]) -> Vec<Display> {
 pub struct Capture {
     selected: NativeDisplay,
     handle: NonNull<c_void>,
-    frames: Box<Latest>,
+    frames: Box<Frames>,
     portal_control: Option<bool>,
 }
 
+// Capture has one producer and a single latest slot, including during
+// permission prompts. A new sample releases the displaced reference.
+type Frames = Mutex<Option<CapturedFrame>>;
+
+#[cfg(any(target_os = "macos", windows))]
+unsafe extern "C" fn sample(user: Handle, descriptor: *const c_void, w: i32, h: i32) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: called synchronously with a borrowed native descriptor.
+        if let Some(frame) = CapturedFrame::retain(descriptor, w, h) {
+            (*user.cast::<Frames>()).lock().unwrap().replace(frame);
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 unsafe extern "C" fn sample(user: Handle, bytes: *const u8, w: i32, h: i32) {
     if bytes.is_null() {
         return;
     }
     let Some(len) = Frame::size(w, h) else { return };
     let _ = std::panic::catch_unwind(|| {
-        let raw = std::slice::from_raw_parts(bytes, len);
-        (*user.cast::<Latest>()).put(Frame {
+        let frame = Frame {
             width: w,
             height: h,
-            bytes: raw.into(),
-        });
+            bytes: std::slice::from_raw_parts(bytes, len).into(),
+        };
+        (*user.cast::<Frames>())
+            .lock()
+            .unwrap()
+            .replace(frame.into());
     });
 }
 
@@ -207,7 +235,7 @@ impl Capture {
                 .ok_or("显示器布局已变化，请重新连接")?
                 .id
         };
-        let frames = Box::new(Latest::default());
+        let frames = Box::<Frames>::default();
         let user = std::ptr::from_ref(&*frames).cast_mut().cast();
         let fps = if text { 30 } else { 60 };
         let mut selected = NativeDisplay::default();
@@ -283,8 +311,16 @@ impl Capture {
         }
         Ok(())
     }
-    pub fn take(&self) -> Option<Frame> {
-        self.frames.take()
+    pub fn timing(&self) -> StageTiming {
+        let mut timing = StageTiming::default();
+        // SAFETY: capture stays open for the call. The native side only
+        // writes the three u64 fields of the repr(C) snapshot.
+        unsafe { iris_capture_timing(self.handle.as_ptr(), &mut timing) };
+        timing
+    }
+
+    pub fn take(&self) -> Option<CapturedFrame> {
+        self.frames.lock().unwrap().take()
     }
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "capture_timing.hpp"
+
 #include <systemd/sd-bus.h>
 
 #include <atomic>
@@ -13,6 +15,7 @@ using Callback = void (*)(void *, const unsigned char *, int, int);
 struct PortalEvent;
 
 struct Capture {
+  iris::capture::Timing timing;
   virtual ~Capture() = default;
   virtual int status() const = 0;
   virtual bool input(const PortalEvent &) { return false; }

@@ -5,7 +5,7 @@ use crate::{
     clipboard::Clipboard,
     devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
-    native::{Capture, Feedback, Frame, View},
+    native::{Capture, CapturedFrame, Feedback, Frame, View},
     protocol::{Action, EndReason, Message},
     refresh::Refresh,
     tools::{Bus, Command, Tools},
@@ -46,7 +46,7 @@ struct Session<'a> {
     tools: Option<Tools>,
     holding_video: bool,
     switching: Option<(Capture, u8, Instant)>,
-    first_frame: Option<Frame>,
+    first_frame: Option<CapturedFrame>,
     awaiting_screen: Option<Instant>,
     remote_end: Option<EndReason>,
     #[cfg(target_os = "macos")]
@@ -186,6 +186,7 @@ pub fn run(
         status.path_detail = "";
         status.rtt = -1;
         status.fps = 0;
+        status.video_timing = Default::default();
         status.set(Phase::Connecting, "正在重新连接");
         status.reconnecting = true;
         return Ok(Exit::Network);
@@ -486,7 +487,11 @@ impl Session<'_> {
                     clipboard_at = now + Duration::from_millis(450);
                 }
                 if now.duration_since(stats_at) >= HEARTBEAT {
+                    let capture = self.capture.as_ref().map(Capture::timing);
+                    let present = self.view.as_ref().map(View::timing);
                     let mut s = self.status.lock().unwrap();
+                    s.video_timing.capture = capture.unwrap_or_default();
+                    s.video_timing.present = present.unwrap_or_default();
                     s.fps = (self.frames as f32 / now.duration_since(stats_at).as_secs_f32())
                         .round() as u32;
                     // Show what arrived instead of the original monitor size.
@@ -930,7 +935,9 @@ impl Session<'_> {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.transport.peer.frame(&self.transport.remote, &frame)?;
+            self.transport
+                .peer
+                .captured_frame(&self.transport.remote, &frame)?;
             self.refresh = Some(Refresh::new(frame, now));
             self.frames += 1;
         } else if let Some(frame) = Refresh::next(
@@ -945,7 +952,9 @@ impl Session<'_> {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.transport.peer.frame(&self.transport.remote, frame)?;
+            self.transport
+                .peer
+                .captured_frame(&self.transport.remote, frame)?;
         }
         Ok(())
     }

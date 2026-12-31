@@ -1,4 +1,6 @@
-//! Copy native buffers before returning from the callback.
+//! Own callback data before returning to MiniRTC.
+mod capture;
+pub use capture::CapturedFrame;
 mod rtc;
 use crossbeam_channel::{bounded, Receiver, Sender};
 pub use rtc::{Event, Peer};

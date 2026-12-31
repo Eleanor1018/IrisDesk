@@ -239,7 +239,7 @@ pub mod native {
     }
     use super::*;
     use crossbeam_channel::{bounded, Receiver, Sender};
-    pub use iris_link::native::Frame;
+    pub use iris_link::native::{CapturedFrame, Frame};
     use std::{cell::Cell, time::Instant};
 
     pub struct Display {
@@ -310,12 +310,15 @@ pub mod native {
         pub fn check(&self) -> Result<(), String> {
             Ok(())
         }
-        pub fn take(&self) -> Option<Frame> {
+        pub fn timing(&self) -> iris_link::model::StageTiming {
+            Default::default()
+        }
+        pub fn take(&self) -> Option<CapturedFrame> {
             if self.2 == 2 && HOLD_SECOND_CAPTURE.load(SeqCst) {
                 return None;
             }
             if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
-                return crate::detail::capture(&self.1);
+                return crate::detail::capture(&self.1).map(Into::into);
             }
             let measuring = latency::ENABLED.load(SeqCst);
             let tick = if measuring {
@@ -336,11 +339,14 @@ pub mod native {
             if measuring {
                 latency::paint(&mut pixels[..w * h], w, h);
             }
-            Some(Frame {
-                width: w as i32,
-                height: h as i32,
-                bytes: pixels.into(),
-            })
+            Some(
+                Frame {
+                    width: w as i32,
+                    height: h as i32,
+                    bytes: pixels.into(),
+                }
+                .into(),
+            )
         }
     }
     impl Drop for Capture {
@@ -373,6 +379,9 @@ pub mod native {
                 tx,
                 shown: Cell::new(false),
             }
+        }
+        pub fn timing(&self) -> iris_link::model::StageTiming {
+            Default::default()
         }
         pub fn rearm(&self) {
             self.shown.set(false);

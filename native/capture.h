@@ -1,6 +1,7 @@
 #ifndef IRIS_DESK_CAPTURE_H
 #define IRIS_DESK_CAPTURE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -13,7 +14,7 @@
  *   - Frame callbacks execute on an internal capture thread strictly during
  *     the handle lifetime; iris_capture_stop synchronously stops and drains
  *     in-flight callbacks before returning.
- *   - Each callback delivers a tightly packed, contiguous, module-owned NV12
+ *   - The packed callbacks deliver a tightly packed, contiguous, module-owned NV12
  *     buffer in BT.601 video range (Y plane: width * height bytes, immediately
  *     followed by interleaved UV plane: width * (height / 2) bytes), valid for
  *     the duration of the callback.
@@ -65,10 +66,32 @@ IRIS_CAPTURE_API void* iris_capture_start_on(
     void (*frame)(void* user, const unsigned char* nv12, int width, int height),
     void* user, uint64_t display, IrisDisplay* selected);
 
+#if defined(__APPLE__) || defined(_WIN32)
+/* Borrowed descriptor, not a pixel address. Retain during the callback to
+ * obtain an independent, immutable handle for use after capture stops.
+ * iris_frame_release must be called exactly once per successful retain. */
+typedef void (*IrisNativeSample)(void* user, const void* descriptor, int width, int height);
+IRIS_CAPTURE_API void* iris_capture_start_native_on(
+    int fps, IrisNativeSample frame, void* user, uint64_t display, IrisDisplay* selected);
+void* iris_frame_retain(const void* descriptor, int width, int height);
+void iris_frame_release(void* handle);
+/* Optional snapshot of one retained frame. On success all size bytes were
+ * written as packed NV12. Callers must discard the destination on error. */
+int iris_frame_copy_nv12(const void* handle, unsigned char* dst, size_t size,
+                         int width, int height);
+#endif
+
 IRIS_CAPTURE_API void* iris_capture_start(
     int fps,
     void (*frame)(void* user, const unsigned char* nv12, int width, int height),
     void* user);
+
+/* Local, cumulative CPU-side handling through callback return. Serialized
+ * with stop. Excludes pacing and waits for the next capture notification. */
+typedef struct IrisStageTiming {
+    uint64_t samples, total_us, max_us;
+} IrisStageTiming;
+IRIS_CAPTURE_API void iris_capture_timing(void* handle, IrisStageTiming* result);
 
 IRIS_CAPTURE_API void iris_capture_stop(void* handle);
 

@@ -9,7 +9,8 @@ target("iris_native")
     set_targetdir("../../native/out")
     add_deps("minirtc")
     add_packages("libsdl3", "libopus")
-    add_includedirs("src/api")
+    add_defines("IRIS_DESKTOP")
+    add_includedirs("src/api", "src/frame", "src/shared")
     add_files("../../native/*.cpp")
     if is_plat("macosx") then
         add_files("../../native/*.mm", {mxxflags = "-fobjc-arc"})
@@ -26,3 +27,14 @@ target("iris_native")
         add_syslinks("xcb", "xcb-randr", "pulse", "systemd", "pipewire-0.3", "dl")
     end
 target_end()
+
+if is_plat("macosx") then
+    target("iris_test_capture")
+        set_kind("binary")
+        set_default(false)
+        add_deps("minirtc")
+        add_defines("IRIS_DESKTOP")
+        add_includedirs("src/api", "src/frame", "src/shared")
+        add_files("../../native/test_capture_frame.cc", "../../native/rtc.cpp")
+    target_end()
+end

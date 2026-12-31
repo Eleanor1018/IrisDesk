@@ -26,6 +26,7 @@ pub struct LinkStats {
 
 impl Status {
     pub(crate) fn reset_media(&mut self) {
+        self.video_timing = Default::default();
         self.route.clear();
         self.path_detail = "";
         self.rtt = -1;
