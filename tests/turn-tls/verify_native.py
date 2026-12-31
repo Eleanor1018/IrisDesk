@@ -109,19 +109,24 @@ def exercise(tmp, binary, signal_port, relay_port, case, turn_ca, host):
     paths = mux.stdout.read().splitlines()
     require(os.fsencode(library) in child.stdout, "Unexpected native library")
     require(paths.count(b"WSS") >= 2, "Both clients must connect to WSS")
-    require(b"TURN-HELLO" in paths, "The client did not attempt TURN/TLS")
+    if case == "missing-ca":
+        require(b"TURN-HELLO" not in paths, "Advertised TLS without a usable trust store")
+    else:
+        require(b"TURN-HELLO" in paths, "The client did not attempt TURN/TLS")
     shown = b"Encrypted invite to first frame:" in child.stdout
     require(b"UNEXPECTED-DATA" not in paths, "Client sent TURN data without ALPN")
-    if case in ("wrong-ca", "wrong-ip", "no-alpn"):
+    if case in ("wrong-ca", "wrong-ip", "no-alpn", "missing-ca"):
         require(b"TURN" not in paths and b"LEGACY" not in paths and not shown and child.returncode != 0
                 and b"test result: FAILED." in child.stdout, "Unexpected untrusted relay result")
     else:
         if case == "fallback":
             require(paths.count(b"LEGACY") >= 2 and b"TURN" not in paths,
                     "Expected only the original TCP transport after TLS rejection")
+            require(child.stdout.count(b"path: TCP") >= 2, "Both peers must report TURN/TCP")
         else:
             require(paths.count(b"TURN") >= 2 and b"LEGACY" not in paths,
                     "Both clients must use TURN/TLS")
+            require(child.stdout.count(b"path: TLS") >= 2, "Both peers must report TURN/TLS")
         require(shown and not child.returncode
                 and b"1 passed" in child.stdout, "Missing TURN media or decoder acknowledgement")
     print(f"PASS {case} {host}, WSS={paths.count(b'WSS')} TURN/TLS={paths.count(b'TURN')} "
@@ -163,7 +168,8 @@ def main():
         port = wss.wait_for_tls(signal, tmp, False)
         trusted = tmp / "fixture.crt"
         for case, ca in (("solid", trusted), ("dense", trusted), ("wrong-ca", unrelated),
-                         ("wrong-ip", wrong_ip), ("no-alpn", trusted), ("fallback", unrelated)):
+                         ("wrong-ip", wrong_ip), ("no-alpn", trusted),
+                         ("missing-ca", tmp / "absent.crt"), ("fallback", unrelated)):
             if case == "fallback":
                 guard.close()
             exercise(tmp, binary, port, relay, case, ca, host)
