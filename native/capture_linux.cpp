@@ -307,7 +307,7 @@ class X11 final : public Capture {
       enable_cursor();
       const auto period = std::chrono::nanoseconds(1000000000 / fps);
       while (!stopping_) {
-        const auto next = Clock::now() + period;
+        const auto start = Clock::now();
         if (!read_frame()) {
           if (!stopping_)
             status_ = -1;
@@ -316,8 +316,9 @@ class X11 final : public Capture {
         if (stopping_)
           return;
         frame(user, nv12_.data(), width_, height_);
+        timing.record(start);
         std::unique_lock<std::mutex> lock(mutex_);
-        wake_.wait_until(lock, next, [this] { return stopping_.load(); });
+        wake_.wait_until(lock, start + period, [this] { return stopping_.load(); });
       }
     } catch (...) {
       status_ = -1;
@@ -446,6 +447,11 @@ extern "C" void *iris_capture_start_on(int fps, Callback frame, void *user,
   } catch (...) {
     return nullptr;
   }
+}
+
+extern "C" void iris_capture_timing(void *handle, IrisStageTiming *result) {
+  if (handle && result)
+    *result = static_cast<Capture *>(handle)->timing.snapshot();
 }
 
 extern "C" void iris_capture_stop(void *handle) {

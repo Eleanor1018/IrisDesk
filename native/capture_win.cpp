@@ -12,6 +12,7 @@
 #include <libyuv.h>
 #define IRIS_CAPTURE_API __declspec(dllexport)
 #include "capture_frame.hpp"
+#include "capture_timing.hpp"
 #include "cursor.hpp"
 
 #include <atomic>
@@ -147,6 +148,7 @@ struct Capture {
   libyuv::RotationMode rotation = libyuv::kRotate0;
   std::vector<unsigned char> rotated;
   iris::capture::Output output{};
+  iris::capture::Timing timing;
   int width = 0, height = 0;
   std::atomic<bool> stopping{false};
   std::atomic<int> status{0};
@@ -289,7 +291,7 @@ struct Capture {
       if (FAILED(result))
         return false;
       // Include GPU readback and conversion in the frame budget.
-      const auto next = Clock::now() + period;
+      const auto start = Clock::now();
       pointer.update(duplication.Get(), info);
       const bool copied = copy(image.Get());
       image.Reset();
@@ -301,8 +303,9 @@ struct Capture {
       if (stopping.load())
         break;
       output.emit(*nv12->Descriptor());
+      timing.record(start);
       nv12.reset();
-      std::this_thread::sleep_until(next);
+      std::this_thread::sleep_until(start + period);
     }
     return true;
   }
@@ -355,6 +358,11 @@ extern "C" void *iris_capture_start_on(
 extern "C" void *iris_capture_start_native_on(
     int fps, IrisNativeSample frame, void *user, uint64_t requested, IrisDisplay *selected) {
   return start_capture(fps, {nullptr, frame, user}, requested, selected);
+}
+
+extern "C" void iris_capture_timing(void *handle, IrisStageTiming *result) {
+  if (handle && result)
+    *result = static_cast<Capture *>(handle)->timing.snapshot();
 }
 
 extern "C" void iris_capture_stop(void *handle) {

@@ -186,6 +186,7 @@ pub fn run(
         status.path_detail = "";
         status.rtt = -1;
         status.fps = 0;
+        status.video_timing = Default::default();
         status.set(Phase::Connecting, "正在重新连接");
         status.reconnecting = true;
         return Ok(Exit::Network);
@@ -486,7 +487,11 @@ impl Session<'_> {
                     clipboard_at = now + Duration::from_millis(450);
                 }
                 if now.duration_since(stats_at) >= HEARTBEAT {
+                    let capture = self.capture.as_ref().map(Capture::timing);
+                    let present = self.view.as_ref().map(View::timing);
                     let mut s = self.status.lock().unwrap();
+                    s.video_timing.capture = capture.unwrap_or_default();
+                    s.video_timing.present = present.unwrap_or_default();
                     s.fps = (self.frames as f32 / now.duration_since(stats_at).as_secs_f32())
                         .round() as u32;
                     // Show what arrived instead of the original monitor size.

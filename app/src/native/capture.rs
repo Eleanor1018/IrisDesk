@@ -1,4 +1,5 @@
 use super::{CapturedFrame, Frame};
+use iris_link::model::StageTiming;
 use std::{
     collections::hash_map::DefaultHasher,
     ffi::c_void,
@@ -34,6 +35,7 @@ extern "C" {
     ) -> Handle;
     fn iris_capture_stop(ctx: Handle);
     fn iris_capture_status(ctx: Handle) -> i32;
+    fn iris_capture_timing(ctx: Handle, result: *mut StageTiming);
 }
 
 /// Opaque local identifier. Only expose session-scoped ordinals to a peer.
@@ -309,6 +311,14 @@ impl Capture {
         }
         Ok(())
     }
+    pub fn timing(&self) -> StageTiming {
+        let mut timing = StageTiming::default();
+        // SAFETY: capture stays open for the call. The native side only
+        // writes the three u64 fields of the repr(C) snapshot.
+        unsafe { iris_capture_timing(self.handle.as_ptr(), &mut timing) };
+        timing
+    }
+
     pub fn take(&self) -> Option<CapturedFrame> {
         self.frames.lock().unwrap().take()
     }

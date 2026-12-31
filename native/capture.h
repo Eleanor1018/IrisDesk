@@ -81,6 +81,13 @@ IRIS_CAPTURE_API void* iris_capture_start(
     void (*frame)(void* user, const unsigned char* nv12, int width, int height),
     void* user);
 
+/* Local, cumulative CPU-side handling through callback return. Serialized
+ * with stop. Excludes pacing and waits for the next capture notification. */
+typedef struct IrisStageTiming {
+    uint64_t samples, total_us, max_us;
+} IrisStageTiming;
+IRIS_CAPTURE_API void iris_capture_timing(void* handle, IrisStageTiming* result);
+
 IRIS_CAPTURE_API void iris_capture_stop(void* handle);
 
 IRIS_CAPTURE_API int iris_capture_status(void* handle); // 0 healthy/starting, -1 error or lost permission/secure desktop.

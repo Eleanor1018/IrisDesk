@@ -34,6 +34,7 @@
 #include <utility>
 
 #include "capture_pixel_buffer.hpp"
+#include "capture_timing.hpp"
 
 namespace iris_capture_mac {
 
@@ -108,6 +109,7 @@ namespace iris_capture_mac {
 
 struct API_AVAILABLE(macos(14.0)) MacCapture {
     iris::capture::Output output{};
+    iris::capture::Timing timing;
 
     IrisDisplay selected{};
     double expected_rotation = 0.0;
@@ -154,6 +156,7 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             fail_session();
             return;
         }
+        timing.record(now);
         next_emit_time = (sent_first_frame ? std::max(next_emit_time, now) : now) + frame_interval;
         sent_first_frame = true;
     }
@@ -484,13 +487,14 @@ static void* start_capture(int fps, iris::capture::Output output,
                     auto first = std::move(raw->pending);
                     if (first && !raw->stopping.load(std::memory_order_acquire) &&
                         raw->status.load(std::memory_order_acquire) == 0) {
+                        const auto now = iris_capture_mac::SteadyClock::now();
                         if (!raw->check_display_unchanged() ||
                             iris_capture_mac::is_session_locked_or_off_console()) {
                             raw->fail_session();
                             return;
                         }
                         auto pb = static_cast<CVPixelBufferRef>(first.Get()->payload.cv_pixel_buffer);
-                        raw->publish(pb, iris_capture_mac::SteadyClock::now());
+                        raw->publish(pb, now);
                     }
                 }
             });
@@ -510,6 +514,14 @@ void* iris_capture_start_on(int fps, iris::capture::PackedSample frame, void* us
 void* iris_capture_start_native_on(int fps, IrisNativeSample frame, void* user,
                                    uint64_t requested, IrisDisplay* selected) {
     return start_capture(fps, {nullptr, frame, user}, requested, selected);
+}
+
+void iris_capture_timing(void* handle, IrisStageTiming* result) {
+    if (@available(macOS 14.0, *)) {
+        if (handle && result) {
+            *result = static_cast<iris_capture_mac::MacCapture*>(handle)->timing.snapshot();
+        }
+    }
 }
 
 void iris_capture_stop(void* handle) {

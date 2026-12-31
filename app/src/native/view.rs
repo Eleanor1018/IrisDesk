@@ -1,6 +1,7 @@
 use super::{Frame, Latest};
 use crate::protocol::Action;
 use crossbeam_channel::{bounded, Receiver, Sender};
+use iris_link::model::StageTiming;
 use std::{
     cell::RefCell,
     ffi::c_void,
@@ -9,6 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::Instant,
 };
 
 #[repr(C)]
@@ -82,13 +84,22 @@ impl Window {
             ready: false,
         })
     }
-    fn pump(&mut self, frame: Option<Frame>, tx: &Sender<Feedback>) -> Option<()> {
+    fn pump(
+        &mut self,
+        frame: Option<Frame>,
+        tx: &Sender<Feedback>,
+        timing: &Mutex<StageTiming>,
+    ) -> Option<()> {
         let p = self.ptr.as_ptr();
         let first = !self.ready && frame.is_some();
         if let Some(f) = frame {
+            let start = Instant::now();
             if unsafe { iris_view_present(p, f.bytes.as_ptr(), f.width, f.height) } != 0 {
                 return None;
             }
+            // Count successful submissions, not queued or replaced frames.
+            let elapsed = start.elapsed();
+            timing.lock().unwrap().record(elapsed);
         }
         for _ in 0..128 {
             let mut e: Raw = unsafe { std::mem::zeroed() };
@@ -137,6 +148,7 @@ pub struct View {
     pixel: bool,
     layout: Arc<Mutex<Layout>>,
     frames: Latest,
+    timing: Arc<Mutex<StageTiming>>,
     scheduled: Arc<AtomicBool>,
     reset: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -152,12 +164,16 @@ impl View {
             pixel,
             layout: CALL_LAYOUT.with(Arc::clone),
             frames: Latest::default(),
+            timing: Arc::default(),
             scheduled: Arc::default(),
             reset: Arc::default(),
             failed: Arc::default(),
             tx,
             events,
         }
+    }
+    pub fn timing(&self) -> StageTiming {
+        *self.timing.lock().unwrap()
     }
     pub fn rearm(&self) {
         self.frames.take();
@@ -175,6 +191,7 @@ impl View {
         }
         let layout = self.layout.clone();
         let reset = self.reset.clone();
+        let timing = self.timing.clone();
         let (frames, tx, busy, failed, id, pixel) = (
             self.frames.clone(),
             self.tx.clone(),
@@ -201,7 +218,7 @@ impl View {
                     if changed {
                         window.ready = false;
                     }
-                    window.pump(next, &tx)
+                    window.pump(next, &tx, &timing)
                 });
                 if ok.is_none() {
                     failed.store(true, Ordering::Release);
