@@ -92,6 +92,22 @@ impl Input {
         self.change(key, down)
     }
 
+    /// Host-defined HID chord, independent of the viewer's Ctrl/Command
+    /// translation. Resolve the entire chord before emitting its first key.
+    pub fn shortcut(&mut self, codes: &[u16]) -> Result<()> {
+        let keys = codes
+            .iter()
+            .map(|&code| map_key(code, false))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("当前系统不支持此快捷键")?;
+        self.pause()?;
+        let pressed = keys.into_iter().try_for_each(|key| self.change(key, true));
+        // Release successful presses even if a later press failed. As for a
+        // normal input error, retain failed releases for a retry on drop.
+        let released = self.pause();
+        pressed.and(released)
+    }
+
     /// Committed IME text only. Navigation, tab and enter travel as key events.
     pub fn text(&mut self, text: &str) -> Result<()> {
         if text.is_empty() {
