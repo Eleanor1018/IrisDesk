@@ -336,6 +336,8 @@ struct Capture {
 extern "C" int iris_capture_displays(IrisDisplay *output, int capacity) {
   if (!output || capacity <= 0)
     return 0;
+  if (!interactive_desktop())
+    return -1;
   DisplayList list{output, capacity};
   return EnumDisplayMonitors(nullptr, nullptr, enumerate, reinterpret_cast<LPARAM>(&list))
       ? list.used : 0;
@@ -352,8 +354,11 @@ extern "C" void *iris_capture_start_on(
     return nullptr;
   try {
     auto capture = std::make_unique<Capture>();
-    if (!capture->open(requested))
+    if (!capture->open(requested)) {
+      if (!interactive_desktop())
+        selected->primary = -1;
       return nullptr;
+    }
     *selected = capture->selected;
     capture->worker = std::thread([self = capture.get(), fps, frame, user] {
       try {

@@ -55,7 +55,9 @@ typedef struct IrisDisplay {
     int primary;
 } IrisDisplay;
 
-/* Returns the number written, or zero on failure or portal-only desktops. */
+/* Returns the number written, zero while no outputs are available, or -1
+ * if the desktop/session is unauthorized. A failed explicit open may also
+ * set selected->primary to -1 to report an explicit authorization refusal. */
 IRIS_CAPTURE_API int iris_capture_displays(IrisDisplay* output, int capacity);
 
 /* Zero selects the default display. A missing explicit ID always fails.
