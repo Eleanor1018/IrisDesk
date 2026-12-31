@@ -149,29 +149,19 @@ use mock::{AppHandle, Manager, State, Input, clipboard, desktop, native, vault};
     # additional CA in the generated directory client, with hostname checks on.
     directory = repo / "crates/directory"
     copy = temp / "directory"
-    (copy / "src").mkdir(parents=True)
+    shutil.copytree(directory / "src", copy / "src")
     manifest = (directory / "Cargo.toml").read_text()
-    manifest = manifest.replace('path = "../', 'path = ' + crates)
-    (copy / "Cargo.toml").write_text(manifest + '\nnative-tls = "0.2"\n')
+    (copy / "Cargo.toml").write_text(manifest.replace('path = "../', 'path = ' + crates))
 
-    def trust_fixture(file, address):
-        client = (directory / "src" / file).read_text()
-        client = replace_once(client, "connect_async_with_config,", "connect_async_tls_with_config,")
-        client = replace_once(client, f"connect_async_with_config({address}, Some(config), true)", """{
-            let ca = std::fs::read(std::env::var("SSL_CERT_FILE").unwrap()).unwrap();
-            let tls = native_tls::TlsConnector::builder()
-                .add_root_certificate(native_tls::Certificate::from_pem(&ca).unwrap())
-                .build().unwrap();
-            let connector = tokio_tungstenite::Connector::NativeTls(tls);
-            connect_async_tls_with_config(ADDRESS, Some(config), true, Some(connector))
-        }""".replace("ADDRESS", address))
-        (copy / "src" / file).write_text(client)
-
-    trust_fixture("lib.rs", "url")
-    if local_desk_origin:
-        trust_fixture("desk.rs", 'format!("{base}/desk-v1")')
-    else:
-        shutil.copy(directory / "src/desk.rs", copy / "src")
+    # Both presence and device login now use this socket factory. Leave
+    # address racing, DNS names and certificate verification intact.
+    socket = copy / "src/socket.rs"
+    socket.write_text(replace_once(socket.read_text(), "native_tls::TlsConnector::new()", """{
+                let ca = std::fs::read(std::env::var("SSL_CERT_FILE").unwrap()).unwrap();
+                native_tls::TlsConnector::builder()
+                    .add_root_certificate(native_tls::Certificate::from_pem(&ca).unwrap())
+                    .build()
+            }"""))
     subprocess.run(cargo, check=True, cwd=temp, env=env)
     subprocess.run(cargo + ["--locked", "--manifest-path", str(repo / "server/Cargo.toml")],
                    check=True, cwd=temp, env=env)
