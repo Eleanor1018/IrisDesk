@@ -671,10 +671,8 @@ impl Session<'_> {
                 }
                 {
                     let mut status = self.status.lock().unwrap();
-                    // Paired retries already require a new clipboard decision
-                    // on a new call. A revoked keyboard cannot be re-approved here.
-                    status.view_only |= control_revoked;
                     status.request(self.share_clipboard, check)?;
+                    status.control_locked = control_revoked;
                     status.approval_expires = Some(self.deadline);
                 }
                 crate::native::request_attention(app);

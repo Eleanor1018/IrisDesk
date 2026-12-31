@@ -161,6 +161,9 @@ pub struct Status {
     pub clipboard_warning: String,
     pub reconnecting: bool,
     pub view_only: bool,
+    /// Applies only to the pending approval. It never restricts clipboard.
+    #[serde(skip)]
+    pub control_locked: bool,
     pub tools_focus: u32,
     pub tools_available: bool,
     pub approval_id: String,
@@ -195,6 +198,17 @@ fn seconds_left(expires: Instant, now: Instant) -> u64 {
 }
 
 impl Status {
+    /// The existing approval UI hides both switches for view-only sessions.
+    /// Project a control restriction onto the snapshot only if neither
+    /// permission is available. Keep the underlying policy independent.
+    pub fn snapshot(&self) -> Self {
+        let mut snapshot = self.clone();
+        if self.phase == Phase::Approval && self.control_locked && !self.clipboard_requested {
+            snapshot.view_only = true;
+        }
+        snapshot
+    }
+
     pub(crate) fn wait_for_invite(&mut self, invite: String, expires: Instant) {
         self.set(Phase::Waiting, "等待对方使用共享码");
         self.invite = invite;
@@ -249,10 +263,12 @@ impl Status {
                 .approval_expires
                 .is_none_or(|until| Instant::now() < until)
             && !(self.view_only && (control || clipboard))
+            && !(self.control_locked && control)
             && (!clipboard || self.clipboard_requested)
     }
 
     pub fn set(&mut self, phase: Phase, message: &str) {
+        self.control_locked = false;
         if phase != Phase::Approval {
             self.check_code.clear();
         }
@@ -365,6 +381,30 @@ mod tests {
         status.set(Phase::Connecting, "");
         assert!(!status.tools_available && !status.control_granted && !status.clipboard_granted);
         assert!(status.clipboard_warning.is_empty());
+    }
+
+    #[test]
+    fn control_denial_is_scoped_to_one_approval_and_keeps_clipboard_independent() {
+        let mut status = Status::default();
+        status.request(true, 123).unwrap();
+        status.control_locked = true;
+        let id = &status.approval_id;
+        assert!(status.permit(id, false, true));
+        assert!(!status.permit(id, true, false));
+        assert!(!status.permit(id, true, true));
+        let ui = status.snapshot();
+        assert!(!ui.view_only && ui.clipboard_requested);
+
+        status.request(false, 456).unwrap();
+        assert!(!status.control_locked);
+        status.control_locked = true;
+        assert!(status.snapshot().view_only);
+        assert!(!status.view_only);
+        assert!(status.permit(&status.approval_id, false, false));
+        status.set(Phase::Connecting, "");
+        assert!(!status.control_locked && !status.snapshot().view_only);
+        status.request(true, 789).unwrap();
+        assert!(status.permit(&status.approval_id, true, true));
     }
 
     #[test]
