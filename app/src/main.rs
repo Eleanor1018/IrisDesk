@@ -19,6 +19,7 @@ mod refresh;
 mod service;
 use iris_protocol as protocol;
 mod session;
+mod shortcuts;
 mod tools;
 mod transfer;
 mod vault;
@@ -93,7 +94,7 @@ fn status(
     devices: State<Devices>,
     hub: State<calls::Hub>,
 ) -> Result<Status, String> {
-    let mut s = service.status.lock().unwrap().clone();
+    let mut s = service.status.lock().unwrap().snapshot();
     s.devices = devices.list()?;
     s.peers = devices.peers()?;
     s.directory = devices.directory()?;
@@ -236,6 +237,7 @@ fn begin(
             let result: Result<(), String> =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut options = options;
+                    let revoked = Arc::new(tools::Revocations::default());
                     loop {
                         let login = if let Some(call) = paired.as_mut() {
                             let login = call.prepare(&mut options, &status, &stop)?;
@@ -257,6 +259,7 @@ fn begin(
                             session::Setup {
                                 login,
                                 introduction: introduction.take(),
+                                revoked: revoked.clone(),
                             },
                         )?;
                         if let session::Exit::Remote(reason) = exit {

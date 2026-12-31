@@ -195,6 +195,8 @@ class Wayland final : public Capture {
         if (control)
           state_ = 1;
         frame(user, pixels.bytes.data(), pixels.width(), pixels.height());
+        // Include the newest conversion and delivery, not the pacing wait.
+        timing.record(now - pixels.conversion);
         pixels.pending = false;
         next = now + period;
       }

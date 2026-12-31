@@ -4,6 +4,7 @@
 #include <spa/buffer/buffer.h>
 #include <spa/param/video/format-utils.h>
 
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -14,6 +15,7 @@ struct Pixels {
   spa_video_info_raw info{};
   std::vector<uint8_t> bytes;
   bool pending = false;
+  std::chrono::steady_clock::duration conversion{};
 
   int width() const { return info.size.width & ~1u; }
   int height() const { return info.size.height & ~1u; }
@@ -87,9 +89,11 @@ struct Pixels {
     auto convert = bgra ? libyuv::ARGBToNV12 : libyuv::ABGRToNV12;
     auto *source = static_cast<const uint8_t *>(plane.data) + chunk.offset;
     auto *y = bytes.data();
+    const auto start = std::chrono::steady_clock::now();
     if (convert(source, chunk.stride, y, width(), y + width() * height(),
                 width(), width(), height()) != 0)
       return false;
+    conversion = std::chrono::steady_clock::now() - start;
     pending = true;
     return true;
   }

@@ -26,17 +26,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <climits>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <new>
-#include <vector>
+#include <utility>
 
 #include "capture.h"
+#include "display_identity.hpp"
+#include "capture_pixel_buffer.hpp"
+#include "capture_timing.hpp"
 
 namespace iris_capture_mac {
 
@@ -44,27 +44,7 @@ struct API_AVAILABLE(macos(14.0)) MacCapture;
 
 namespace {
 
-using FrameCallback = void (*)(void*, const unsigned char*, int, int);
 using SteadyClock = std::chrono::steady_clock;
-
-bool compute_nv12_size(int width, int height, size_t* out_y_size, size_t* out_total_size) {
-    if (width < 2 || height < 2 || (width & 1) != 0 || (height & 1) != 0) {
-        return false;
-    }
-    const size_t w = static_cast<size_t>(width);
-    const size_t h = static_cast<size_t>(height);
-    if (w > std::numeric_limits<size_t>::max() / h) {
-        return false;
-    }
-    const size_t y_size = w * h;
-    const size_t uv_size = y_size / 2;
-    if (y_size > std::numeric_limits<size_t>::max() - uv_size) {
-        return false;
-    }
-    *out_y_size = y_size;
-    *out_total_size = y_size + uv_size;
-    return true;
-}
 
 bool describe_display(CGDirectDisplayID display_id, IrisDisplay& result) {
     if (!CGDisplayIsActive(display_id) ||
@@ -88,7 +68,12 @@ bool describe_display(CGDirectDisplayID display_id, IrisDisplay& result) {
         return false;
     }
     // Quartz input uses logical display bounds, independently of Retina scaling.
-    result = {display_id, static_cast<int>(bounds.origin.x), static_cast<int>(bounds.origin.y),
+    iris::display::Identity panel;
+    panel.add(CGDisplayVendorNumber(display_id));
+    panel.add(CGDisplayModelNumber(display_id));
+    panel.add(CGDisplaySerialNumber(display_id));
+    const uint64_t output = (panel.id() << 32) | display_id;
+    result = {output, static_cast<int>(bounds.origin.x), static_cast<int>(bounds.origin.y),
               static_cast<int>(bounds.size.width), static_cast<int>(bounds.size.height),
               static_cast<int>(pw), static_cast<int>(ph), CGDisplayIsMain(display_id) ? 1 : 0};
     return true;
@@ -117,33 +102,6 @@ bool is_session_locked_or_off_console() {
     return unavailable;
 }
 
-class PixelBufferReadLock {
-  public:
-    explicit PixelBufferReadLock(CVPixelBufferRef pb) : pb_(pb) {
-        if (pb_ != nullptr) {
-            locked_ =
-                (CVPixelBufferLockBaseAddress(pb_, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
-        }
-    }
-    ~PixelBufferReadLock() { unlock(); }
-
-    PixelBufferReadLock(const PixelBufferReadLock&) = delete;
-    PixelBufferReadLock& operator=(const PixelBufferReadLock&) = delete;
-
-    bool locked() const { return locked_; }
-
-    void unlock() {
-        if (locked_ && pb_ != nullptr) {
-            CVPixelBufferUnlockBaseAddress(pb_, kCVPixelBufferLock_ReadOnly);
-            locked_ = false;
-        }
-    }
-
-  private:
-    CVPixelBufferRef pb_ = nullptr;
-    bool locked_ = false;
-};
-
 } // namespace
 
 } // namespace iris_capture_mac
@@ -157,25 +115,24 @@ API_AVAILABLE(macos(14.0))
 namespace iris_capture_mac {
 
 struct API_AVAILABLE(macos(14.0)) MacCapture {
-    FrameCallback frame_cb = nullptr;
-    void* user_data = nullptr;
+    iris::capture::Output output{};
+    iris::capture::Timing timing;
+    iris::capture::PixelBuffers pixels;
 
     IrisDisplay selected{};
     double expected_rotation = 0.0;
 
     int width = 0;
     int height = 0;
-    size_t y_size = 0;
 
     std::chrono::nanoseconds frame_interval{0};
     std::chrono::nanoseconds pacing_jitter{0};
 
     // Accessed only on sample_queue once stream is active.
     bool ready = false;
-    bool has_pending_first_frame = false;
+    minirtc::NativeVideoFrameRef pending;
     bool sent_first_frame = false;
     SteadyClock::time_point next_emit_time{};
-    std::vector<uint8_t> nv12_buf;
 
     std::atomic<bool> stopping{false};
     std::atomic<int> status{0};
@@ -187,7 +144,8 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
     bool check_display_unchanged() const {
         const auto id = static_cast<CGDirectDisplayID>(selected.id);
         IrisDisplay now{};
-        return describe_display(id, now) &&
+        return describe_display(id, now) && now.id == selected.id &&
+               now.primary == selected.primary &&
                now.x == selected.x && now.y == selected.y &&
                now.width == selected.width && now.height == selected.height &&
                now.pixel_width == selected.pixel_width && now.pixel_height == selected.pixel_height &&
@@ -198,69 +156,25 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
         status.store(-1, std::memory_order_release);
     }
 
-    bool copy_nv12_from_pixel_buffer(CVPixelBufferRef pb) {
-        if (pb == nullptr) {
-            return false;
-        }
-        if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-            return false;
-        }
-        if (!CVPixelBufferIsPlanar(pb) || CVPixelBufferGetPlaneCount(pb) != 2) {
-            return false;
-        }
+    void stop_for_layout() {
+        // Permission/lock failures are sticky, including a user stop racing
+        // a mode set or a late sample callback.
+        int healthy = 0;
+        status.compare_exchange_strong(healthy, IRIS_CAPTURE_LAYOUT_CHANGED);
+    }
 
-        const size_t w = static_cast<size_t>(width);
-        const size_t h = static_cast<size_t>(height);
-        const size_t uv_rows = h / 2;
-
-        if (CVPixelBufferGetWidth(pb) != w || CVPixelBufferGetHeight(pb) != h) {
-            return false;
+    void publish(CVPixelBufferRef pb, SteadyClock::time_point now) {
+        if (stopping.load(std::memory_order_acquire) ||
+            status.load(std::memory_order_acquire) != 0) {
+            return;
         }
-        if (CVPixelBufferGetWidthOfPlane(pb, 0) != w ||
-            CVPixelBufferGetHeightOfPlane(pb, 0) != h) {
-            return false;
+        if (!pixels.deliver(output, pb, width, height)) {
+            fail_session();
+            return;
         }
-        if (CVPixelBufferGetWidthOfPlane(pb, 1) != w / 2 ||
-            CVPixelBufferGetHeightOfPlane(pb, 1) != uv_rows) {
-            return false;
-        }
-
-        PixelBufferReadLock lock(pb);
-        if (!lock.locked()) {
-            return false;
-        }
-
-        const auto* src_y = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
-        const auto* src_uv = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
-        const size_t src_y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
-        const size_t src_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
-
-        if (src_y == nullptr || src_uv == nullptr ||
-            src_y_stride < w || src_uv_stride < w) {
-            return false;
-        }
-
-        uint8_t* dst_y = nv12_buf.data();
-        uint8_t* dst_uv = dst_y + y_size;
-
-        if (src_y_stride == w) {
-            std::memcpy(dst_y, src_y, y_size);
-        } else {
-            for (size_t row = 0; row < h; ++row) {
-                std::memcpy(dst_y + row * w, src_y + row * src_y_stride, w);
-            }
-        }
-
-        if (src_uv_stride == w) {
-            std::memcpy(dst_uv, src_uv, uv_rows * w);
-        } else {
-            for (size_t row = 0; row < uv_rows; ++row) {
-                std::memcpy(dst_uv + row * w, src_uv + row * src_uv_stride, w);
-            }
-        }
-
-        lock.unlock();
-        return true;
+        timing.record(now);
+        next_emit_time = (sent_first_frame ? std::max(next_emit_time, now) : now) + frame_interval;
+        sent_first_frame = true;
     }
 
     // Always invoked on sample_queue.
@@ -294,7 +208,10 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             return;
         }
         if (frame_status == SCFrameStatusSuspended || frame_status == SCFrameStatusStopped) {
-            fail_session();
+            if (is_session_locked_or_off_console() || check_display_unchanged())
+                fail_session();
+            else
+                stop_for_layout();
             return;
         }
         if (frame_status != SCFrameStatusComplete) {
@@ -308,8 +225,12 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             }
         }
 
-        if (!check_display_unchanged() || is_session_locked_or_off_console()) {
+        if (is_session_locked_or_off_console()) {
             fail_session();
+            return;
+        }
+        if (!check_display_unchanged()) {
+            stop_for_layout();
             return;
         }
 
@@ -317,29 +238,17 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
         if (pb == nullptr) {
             return;
         }
-        if (!copy_nv12_from_pixel_buffer(pb)) {
-            fail_session();
-            return;
-        }
-
-        if (stopping.load(std::memory_order_acquire)) {
-            return;
-        }
-
         if (!ready) {
-            // Buffer the latest complete frame until startCapture confirms success.
-            has_pending_first_frame = true;
+            // startCapture can still fail. Hold just the newest surface until
+            // success, and never call into Rust from a failed start.
+            const auto descriptor = minirtc::DescribePixelBuffer(pb);
+            pending = minirtc::NativeVideoFrameRef(&descriptor);
+            if (!pending) {
+                fail_session();
+            }
             return;
         }
-
-        if (!sent_first_frame) {
-            sent_first_frame = true;
-            next_emit_time = now + frame_interval;
-        } else {
-            next_emit_time = std::max(next_emit_time, now) + frame_interval;
-        }
-
-        frame_cb(user_data, nv12_buf.data(), width, height);
+        publish(pb, now);
     }
 };
 
@@ -386,10 +295,13 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
 
 - (void)stream:(SCStream*)stream didStopWithError:(NSError*)error {
     (void)stream;
-    (void)error;
     std::lock_guard<std::mutex> lock(_mu);
     if (_capture != nullptr && !_capture->stopping.load(std::memory_order_acquire)) {
-        _capture->fail_session();
+        if (error.code == SCStreamErrorUserStopped || error.code == SCStreamErrorUserDeclined ||
+            iris_capture_mac::is_session_locked_or_off_console() || _capture->check_display_unchanged())
+            _capture->fail_session();
+        else
+            _capture->stop_for_layout();
     }
 }
 
@@ -398,6 +310,10 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
 extern "C" {
 
 int iris_capture_displays(IrisDisplay* output, int capacity) {
+    if (!CGPreflightScreenCaptureAccess() ||
+        iris_capture_mac::is_session_locked_or_off_console()) {
+        return -1;
+    }
     CGDirectDisplayID ids[32];
     uint32_t count = 0;
     if (!output || capacity <= 0 || CGGetActiveDisplayList(32, ids, &count) != kCGErrorSuccess) {
@@ -412,14 +328,14 @@ int iris_capture_displays(IrisDisplay* output, int capacity) {
     return used;
 }
 
-void* iris_capture_start(int fps, iris_capture_mac::FrameCallback frame, void* user) {
+void* iris_capture_start(int fps, iris::capture::PackedSample frame, void* user) {
     IrisDisplay selected{};
     return iris_capture_start_on(fps, frame, user, 0, &selected);
 }
 
-void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void* user,
-                            uint64_t requested, IrisDisplay* selected) {
-    if (fps <= 0 || frame == nullptr || !selected || requested > UINT32_MAX) {
+static void* start_capture(int fps, iris::capture::Output output,
+                           uint64_t requested, IrisDisplay* selected) {
+    if (fps <= 0 || (!output.packed && !output.native) || !selected) {
         return nullptr;
     }
 
@@ -427,18 +343,21 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
         @autoreleasepool {
             // Preflight Screen Recording permission; explicitly request only on start.
             if (!CGPreflightScreenCaptureAccess()) {
-                if (!CGRequestScreenCaptureAccess() || !CGPreflightScreenCaptureAccess()) {
+                if (requested || !CGRequestScreenCaptureAccess() || !CGPreflightScreenCaptureAccess()) {
+                    selected->primary = -1;
                     return nullptr;
                 }
             }
 
             if (iris_capture_mac::is_session_locked_or_off_console()) {
+                selected->primary = -1;
                 return nullptr;
             }
 
             const auto display_id = requested ? static_cast<CGDirectDisplayID>(requested)
                                                : CGMainDisplayID();
-            if (!iris_capture_mac::describe_display(display_id, *selected)) {
+            if (!iris_capture_mac::describe_display(display_id, *selected) ||
+                (requested && requested != selected->id)) {
                 return nullptr;
             }
             const size_t phys_w = selected->pixel_width;
@@ -447,9 +366,8 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
 
             const int even_w = static_cast<int>(phys_w & ~static_cast<size_t>(1));
             const int even_h = static_cast<int>(phys_h & ~static_cast<size_t>(1));
-            size_t y_size = 0;
-            size_t total_size = 0;
-            if (!iris_capture_mac::compute_nv12_size(even_w, even_h, &y_size, &total_size)) {
+            if (even_w < 2 || even_h < 2 || even_w > 16384 || even_h > 16384 ||
+                even_w * even_h > 40000000) {
                 return nullptr;
             }
 
@@ -470,6 +388,9 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
                 return nullptr;
             }
             if (content_error != nil || shareable_content == nil) {
+                if (content_error.code == SCStreamErrorUserDeclined ||
+                    content_error.code == SCStreamErrorUserStopped)
+                    selected->primary = -1;
                 return nullptr;
             }
 
@@ -487,18 +408,15 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
             std::unique_ptr<iris_capture_mac::MacCapture> ctx;
             try {
                 ctx = std::make_unique<iris_capture_mac::MacCapture>();
-                ctx->nv12_buf.resize(total_size);
             } catch (...) {
                 return nullptr;
             }
 
-            ctx->frame_cb = frame;
-            ctx->user_data = user;
+            ctx->output = output;
             ctx->selected = *selected;
             ctx->expected_rotation = rotation;
             ctx->width = even_w;
             ctx->height = even_h;
-            ctx->y_size = y_size;
 
             const int64_t interval_ns =
                 std::max<int64_t>(1, 1000000000LL / static_cast<int64_t>(fps));
@@ -532,7 +450,9 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
             config.minimumFrameInterval = CMTimeMake(1, static_cast<int32_t>(fps));
             config.showsCursor = YES;
             config.capturesAudio = NO;
-            config.queueDepth = 3;
+            // Allow for a retained refresh, the latest sample and in-flight
+            // encoding while ScreenCaptureKit produces the next surface.
+            config.queueDepth = output.native ? iris::capture::PixelBuffers::queue_depth : 3;
             config.scalesToFit = NO;
 
             // If physical display has an odd dimension, crop 1 physical pixel instead of scaling.
@@ -579,6 +499,9 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
             const long wait_rc = dispatch_semaphore_wait(
                 start_sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
             if (wait_rc != 0 || start_error != nil) {
+                if (wait_rc == 0 && (start_error.code == SCStreamErrorUserDeclined ||
+                                     start_error.code == SCStreamErrorUserStopped))
+                    selected->primary = -1;
                 ctx->stopping.store(true, std::memory_order_release);
                 if (wait_rc != 0) {
                     dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);
@@ -600,14 +523,17 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
             dispatch_async(raw->sample_queue, ^{
                 @autoreleasepool {
                     raw->ready = true;
-                    if (raw->has_pending_first_frame &&
-                        !raw->stopping.load(std::memory_order_acquire) &&
+                    auto first = std::move(raw->pending);
+                    if (first && !raw->stopping.load(std::memory_order_acquire) &&
                         raw->status.load(std::memory_order_acquire) == 0) {
-                        raw->has_pending_first_frame = false;
-                        raw->sent_first_frame = true;
-                        raw->next_emit_time =
-                            iris_capture_mac::SteadyClock::now() + raw->frame_interval;
-                        raw->frame_cb(raw->user_data, raw->nv12_buf.data(), raw->width, raw->height);
+                        const auto now = iris_capture_mac::SteadyClock::now();
+                        if (!raw->check_display_unchanged() ||
+                            iris_capture_mac::is_session_locked_or_off_console()) {
+                            raw->fail_session();
+                            return;
+                        }
+                        auto pb = static_cast<CVPixelBufferRef>(first.Get()->payload.cv_pixel_buffer);
+                        raw->publish(pb, now);
                     }
                 }
             });
@@ -617,6 +543,24 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
     }
 
     return nullptr;
+}
+
+void* iris_capture_start_on(int fps, iris::capture::PackedSample frame, void* user,
+                            uint64_t requested, IrisDisplay* selected) {
+    return start_capture(fps, {frame, nullptr, user}, requested, selected);
+}
+
+void* iris_capture_start_native_on(int fps, IrisNativeSample frame, void* user,
+                                   uint64_t requested, IrisDisplay* selected) {
+    return start_capture(fps, {nullptr, frame, user}, requested, selected);
+}
+
+void iris_capture_timing(void* handle, IrisStageTiming* result) {
+    if (@available(macOS 14.0, *)) {
+        if (handle && result) {
+            *result = static_cast<iris_capture_mac::MacCapture*>(handle)->timing.snapshot();
+        }
+    }
 }
 
 void iris_capture_stop(void* handle) {
@@ -669,16 +613,16 @@ int iris_capture_status(void* handle) {
     if (@available(macOS 14.0, *)) {
         @autoreleasepool {
             auto* ctx = static_cast<iris_capture_mac::MacCapture*>(handle);
-            if (ctx->status.load(std::memory_order_acquire) != 0) {
-                return -1;
-            }
             if (!CGPreflightScreenCaptureAccess() ||
-                iris_capture_mac::is_session_locked_or_off_console() ||
-                !ctx->check_display_unchanged()) {
+                iris_capture_mac::is_session_locked_or_off_console()) {
                 ctx->fail_session();
                 return -1;
             }
-            return 0;
+            // SCStream can stop before its next sample on a mode change.
+            if (!ctx->check_display_unchanged()) {
+                ctx->stop_for_layout();
+            }
+            return ctx->status.load(std::memory_order_acquire);
         }
     }
 

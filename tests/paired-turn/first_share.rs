@@ -57,6 +57,57 @@ pub(super) fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
     assert_eq!(remote.snapshot().message, "对方已结束会话");
 }
 
+fn hotplug(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
+    use mock::native::{
+        HOLD_SECOND_CAPTURE, MODE_CHANGED, REBOUND, REOPEN_ATTEMPTS, RESIZED, THIRD_ATTACHED,
+    };
+    let bus = &host.state::<Controller>().tools;
+    let before = bus.snapshot().unwrap().token;
+    THIRD_ATTACHED.store(true, SeqCst);
+    wait(
+        "new output invalidates screen grant",
+        host,
+        viewer,
+        |_, _| bus.endpoint(&before).is_err(),
+    );
+    let expanded = bus.snapshot().unwrap().token;
+    THIRD_ATTACHED.store(false, SeqCst);
+    wait("removed spare output", host, viewer, |_, _| {
+        bus.endpoint(&expanded).is_err()
+    });
+    assert_eq!(CAPTURES.load(SeqCst), 1);
+    assert!(!REBOUND.load(SeqCst));
+
+    // Keep both the replacement capture and presentation pending. Mouse and
+    // key events for the previous geometry must not reach the new output.
+    let unchanged = bus.snapshot().unwrap().token;
+    HOLD_SECOND_CAPTURE.store(true, SeqCst);
+    HOLD_PRESENTATION.store(true, SeqCst);
+    MODE_CHANGED.store(true, SeqCst);
+    wait("released old geometry", host, viewer, |_, _| {
+        bus.endpoint(&unchanged).is_err() && REOPEN_ATTEMPTS.load(SeqCst) > 0
+    });
+    viewer.input(Action::Text("stale".into()));
+    wait("retried transient modes", host, viewer, |_, _| {
+        REOPEN_ATTEMPTS.load(SeqCst) == 4
+    });
+    assert!(!REBOUND.load(SeqCst));
+    HOLD_SECOND_CAPTURE.store(false, SeqCst);
+    wait("remapped second output", host, viewer, |_, _| {
+        REBOUND.load(SeqCst)
+    });
+    let current = bus.endpoint(&bus.snapshot().unwrap().token)?;
+    assert!(bus.pause(&current).is_err());
+    HOLD_PRESENTATION.store(false, SeqCst);
+    wait("resized display presented", host, viewer, |_, _| {
+        RESIZED.load(SeqCst) && bus.pause(&current).is_ok()
+    });
+    assert_eq!(STARTS.load(SeqCst), 1);
+    assert_eq!(CAPTURES.load(SeqCst), 1);
+    assert_eq!(*RECEIVED.lock().unwrap(), probe());
+    Ok(())
+}
+
 fn tools_roundtrip(
     host: &AppHandle,
     viewer: &AppHandle,
@@ -107,7 +158,7 @@ fn tools_roundtrip(
         |_, _| h.pause(&host_tools).is_ok(),
     );
     host_tools.send(Command::Audio(false))?;
-    host_tools.send(Command::AllowSwitch(false))?;
+    hotplug(host, viewer)?;
     let mut expected = probe().to_vec();
     assert_eq!(*RECEIVED.lock().unwrap(), expected);
     for (i, (source, dest)) in [(v, h), (h, v)].into_iter().enumerate() {
@@ -180,6 +231,41 @@ fn tools_roundtrip(
         assert_eq!(std::fs::read(out).unwrap(), content);
     }
     println!("desktop tools: audio packets, screen switch, bidirectional file saves passed");
+    use protocol::{Permission, Shortcut};
+    let binding = shortcuts::bindings(Some(shortcuts::local_profile(true)))
+        .iter()
+        .find(|b| b.id == Shortcut::SwitchApp)
+        .unwrap();
+    let current = v.endpoint(&v.snapshot().unwrap().token)?;
+    current.shortcut(binding.id)?;
+    expected.extend(binding.codes.iter().map(|k| Action::Key(*k, true)));
+    expected.extend(binding.codes.iter().rev().map(|k| Action::Key(*k, false)));
+    wait(
+        "approved shortcut on the replacement display",
+        host,
+        viewer,
+        |_, _| *RECEIVED.lock().unwrap() == expected,
+    );
+    h.revoke(&h.snapshot().unwrap().token, Permission::Control)?;
+    wait(
+        "live keyboard revocation without ending video",
+        host,
+        viewer,
+        |local, remote| {
+            local.phase == Phase::Streaming
+                && remote.phase == Phase::Streaming
+                && !local.control_granted
+                && !remote.control_granted
+                && INPUTS.load(SeqCst) == 0
+        },
+    );
+    // A command queued by a stale menu must never reach the old injector.
+    let _ = current.shortcut(binding.id);
+    assert!(v
+        .endpoint(&v.snapshot().unwrap().token)?
+        .shortcut(binding.id)
+        .is_err());
+    println!("desktop tools: shortcut and live input revocation passed");
     Ok(expected)
 }
 fn relay_roundtrip(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
@@ -293,6 +379,7 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
     );
     let authorized_inputs = tools_roundtrip(&host, &viewer, root.path())?;
     end(&host, &viewer, Role::Viewer);
+    mock::native::MODE_CHANGED.store(false, SeqCst);
     relay_roundtrip(&host, &viewer)?;
     calls::dial_peer(
         viewer.clone(),

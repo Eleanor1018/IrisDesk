@@ -24,7 +24,8 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False, local_desk_origin=None):
+def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False, local_desk_origin=None,
+          require_tiles=False):
     # All harness sources and the transient Cargo lock are outside the repository.
     crates = json.dumps(str(repo / "crates") + "/", ensure_ascii=False)[:-1]
     manifest = (HERE / "Cargo.toml.in").read_text().replace('"iris/crates/', crates)
@@ -54,7 +55,7 @@ def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False
 extern crate self as tauri;
 extern crate self as iris_input;
 mod mock;
-use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
+use mock::{AppHandle, Manager, State, Input, clipboard, desktop, native, vault};
 """
     main = replace_once(main, "use tauri::{Manager, State};", "")
     main = head + main.replace("#[tauri::command]", "") + (HERE / "scenario.rs").read_text()
@@ -65,13 +66,17 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
         main = replace_once(main, "fn main() -> Result<(), String> {",
                             "fn desktop() -> Result<(), String> {")
         main += "\nfn main() -> Result<(), String> { mobile::run() }\n"
+    if require_tiles:
+        # A second high-contrast H.264 frame alone cannot prove repair.
+        main = replace_once(main, "reported && detail::refined()",
+                            "reported && detail::refined() && detail::REPAIRED.load(SeqCst)")
     (src / "main.rs").write_text(main)
     shutil.copy(HERE / "mock.rs", src)
     shutil.copy(HERE / "first_share.rs", src)
     shutil.copy(HERE / "desk_live.rs", src)
     shutil.copy(HERE / "detail.rs", src)
     shutil.copy(HERE / "latency.rs", src)
-    for name in ("refresh.rs", "service.rs", "tools.rs", "transfer.rs"):
+    for name in ("refresh.rs", "service.rs", "shortcuts.rs", "tools.rs", "transfer.rs"):
         shutil.copy(app / name, src)
     wake = (app / "wake.rs").read_text().replace("#[tauri::command]", "")
     # Even a regression in relay authorization cannot send a LAN broadcast.
@@ -79,6 +84,20 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     (src / "wake.rs").write_text(wake)
     for file in ("session.rs", "calls.rs", "devices.rs", "desk.rs"):
         body = (app / file).read_text().replace("#[tauri::command]", "")
+        if require_tiles and file == "session.rs":
+            # Observe the real idle presentation path only in the generated
+            # harness. No changes to packet flow, codec, or timing thresholds.
+            # Session::present shadows "next" after detail_viewer.present:
+            # first snapshot the decoder input, then inspect the view output.
+            anchor = "let next = self.transport.peer.take();"
+            body = replace_once(body, anchor, anchor + " let idle = next.is_none();")
+            body = replace_once(body, "view.tick(next)?;", """
+                let repaired = idle && next.is_some();
+                view.tick(next)?;
+                if repaired {
+                    crate::detail::REPAIRED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            """)
         if force_both and file == "calls.rs":
             # Match the viewer's forced policy on the fixture's host as well.
             body = replace_once(body, "relay: false,", "relay: true,")
@@ -149,29 +168,19 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     # additional CA in the generated directory client, with hostname checks on.
     directory = repo / "crates/directory"
     copy = temp / "directory"
-    (copy / "src").mkdir(parents=True)
+    shutil.copytree(directory / "src", copy / "src")
     manifest = (directory / "Cargo.toml").read_text()
-    manifest = manifest.replace('path = "../', 'path = ' + crates)
-    (copy / "Cargo.toml").write_text(manifest + '\nnative-tls = "0.2"\n')
+    (copy / "Cargo.toml").write_text(manifest.replace('path = "../', 'path = ' + crates))
 
-    def trust_fixture(file, address):
-        client = (directory / "src" / file).read_text()
-        client = replace_once(client, "connect_async_with_config,", "connect_async_tls_with_config,")
-        client = replace_once(client, f"connect_async_with_config({address}, Some(config), true)", """{
-            let ca = std::fs::read(std::env::var("SSL_CERT_FILE").unwrap()).unwrap();
-            let tls = native_tls::TlsConnector::builder()
-                .add_root_certificate(native_tls::Certificate::from_pem(&ca).unwrap())
-                .build().unwrap();
-            let connector = tokio_tungstenite::Connector::NativeTls(tls);
-            connect_async_tls_with_config(ADDRESS, Some(config), true, Some(connector))
-        }""".replace("ADDRESS", address))
-        (copy / "src" / file).write_text(client)
-
-    trust_fixture("lib.rs", "url")
-    if local_desk_origin:
-        trust_fixture("desk.rs", 'format!("{base}/desk-v1")')
-    else:
-        shutil.copy(directory / "src/desk.rs", copy / "src")
+    # Both presence and device login now use this socket factory. Leave
+    # address racing, DNS names and certificate verification intact.
+    socket = copy / "src/socket.rs"
+    socket.write_text(replace_once(socket.read_text(), "native_tls::TlsConnector::new()", """{
+                let ca = std::fs::read(std::env::var("SSL_CERT_FILE").unwrap()).unwrap();
+                native_tls::TlsConnector::builder()
+                    .add_root_certificate(native_tls::Certificate::from_pem(&ca).unwrap())
+                    .build()
+            }"""))
     subprocess.run(cargo, check=True, cwd=temp, env=env)
     subprocess.run(cargo + ["--locked", "--manifest-path", str(repo / "server/Cargo.toml")],
                    check=True, cwd=temp, env=env)
@@ -442,6 +451,8 @@ def main():
                         help="start from empty profiles, share by code, then call from the directory")
     parser.add_argument("--software-host", action="store_true",
                         help="disable hardware encoding on the static-text host only")
+    parser.add_argument("--require-tiles", action="store_true",
+                        help="also require a post-decode lossless tile presentation on the healthy relay")
     text = parser.add_mutually_exclusive_group()
     sizes = ["1920x1080", "2560x1600", "2940x1912"]
     text.add_argument("--static-text", nargs="?", const="1920x1080", choices=sizes,
@@ -468,6 +479,8 @@ def main():
     if options.interaction_latency and any((options.mobile, options.first_share, text_size,
                                             options.fail_once, options.handover)):
         parser.error("--interaction-latency requires a dedicated desktop session without interruption")
+    if options.require_tiles and not text_size:
+        parser.error("--require-tiles requires --static-text or --scroll-text")
     if options.software_host and not options.static_text:
         parser.error("--software-host requires --static-text")
     if options.mobile:
@@ -506,13 +519,16 @@ def main():
         target = (options.target_dir or temp / "target").resolve()
         allocation = options.fail_once == "allocation"
         force_both = options.slow_turn or allocation or text_size or options.mobile or options.interaction_latency
-        build(repo, temp, target, options.fail_once, force_both, mobile=options.mobile)
+        build(repo, temp, target, options.fail_once, force_both, mobile=options.mobile,
+              require_tiles=options.require_tiles)
         network = Network(options.handover, str(source) if source else None,
                           options.slow_turn, options.stop_offline, allocation, options.first_share,
                           text_size, options.software_host, scroll=bool(options.scroll_text),
                           ipv6_wss=options.ipv6_wss, interaction_latency=options.interaction_latency)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
+        if options.require_tiles:
+            print("PASS presented lossless text tiles after native video settled")
         if options.fail_once and not (temp / "failed-once").exists():
             raise RuntimeError("Requested fault did not exercise a retry")
         if allocation:

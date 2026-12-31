@@ -9,12 +9,14 @@ struct Trace {
     scroll: Vec<(i32, i32)>,
     text: String,
     fail_next: bool,
+    fail_after: Option<usize>,
 }
 
 impl Device for Rc<RefCell<Trace>> {
     fn send(&mut self, event: Event<'_>, _: &[Control]) -> Result<()> {
         let mut trace = self.borrow_mut();
-        if std::mem::take(&mut trace.fail_next) {
+        if std::mem::take(&mut trace.fail_next) || trace.fail_after == Some(trace.controls.len()) {
+            trace.fail_after = None;
             return Err("mock failure".into());
         }
         match event {
@@ -25,6 +27,71 @@ impl Device for Rc<RefCell<Trace>> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn shortcuts_release_prior_keys_and_drag_then_use_the_target_layout() {
+    let (mut input, trace) = fixture();
+    input.set_remote_mac(!cfg!(target_os = "macos"));
+    input.key(224, true).unwrap();
+    input.button(0, 0, 1, true).unwrap();
+    input.shortcut(&[224, 225, 41]).unwrap();
+    let key = |usb| map_key(usb, false).unwrap();
+    assert_eq!(
+        trace.borrow().controls,
+        [
+            (key(227), true),
+            (Control::Button(1), true),
+            (Control::Button(1), false),
+            (key(227), false),
+            (key(224), true),
+            (key(225), true),
+            (key(41), true),
+            (key(41), false),
+            (key(225), false),
+            (key(224), false),
+        ]
+    );
+    assert!(input.held.is_empty());
+    input.key(224, true).unwrap();
+    assert_eq!(input.held, [key(227)]);
+}
+
+#[test]
+fn failed_shortcut_must_pass_a_release_check_before_input_can_continue() {
+    let (mut input, trace) = fixture();
+    // Both downs succeed, then the target key fails to lift.
+    trace.borrow_mut().fail_after = Some(2);
+    assert!(input.shortcut(&[226, 43]).is_err());
+    assert_eq!(input.held, [map_key(43, false).unwrap()]);
+    trace.borrow_mut().fail_next = true;
+    assert!(input.pause().is_err());
+    assert!(!input.held.is_empty());
+    input.pause().unwrap();
+    assert!(input.held.is_empty());
+    input.shortcut(&[226, 43]).unwrap();
+    assert!(input.held.is_empty());
+}
+
+#[test]
+fn shortcuts_validate_before_pressing_and_unwind_partial_failures() {
+    let (mut input, trace) = fixture();
+    assert!(input.shortcut(&[226, 0]).is_err());
+    assert!(trace.borrow().controls.is_empty());
+    let alt = map_key(226, false).unwrap();
+    trace.borrow_mut().fail_after = Some(1);
+    assert!(input.shortcut(&[226, 43]).is_err());
+    assert_eq!(trace.borrow().controls, [(alt, true), (alt, false)]);
+    assert!(input.held.is_empty());
+    trace.borrow_mut().fail_after = Some(4);
+    assert!(input.shortcut(&[226, 43]).is_err());
+    let tab = map_key(43, false).unwrap();
+    assert_eq!(input.held, [tab]);
+    drop(input);
+    assert_eq!(
+        &trace.borrow().controls[2..],
+        [(alt, true), (tab, true), (alt, false), (tab, false)]
+    );
 }
 
 fn fixture() -> (Input, Rc<RefCell<Trace>>) {

@@ -5,15 +5,17 @@ use crate::{
     clipboard::Clipboard,
     devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
-    native::{Capture, Feedback, Frame, View},
-    protocol::{Action, EndReason, Message},
+    native::{Capture, CapturedFrame, Feedback, Frame, View},
+    protocol::{Action, DesktopProfile, Detail, EndReason, Message, Permission, Shortcut},
     refresh::Refresh,
-    tools::{Bus, Command, Tools},
+    shortcuts,
+    tools::{Bus, Command, Revocations, ToolAccess, Tools},
     transport::{Transport, ViewerLogin},
     Controller,
 };
 use crossbeam_channel::Receiver;
 use iris_input::Input;
+use iris_link::detail;
 use iris_session::{Health, Step, HEARTBEAT};
 use std::{
     sync::{
@@ -34,6 +36,33 @@ pub enum Exit {
     Network,
 }
 
+struct Reopening {
+    output: u64,
+    deadline: Instant,
+    retry_at: Instant,
+}
+
+impl Reopening {
+    fn new(output: u64, now: Instant) -> Self {
+        Self {
+            output,
+            deadline: now + Duration::from_secs(10),
+            retry_at: now + Duration::from_millis(250),
+        }
+    }
+
+    fn check_deadline(&self, now: Instant) -> Result<(), String> {
+        if now >= self.deadline {
+            return Err("无法恢复原显示器，已停止共享".into());
+        }
+        Ok(())
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.retry_at = now + Duration::from_millis(400);
+    }
+}
+
 struct Session<'a> {
     call: Option<&'a mut Call>,
     incoming: Option<iris_directory::desk::Incoming>,
@@ -43,10 +72,13 @@ struct Session<'a> {
     report_end: bool,
     bus: Bus,
     tools_enabled: bool,
+    live_tools: Option<DesktopProfile>,
+    revoked: Arc<Revocations>,
     tools: Option<Tools>,
     holding_video: bool,
     switching: Option<(Capture, u8, Instant)>,
-    first_frame: Option<Frame>,
+    reopening: Option<Reopening>,
+    first_frame: Option<CapturedFrame>,
     awaiting_screen: Option<Instant>,
     remote_end: Option<EndReason>,
     #[cfg(target_os = "macos")]
@@ -66,6 +98,10 @@ struct Session<'a> {
     clipboard_warning: &'static str,
     deadline: Instant,
     refresh: Option<Refresh>,
+    detail_source: detail::Source,
+    detail_viewer: detail::Viewer,
+    #[cfg(target_os = "linux")]
+    repeats: crate::refresh::Repeats,
     frames: u32,
     dimensions: (i32, i32),
     // Last decoder size received (host) or reported (viewer). Never used for input.
@@ -75,6 +111,7 @@ struct Session<'a> {
 pub struct Setup {
     pub login: Option<ViewerLogin>,
     pub introduction: Option<crate::desk::Introduction>,
+    pub revoked: Arc<Revocations>,
 }
 
 pub fn run(
@@ -109,7 +146,10 @@ pub fn run(
         clipboard_warning = "本次连接未开启剪贴板同步";
     }
     let local_id = identity.as_ref().map(|key| key.id());
-    let transport = Transport::open(&options, status.clone(), &stop, identity, setup.login)?;
+    let mut transport = Transport::open(&options, status.clone(), &stop, identity, setup.login)?;
+    if options.text() {
+        transport.wire.enable_text_tiles();
+    }
     let now = Instant::now();
     let mut session = Session {
         call,
@@ -120,9 +160,12 @@ pub fn run(
         report_end: false,
         bus: app.state::<Controller>().tools.clone(),
         tools_enabled: false,
+        live_tools: None,
+        revoked: setup.revoked,
         tools: None,
         holding_video: false,
         switching: None,
+        reopening: None,
         first_frame: None,
         awaiting_screen: None,
         remote_end: None,
@@ -143,6 +186,10 @@ pub fn run(
         clipboard_warning,
         deadline: now,
         refresh: None,
+        detail_source: Default::default(),
+        detail_viewer: Default::default(),
+        #[cfg(target_os = "linux")]
+        repeats: Default::default(),
         frames: 0,
         dimensions: (0, 0),
         decoded: None,
@@ -186,6 +233,7 @@ pub fn run(
         status.path_detail = "";
         status.rtt = -1;
         status.fps = 0;
+        status.video_timing = Default::default();
         status.set(Phase::Connecting, "正在重新连接");
         status.reconnecting = true;
         return Ok(Exit::Network);
@@ -221,10 +269,10 @@ pub fn run(
 
 // A saved control preference cannot replace this attempt's local approval
 // on Wayland. A view-only contact must never see a control-capable request.
-fn automatic_approval(access: Access, portal: bool) -> Option<Approval> {
+fn automatic_approval(access: Access, portal: bool, control_revoked: bool) -> Option<Approval> {
     let control = match access {
         Access::View => false,
-        Access::Control if !portal => true,
+        Access::Control if !portal => !control_revoked,
         _ => return None,
     };
     Some(Approval {
@@ -378,17 +426,19 @@ impl Session<'_> {
                     self.network_lost = self.step == Step::Granted;
                     return Err("未按时确认或收到首帧，已断开".into());
                 }
-                if let Some(c) = &self.capture {
-                    if now >= check_at {
-                        c.check()?;
-                        check_at = now + Duration::from_millis(200)
+                if now >= check_at {
+                    if self.check_capture(now)? {
+                        // Releasing a native capture may drain a slow OS queue.
+                        last_tick = SystemTime::now();
                     }
+                    check_at = now + Duration::from_millis(200)
                 }
                 // Never execute stale input after liveness expires.
                 if !health.alive(self.step, now, self.call.as_deref()) {
                     self.network_lost = true;
                     return Err(LOST.into());
                 }
+                self.apply_revocations(&app)?;
                 for msg in pending.drain(..) {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
@@ -436,7 +486,7 @@ impl Session<'_> {
                     }
                 }
                 if self.step == Step::Active
-                    && self.tools.is_some()
+                    && self.tools_enabled
                     && self.tick_tools(now, stop, &app)?
                 {
                     last_tick = SystemTime::now();
@@ -463,7 +513,7 @@ impl Session<'_> {
                         if let Some(capture) = &self.capture {
                             capture.take();
                         }
-                        self.refresh = None;
+                        self.clear_source();
                     } else {
                         self.upload(now, stop)?
                     }
@@ -480,13 +530,18 @@ impl Session<'_> {
                 }
                 // Send input and heartbeats before potentially blocking on the
                 // platform clipboard or serializing a full file chunk.
+                self.apply_revocations(&app)?;
                 self.transport.flush()?;
                 if self.step == Step::Active && !self.bus.paused() && now >= clipboard_at {
                     self.poll_clipboard()?;
                     clipboard_at = now + Duration::from_millis(450);
                 }
                 if now.duration_since(stats_at) >= HEARTBEAT {
+                    let capture = self.capture.as_ref().map(Capture::timing);
+                    let present = self.view.as_ref().map(View::timing);
                     let mut s = self.status.lock().unwrap();
+                    s.video_timing.capture = capture.unwrap_or_default();
+                    s.video_timing.present = present.unwrap_or_default();
                     s.fps = (self.frames as f32 / now.duration_since(stats_at).as_secs_f32())
                         .round() as u32;
                     // Show what arrived instead of the original monitor size.
@@ -501,11 +556,15 @@ impl Session<'_> {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                if self.step == Step::Active {
+                if self.step == Step::Active && self.tools_enabled {
                     if let Some(tools) = &mut self.tools {
                         tools.queue_file(&mut self.transport, Instant::now())?;
                     }
+                    if self.detail_source.pending() {
+                        self.queue_detail(stop)?;
+                    }
                 }
+                self.apply_revocations(&app)?;
                 self.transport.flush()?;
                 // The viewer has presented the first frame and flushed its
                 // acknowledgement, or the host has received that acknowledgement.
@@ -532,7 +591,9 @@ impl Session<'_> {
         if !self.options.host() || self.step != Step::Approving {
             return Err(UNEXPECTED.into());
         }
-        if approval.clipboard && (self.portal || !self.share_clipboard) {
+        if (approval.control && self.revoked.contains(Permission::Control))
+            || (approval.clipboard && (self.portal || !self.share_clipboard))
+        {
             return Err(UNEXPECTED.into());
         }
         self.step = Step::Starting;
@@ -559,6 +620,9 @@ impl Session<'_> {
     }
 
     fn poll_clipboard(&mut self) -> Result<(), String> {
+        if self.revoked.contains(Permission::Clipboard) {
+            return Ok(());
+        }
         let Some(clipboard) = &mut self.clipboard else {
             return Ok(());
         };
@@ -624,13 +688,18 @@ impl Session<'_> {
                 check,
                 report_end,
                 desktop_tools,
+                live_tools,
                 ..
             } if host && self.step == Step::Connecting => {
                 self.report_end = report_end;
                 self.tools_enabled = desktop_tools;
+                self.live_tools =
+                    (desktop_tools && live_tools).then_some(DesktopProfile::RevokeOnly);
                 self.step = Step::Approving;
                 self.remote_mac = mac;
-                self.share_clipboard = clipboard && !self.portal;
+                self.share_clipboard =
+                    clipboard && !self.portal && !self.revoked.contains(Permission::Clipboard);
+                let control_revoked = self.revoked.contains(Permission::Control);
                 let id = self
                     .transport
                     .wire
@@ -644,13 +713,16 @@ impl Session<'_> {
                     }
                     crate::calls::check_access(call, app)?;
                     self.share_clipboard &= call.accepts_clipboard();
-                    if let Some(approval) = automatic_approval(call.access, self.portal) {
+                    if let Some(approval) =
+                        automatic_approval(call.access, self.portal, control_revoked)
+                    {
                         return self.approve(approval);
                     }
                 }
                 {
                     let mut status = self.status.lock().unwrap();
                     status.request(self.share_clipboard, check)?;
+                    status.control_locked = control_revoked;
                     status.approval_expires = Some(self.deadline);
                 }
                 crate::native::request_attention(app);
@@ -667,6 +739,7 @@ impl Session<'_> {
                 self.status.lock().unwrap().peer_id = peer.to_owned();
                 self.screen = grant.screen;
                 self.tools_enabled = grant.desktop_tools;
+                self.live_tools = grant.live_tools;
                 self.decoded = grant.report_size.then_some((0, 0));
                 self.control = grant.control;
                 self.share_clipboard = grant.clipboard;
@@ -701,16 +774,49 @@ impl Session<'_> {
             // The old reliable queue and the lossy input lane may overlap a
             // monitor change. They must never affect the new monitor.
             Message::Decoded(..) if host && self.step == Step::Active && self.tools_enabled => {}
+            Message::Detail(msg) if self.step == Step::Active => {
+                // Old bulk packets can race a reliable screen switch.
+                if msg.screen() == self.screen && self.awaiting_screen.is_none() {
+                    let now = Instant::now();
+                    if let Detail::Pull { screen, sample } = msg {
+                        self.detail_source.pull(screen, sample);
+                    } else if let Some(relay) = self
+                        .detail_path(now)
+                        .filter(|_| !self.transport.wire.congested())
+                    {
+                        if let Some(reply) = self.detail_viewer.receive(msg, now, relay) {
+                            self.transport.send(Message::Detail(reply))?;
+                        }
+                    }
+                }
+            }
+            Message::Revoke(permission)
+                if !host && self.step == Step::Active && self.live_tools.is_some() =>
+            {
+                self.revoke(permission, app)?;
+            }
+            // Revocation crosses input and clipboard packets already in
+            // flight, including from a legacy viewer. Keep streaming.
+            Message::Input(..) | Message::Shortcut(..)
+                if host && self.revoked.contains(Permission::Control) => {}
+            Message::Clipboard(_) if host && self.revoked.contains(Permission::Clipboard) => {}
             Message::Input(screen, action) if host && self.control => {
                 // Cursor packets can overtake the reliable first-presentation ACK.
-                if self.step != Step::Active
-                    || screen != self.screen
-                    || self.awaiting_screen.is_some()
-                    || self.bus.paused()
-                {
-                    return Ok(());
+                if self.can_inject(screen) {
+                    self.inject(action)?;
                 }
-                self.inject(action)?;
+            }
+            Message::Shortcut(screen, id) if host && self.control && self.live_tools.is_some() => {
+                if self.can_inject(screen) && self.switching.is_none() {
+                    if let Err(error) = self.shortcut(id) {
+                        // A failed chord need not stop viewing. Only continue
+                        // after confirming release and the live desktop. Keep
+                        // platform diagnostics on the host.
+                        self.pause_input()?;
+                        self.capture.as_ref().ok_or(UNEXPECTED)?.check()?;
+                        self.tools.as_mut().ok_or(UNEXPECTED)?.warn(error);
+                    }
+                }
             }
             msg @ (Message::File(_)
             | Message::Layout { .. }
@@ -721,10 +827,12 @@ impl Session<'_> {
             {
                 let tools = self.tools.as_mut().ok_or(UNEXPECTED)?;
                 if let Some(screen) = tools.receive(msg, self.screen)? {
+                    tools.shortcut_screen(None);
                     self.screen = screen;
                     self.awaiting_screen = Some(Instant::now());
                     self.decoded = Some((0, 0));
                     self.transport.peer.take();
+                    self.detail_viewer = Default::default();
                     self.view.as_ref().ok_or(UNEXPECTED)?.rearm();
                 }
             }
@@ -747,8 +855,27 @@ impl Session<'_> {
     }
     fn activate(&mut self) {
         self.step = Step::Active;
-        if self.tools_enabled {
-            self.tools = Some(Tools::open(self.bus.clone(), self.capture.as_ref()));
+        // Legacy and mobile viewers can never require the host to keep
+        // sharing input. The local-only endpoint accepts no peer tools.
+        if self.tools_enabled || (self.options.host() && (self.control || self.share_clipboard)) {
+            let access = if self.options.host() {
+                ToolAccess::Host {
+                    control: self.control,
+                    clipboard: self.share_clipboard,
+                    permissions_only: !self.tools_enabled,
+                }
+            } else {
+                ToolAccess::Viewer {
+                    profile: self.live_tools,
+                    screen: self.screen,
+                }
+            };
+            self.tools = Some(Tools::open(
+                self.bus.clone(),
+                self.capture.as_ref(),
+                access,
+                self.revoked.clone(),
+            ));
         }
         if let Some(call) = self.call.as_mut() {
             call.presented();
@@ -770,10 +897,98 @@ impl Session<'_> {
             },
         );
         status.control_granted = self.control;
-        status.tools_available = self.tools_enabled;
+        status.tools_available = self.tools.is_some();
         status.clipboard_granted = self.clipboard.is_some();
         status.clipboard_warning = self.clipboard_warning.into();
     }
+    fn apply_revocations(&mut self, app: &tauri::AppHandle) -> Result<(), String> {
+        if self.options.host() && self.step == Step::Active {
+            if self.control && self.revoked.contains(Permission::Control) {
+                self.revoke(Permission::Control, app)?;
+            }
+            if self.share_clipboard && self.revoked.contains(Permission::Clipboard) {
+                self.revoke(Permission::Clipboard, app)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn revoke(&mut self, permission: Permission, app: &tauri::AppHandle) -> Result<(), String> {
+        let host = self.options.host();
+        match permission {
+            Permission::Control if self.control => {
+                if host {
+                    // Confirm release before discarding the injector. The portal
+                    // drains its own queue and keeps only the video stream in use.
+                    self.pause_input()?;
+                    self.input.take();
+                    crate::desktop::revoke_control(app);
+                }
+                self.control = false;
+                self.live_tools = self.live_tools.map(|_| DesktopProfile::RevokeOnly);
+                let mut status = self.status.lock().unwrap();
+                status.control_granted = false;
+                if status.phase == Phase::Streaming {
+                    status.message = if host {
+                        "正在共享屏幕，对方只能观看"
+                    } else {
+                        "已连接，仅观看"
+                    }
+                    .into();
+                }
+            }
+            Permission::Clipboard if self.share_clipboard => {
+                self.share_clipboard = false;
+                self.clipboard.take();
+                self.clipboard_warning = "";
+                let mut status = self.status.lock().unwrap();
+                status.clipboard_granted = false;
+                status.clipboard_warning.clear();
+            }
+            _ => return Ok(()),
+        }
+        self.tools.as_mut().ok_or(UNEXPECTED)?.revoked(permission);
+        if !self.tools_enabled && !self.control && !self.share_clipboard {
+            self.tools.take();
+            self.status.lock().unwrap().tools_available = false;
+        }
+        self.transport.wire.discard(permission);
+        if host && self.live_tools.is_some() {
+            self.transport.send(Message::Revoke(permission))?;
+        }
+        Ok(())
+    }
+
+    fn input_ready(&self) -> bool {
+        self.control
+            && self.step == Step::Active
+            && self.awaiting_screen.is_none()
+            && self.reopening.is_none()
+            && !self.revoked.contains(Permission::Control)
+    }
+
+    fn can_inject(&self, screen: u64) -> bool {
+        self.input_ready() && self.screen == screen && !self.holding_video && !self.bus.paused()
+    }
+
+    fn shortcut(&mut self, id: Shortcut) -> Result<(), String> {
+        let Some(binding) = shortcuts::bindings(self.live_tools)
+            .iter()
+            .find(|b| b.id == id)
+        else {
+            return Ok(());
+        };
+        #[cfg(target_os = "linux")]
+        if self.portal {
+            let capture = self.capture.as_ref().ok_or(UNEXPECTED)?;
+            return binding.portal(|action| capture.portal_input(action, false));
+        }
+        self.input
+            .as_mut()
+            .ok_or(UNEXPECTED)?
+            .shortcut(binding.codes)
+    }
+
     fn inject(&mut self, action: Action) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if self.portal {
@@ -802,7 +1017,7 @@ impl Session<'_> {
         }
         // A switch owns the first image through presentation. A pending
         // dialog request alone must not discard that image or block retries.
-        if self.switching.is_some() || self.awaiting_screen.is_some() {
+        if self.switching.is_some() || self.awaiting_screen.is_some() || self.reopening.is_some() {
             return Err("正在切换屏幕，请稍后重试".into());
         }
         self.pause_input()?;
@@ -823,6 +1038,40 @@ impl Session<'_> {
         }
         self.input.as_mut().ok_or(UNEXPECTED)?.pause()
     }
+    fn check_capture(&mut self, now: Instant) -> Result<bool, String> {
+        let Some(capture) = &self.capture else {
+            return Ok(false);
+        };
+        if !capture.layout_changed()? {
+            return Ok(false);
+        }
+        // Older clients cannot acknowledge an input coordinate change. Portal
+        // ownership is never transferable to a new capture or desktop.
+        let output = capture.output_id();
+        if self.portal
+            || output == 0
+            || !self.tools_enabled
+            || self.tools.is_none()
+            || self.awaiting_screen.is_some()
+        {
+            return Err("显示器布局已变化，请重新连接并选择屏幕".into());
+        }
+        self.pause_input()?;
+        self.reopening = Some(Reopening::new(output, now));
+        self.switching = None;
+        self.clear_source();
+        self.decoded = None;
+        self.first_frame = None;
+        self.capture = None; // DXGI requires releasing the old duplication first.
+        let revoke = self
+            .tools
+            .as_mut()
+            .ok_or(UNEXPECTED)?
+            .suspend_displays(self.screen);
+        self.transport.send(revoke)?;
+        Ok(true)
+    }
+
     fn tick_tools(
         &mut self,
         now: Instant,
@@ -837,12 +1086,22 @@ impl Session<'_> {
             return Err("切换屏幕后未收到画面确认".into());
         }
         let mut tools = self.tools.take().ok_or(UNEXPECTED)?;
-        while let Ok(cmd) = tools.messages().try_recv() {
+        if let Some(capture) = &self.capture {
+            if let Some(layout) = tools.poll_displays(capture, self.screen, now) {
+                self.switching = None;
+                self.transport.send(layout)?;
+            }
+        }
+        while let Some(cmd) = tools.next_command() {
+            if matches!(cmd, Command::Shortcut(..)) && !self.input_ready() {
+                tools.warn("当前无法发送快捷键".into());
+                continue;
+            }
             if let Command::Pause(ack) = cmd {
                 let _ = ack.try_send(self.prepare_dialog());
                 continue;
             }
-            if matches!(cmd, Command::AllowSwitch(false)) {
+            if matches!(cmd, Command::AllowSwitch(false)) && self.reopening.is_none() {
                 self.switching = None;
             }
             match tools.command(cmd, self.screen) {
@@ -851,7 +1110,30 @@ impl Session<'_> {
                 Err(e) => tools.warn(e),
             }
         }
-        if self.awaiting_screen.is_none()
+        if let Some(reopen) = self.reopening.as_mut() {
+            // Let a mode set coalesce without sleeping through stop, health
+            // or authorization checks. Never fall back to the new primary.
+            reopen.check_deadline(now)?;
+            if self.switching.is_none()
+                && now >= reopen.retry_at
+                && !self.bus.paused()
+                && !self.holding_video
+                && !stop.load(Ordering::Acquire)
+            {
+                if let Some(next) = Capture::reopen(self.options.text(), reopen.output)? {
+                    // An intermediate mode may disappear between enumeration
+                    // and the first valid frame. Denials propagate immediately.
+                    if !next.layout_changed()? {
+                        if let Some(index) = tools.restored_display(&next) {
+                            self.switching = Some((next, index, Instant::now()));
+                        }
+                    }
+                }
+                reopen.defer(Instant::now());
+                reopen.check_deadline(Instant::now())?;
+                started_capture = true;
+            }
+        } else if self.awaiting_screen.is_none()
             && self.switching.is_none()
             && !self.holding_video
             && !self.bus.paused()
@@ -873,14 +1155,26 @@ impl Session<'_> {
         // Keep sending the previous approved display until a viable replacement
         // has a frame. A failed picker must never fall back to another screen.
         if let Some((next, index, since)) = self.switching.take() {
-            if since.elapsed() > Duration::from_secs(8) || next.check().is_err() {
-                tools.warn("无法采集所选屏幕，仍在共享原屏幕".into());
+            let invalid = if self.reopening.is_some() {
+                next.layout_changed()?
+            } else {
+                next.check().is_err()
+            };
+            if invalid || since.elapsed() > Duration::from_secs(8) {
+                if let Some(reopen) = &mut self.reopening {
+                    reopen.defer(Instant::now());
+                    self.transport.send(tools.suspend_displays(self.screen))?;
+                    started_capture = true;
+                } else {
+                    tools.warn("无法采集所选屏幕，仍在共享原屏幕".into());
+                }
             } else if let Some(frame) = next.take() {
+                self.reopening = None;
                 if let Some(input) = &mut self.input {
                     next.configure_input(input)?;
                 }
                 self.transport.peer.reset_video(&self.transport.remote)?;
-                self.refresh = None;
+                self.clear_source();
                 self.decoded = None;
                 self.screen = rand::random();
                 self.awaiting_screen = Some(now);
@@ -902,11 +1196,74 @@ impl Session<'_> {
         self.tools = Some(tools);
         Ok(started_capture)
     }
+    fn clear_source(&mut self) {
+        self.refresh = None;
+        self.detail_source = Default::default();
+        #[cfg(target_os = "linux")]
+        {
+            self.repeats = Default::default();
+        }
+    }
+
+    fn detail_paused(&self) -> bool {
+        self.bus.paused()
+            || self.holding_video
+            || self.switching.is_some()
+            || self.reopening.is_some()
+            || self.awaiting_screen.is_some()
+    }
+
+    fn detail_path(&self, now: Instant) -> Option<bool> {
+        if self.detail_paused() || self.tools.as_ref().is_some_and(Tools::transferring) {
+            return None;
+        }
+        self.transport.text_relay(now)
+    }
+
+    // Lower priority than video, input, heartbeats and real file chunks.
+    fn queue_detail(&mut self, stop: &AtomicBool) -> Result<(), String> {
+        let now = Instant::now();
+        if self.decoded != Some(self.dimensions) || self.detail_paused() {
+            self.detail_source.cancel();
+            return Ok(());
+        }
+        let path = self
+            .detail_path(now)
+            .filter(|_| self.transport.wire.file_ready());
+        if let Some((msg, expires)) = self.detail_source.poll(now, path) {
+            self.capture.as_ref().ok_or(UNEXPECTED)?.check()?;
+            let checked = Instant::now();
+            if checked < expires
+                && !stop.load(Ordering::Acquire)
+                && self.detail_path(checked) == path
+            {
+                self.transport.send(Message::Detail(msg))?;
+            } else {
+                self.detail_source.cancel();
+            }
+        }
+        Ok(())
+    }
+
     fn upload(&mut self, now: Instant, stop: &AtomicBool) -> Result<(), String> {
         let Some(capture) = &self.capture else {
             return Ok(());
         };
-        if let Some(frame) = self.first_frame.take().or_else(|| capture.take()) {
+        let frame = self.first_frame.take().or_else(|| capture.take());
+        #[cfg(target_os = "linux")]
+        let frame = if self.step == Step::Active
+            && self.awaiting_screen.is_none()
+            && self.transport.wire.text_tiles()
+            && self
+                .repeats
+                .duplicate(frame.as_ref().and_then(CapturedFrame::as_cpu), now)
+        {
+            None
+        } else {
+            frame
+        };
+        if let Some(frame) = frame {
+            self.detail_source.cancel();
             // Wayland checks a worker-owned atomic, without a portal round trip.
             if self.portal {
                 capture.check()?;
@@ -916,8 +1273,17 @@ impl Session<'_> {
                 self.dimensions = dims;
                 self.screen = rand::random();
                 let mut grant = Message::grant(self.control, self.share_clipboard, self.screen);
-                if let Message::Grant { desktop_tools, .. } = &mut grant {
+                if let Message::Grant {
+                    desktop_tools,
+                    live_tools,
+                    ..
+                } = &mut grant
+                {
                     *desktop_tools = self.tools_enabled;
+                    self.live_tools = self
+                        .live_tools
+                        .map(|_| shortcuts::local_profile(self.control));
+                    *live_tools = self.live_tools;
                 }
                 self.transport.send(grant)?;
                 self.phase(Phase::Connecting, "正在共享屏幕，等待对方显示首帧");
@@ -930,13 +1296,30 @@ impl Session<'_> {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.transport.peer.frame(&self.transport.remote, &frame)?;
+            self.transport
+                .peer
+                .captured_frame(&self.transport.remote, &frame)?;
             self.refresh = Some(Refresh::new(frame, now));
             self.frames += 1;
-        } else if let Some(frame) = Refresh::next(
+            return Ok(());
+        }
+        let awaiting = self.step == Step::Granted || self.awaiting_screen.is_some();
+        if self.step == Step::Active && !awaiting && self.transport.wire.text_tiles() {
+            if let Some((frame, expires)) = Refresh::settled(&mut self.refresh, now, self.decoded) {
+                if self.detail_path(now).is_some() {
+                    capture.check()?;
+                    if !stop.load(Ordering::Acquire) {
+                        self.detail_source
+                            .begin(self.screen, frame, Instant::now(), expires);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if let Some(frame) = Refresh::next(
             &mut self.refresh,
             now,
-            self.step == Step::Granted || self.awaiting_screen.is_some(),
+            awaiting,
             self.decoded.filter(|_| self.options.text()),
         ) {
             if self.portal {
@@ -945,7 +1328,9 @@ impl Session<'_> {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.transport.peer.frame(&self.transport.remote, frame)?;
+            self.transport
+                .peer
+                .captured_frame(&self.transport.remote, frame)?;
         }
         Ok(())
     }
@@ -958,6 +1343,11 @@ impl Session<'_> {
             self.frames += 1;
             self.dimensions = (f.width, f.height);
         }
+        let next = if self.transport.wire.text_tiles() {
+            self.detail_viewer.present(next, Instant::now())
+        } else {
+            next
+        };
         view.tick(next)?;
         let events = view.events.clone();
         for e in events.try_iter() {
@@ -969,13 +1359,11 @@ impl Session<'_> {
                     self.transport.send(Message::Presented(self.screen))?;
                     if self.awaiting_screen.take().is_none() {
                         self.activate();
+                    } else if let Some(tools) = &mut self.tools {
+                        tools.shortcut_screen(Some(self.screen));
                     }
                 }
-                Feedback::Input(a)
-                    if self.control
-                        && self.step == Step::Active
-                        && self.awaiting_screen.is_none() =>
-                {
+                Feedback::Input(a) if self.input_ready() => {
                     self.transport.send(Message::Input(self.screen, a))?
                 }
                 _ => {}
@@ -998,14 +1386,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn display_retries_keep_one_absolute_deadline() {
+        let now = Instant::now();
+        let mut pending = Reopening::new(91, now);
+        assert_eq!(pending.retry_at, now + Duration::from_millis(250));
+        pending.defer(now + Duration::from_millis(9900));
+        assert!(pending
+            .check_deadline(now + Duration::from_millis(9999))
+            .is_ok());
+        assert!(pending
+            .check_deadline(now + Duration::from_secs(10))
+            .is_err());
+        assert_eq!(pending.output, 91);
+    }
+
+    #[test]
     fn portal_control_always_requires_this_attempts_local_confirmation() {
-        assert!(automatic_approval(Access::Ask, true).is_none());
-        assert!(automatic_approval(Access::Control, true).is_none());
+        assert!(automatic_approval(Access::Ask, true, false).is_none());
+        assert!(automatic_approval(Access::Control, true, false).is_none());
         for portal in [true, false] {
-            let watch = automatic_approval(Access::View, portal).unwrap();
+            let watch = automatic_approval(Access::View, portal, false).unwrap();
             assert!(!watch.control && !watch.clipboard);
         }
-        let direct = automatic_approval(Access::Control, false).unwrap();
+        let direct = automatic_approval(Access::Control, false, false).unwrap();
         assert!(direct.control && !direct.clipboard);
+    }
+
+    #[test]
+    fn recovery_cannot_restore_revoked_control_from_saved_access() {
+        let watch = automatic_approval(Access::Control, false, true).unwrap();
+        assert!(!watch.control && !watch.clipboard);
+        assert!(automatic_approval(Access::Control, true, true).is_none());
+        assert!(automatic_approval(Access::Ask, false, true).is_none());
     }
 }

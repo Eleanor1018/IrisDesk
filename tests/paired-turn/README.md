@@ -2,6 +2,8 @@
 
 本机运行两个临时客户端、IrisDesk 在线目录、CrossDesk 信令和 Pion TURN/TCP。默认测试从已配对状态开始，两个身份预先互存到独立的内存数据库。会话建立并完成首帧确认后，夹具关闭本次测试已经建立的中继 TCP 连接，保留监听端口与信令，等待双方自行恢复。全程使用真实 MiniRTC，不改动心跳、超时或重连状态。
 
+`--require-tiles` 只用于健康回环的文字测试。它要求主控端在没有新解码帧的轮次实际呈现精修画面。只达到原分辨率或高对比度不能通过。
+
 可加 `--ipv6-wss` 让两端通过 `[::1]` 建立信令及目录连接，证书同时包含两种回环地址。例如 `python3 tests/paired-turn/verify.py --ipv6-wss --slow-turn --handover drop` 可检查断线后能否重新登录和出画。测试中继仍使用 IPv4，公网 IPv6 媒体需要另行验收。
 
 ## 准备
@@ -118,6 +120,8 @@ python3 tests/paired-turn/verify.py --first-share --slow-turn
 
 切换显示器时，夹具分别暂停新屏幕采集和主控端首帧确认。两段等待期间，共享端申请打开系统对话框都应立即返回“正在切换屏幕，请稍后重试”。确认新画面后再申请应成功，后续双向文件传输也应完成。
 
+在同一通话中追加并移除一台未共享的合成显示器，检查两次列表更新都使旧切屏确认失效。随后把正在共享的副屏从 640 × 480 调整到 960 × 640，依次模拟暂时找不到原屏、枚举列表尚未更新、首帧前再次变更尺寸。每次重新打开前都检查旧采集已释放。主机须丢弃旧布局的输入，再绑定同一输出。对端通过真实 MiniRTC 解码并展示新比例后才恢复操作。夹具不更改系统显示器设置。实机验收时还需拔掉当前共享屏，确认共享停止且主屏内容始终未出现在对端。
+
 夹具还会模拟免确认时采集启动超过 2 秒、剪贴板写入失败以及手动和设备列表呼叫被拒绝。检查慢启动和写入失败时仍能传输画面、双方均可主动结束会话并看到正确提示、拒绝后不启动采集。系统采集、输入和剪贴板由测试替身提供。
 
 双向传输各使用 786539 字节的文件。传输进行中，主控发送一次按下、抬起和释放全部按键。夹具要求被控端按序收到这些事件，文件随后继续传输，最后逐字节校验。可加 `--slow-turn` 检查移动画面与文件共用高延迟中继时的响应。每个下行方向额外延迟 290 毫秒，未限定链路带宽。此场景可复用 `--target-dir`，不叠加额外断网选项。
@@ -128,6 +132,7 @@ python3 tests/paired-turn/verify.py --first-share --slow-turn
 python3 tests/paired-turn/verify.py --static-text
 python3 tests/paired-turn/verify.py --static-text 2560x1600
 python3 tests/paired-turn/verify.py --static-text 2940x1912
+python3 tests/paired-turn/verify.py --static-text 2940x1912 --require-tiles
 python3 tests/paired-turn/verify.py --static-text --software-host
 ```
 

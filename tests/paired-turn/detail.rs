@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub static REPAIRED: AtomicBool = AtomicBool::new(false);
 pub static ENABLED: AtomicBool = AtomicBool::new(false);
 static SOURCE: OnceLock<Source> = OnceLock::new();
 static DETAIL: Mutex<Detail> = Mutex::new(Detail {

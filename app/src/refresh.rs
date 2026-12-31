@@ -1,5 +1,7 @@
 //! Bounded retries for a desktop that goes idle after a single damage event.
 //! The session still owns the source, its permissions and the send decision.
+use crate::native::CapturedFrame;
+#[cfg(any(target_os = "linux", test))]
 use crate::native::Frame;
 use std::time::{Duration, Instant};
 
@@ -12,7 +14,7 @@ const HARD_LIMIT: Duration = Duration::from_secs(36);
 const REFINE_WINDOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct Refresh {
-    frame: Frame,
+    frame: CapturedFrame,
     expires: Instant,
     acknowledged: Option<Instant>,
     sent: Instant,
@@ -22,7 +24,7 @@ pub(crate) struct Refresh {
 }
 
 impl Refresh {
-    pub(crate) fn new(frame: Frame, now: Instant) -> Self {
+    pub(crate) fn new(frame: CapturedFrame, now: Instant) -> Self {
         Self {
             frame,
             expires: now + HARD_LIMIT,
@@ -69,12 +71,30 @@ impl Refresh {
         }
     }
 
+    // Move the final sample into the optional lossless pass. Never shorten
+    // H.264 recovery, extend its absolute expiry or rely on a past resize.
+    pub(crate) fn settled(
+        slot: &mut Option<Self>,
+        now: Instant,
+        decoded: Option<(i32, i32)>,
+    ) -> Option<(CapturedFrame, Instant)> {
+        let sample = slot.as_ref()?;
+        if decoded? != (sample.frame.width, sample.frame.height)
+            || now < sample.native_since? + REFINE_WINDOW
+            || now >= sample.expires
+        {
+            return None;
+        }
+        let sample = slot.take()?;
+        Some((sample.frame, sample.expires))
+    }
+
     pub(crate) fn next(
         slot: &mut Option<Self>,
         now: Instant,
         awaiting_ack: bool,
         decoded: Option<(i32, i32)>,
-    ) -> Option<&Frame> {
+    ) -> Option<&CapturedFrame> {
         let sample = slot.as_mut()?;
         let limit = sample.expires;
         let (end, interval_ms) = if awaiting_ack {
@@ -95,6 +115,32 @@ impl Refresh {
     }
 }
 
+// X11 polls even when there is no damage. Keep a shared reference only
+// while those callbacks continue, so duplicates don't restart the idle timer.
+// Damage-driven captures on macOS and Windows never enter this comparison.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(crate) struct Repeats(Option<(Frame, Instant)>);
+
+#[cfg(any(target_os = "linux", test))]
+impl Repeats {
+    pub fn duplicate(&mut self, frame: Option<&Frame>, now: Instant) -> bool {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= Duration::from_millis(250))
+        {
+            self.0 = None;
+        }
+        let Some(next) = frame else { return false };
+        let same = self.0.as_ref().is_some_and(|(last, _)| {
+            (last.width, last.height) == (next.width, next.height) && last.bytes == next.bytes
+        });
+        self.0 = Some((next.clone(), now));
+        same
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,9 +151,99 @@ mod tests {
                 width: 16,
                 height: 16,
                 bytes: vec![128; 16 * 16 * 3 / 2].into(),
-            },
+            }
+            .into(),
             start,
         )
+    }
+
+    #[test]
+    fn handoff_waits_for_full_size_and_preserves_the_hard_limit() {
+        let start = Instant::now();
+        let native = Some((16, 16));
+        let mut slot = Some(source(start));
+        assert!(Refresh::settled(&mut slot, start, native).is_none());
+        Refresh::next(&mut slot, start, false, native);
+        assert!(Refresh::settled(&mut slot, start + REFINE_WINDOW, Some((8, 8))).is_none());
+        assert!(Refresh::settled(
+            &mut slot,
+            start + REFINE_WINDOW - Duration::from_millis(1),
+            native
+        )
+        .is_none());
+        let (_, end) = Refresh::settled(&mut slot, start + REFINE_WINDOW, native).unwrap();
+        assert!(slot.is_none());
+        assert_eq!(end, start + HARD_LIMIT);
+        let mut slot = Some(source(start));
+        Refresh::next(&mut slot, start, false, native);
+        assert!(Refresh::settled(&mut slot, start + HARD_LIMIT, native).is_none());
+    }
+
+    #[test]
+    fn optional_handoff_never_preempts_a_video_retry_or_resize_recovery() {
+        let start = Instant::now();
+        let native = Some((16, 16));
+        for rollback in [false, true] {
+            let mut original = Some(source(start));
+            let mut enhanced = Some(source(start));
+            let mut sent = Vec::new();
+            let mut handoff = None;
+            for ms in (0..=4500).step_by(4) {
+                let now = start + Duration::from_millis(ms);
+                // Recover exactly when the original native window would end.
+                let decoded = if rollback && (2000..2400).contains(&ms) {
+                    Some((8, 8))
+                } else {
+                    native
+                };
+                let baseline = Refresh::next(&mut original, now, false, decoded).is_some();
+                // Even if the handoff fails immediately, every scheduled
+                // H.264 retry must already have been submitted.
+                if Refresh::settled(&mut enhanced, now, decoded).is_some() {
+                    assert!(handoff.replace(ms).is_none());
+                    assert!(original.is_none());
+                }
+                let retried = Refresh::next(&mut enhanced, now, false, decoded).is_some();
+                assert_eq!(baseline, retried, "time {ms} ms");
+                if retried {
+                    sent.push(ms);
+                }
+            }
+            if rollback {
+                assert_eq!(handoff, Some(4400));
+                assert_eq!(
+                    sent,
+                    [400, 800, 1200, 1600, 2000, 2100, 2200, 2300, 2700, 3100, 3500, 3900, 4300]
+                );
+            } else {
+                assert_eq!(handoff, Some(2000));
+                assert_eq!(sent, [400, 800, 1200, 1600]);
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_polling_only_resets_idle_on_real_pixel_changes() {
+        let start = Instant::now();
+        let mut repeats = Repeats::default();
+        let image = || Frame {
+            width: 16,
+            height: 16,
+            bytes: vec![128; 384].into(),
+        };
+        assert!(!repeats.duplicate(Some(&image()), start));
+        for i in 1..100 {
+            assert!(repeats.duplicate(Some(&image()), start + Duration::from_millis(i * 33)));
+        }
+        let now = start + Duration::from_millis(3300);
+        let mut next = image();
+        *std::sync::Arc::get_mut(&mut next.bytes)
+            .unwrap()
+            .last_mut()
+            .unwrap() += 1;
+        assert!(!repeats.duplicate(Some(&next), now));
+        repeats.duplicate(None, now + Duration::from_millis(250));
+        assert!(repeats.0.is_none());
     }
 
     #[test]
@@ -200,7 +336,8 @@ mod tests {
                 width: size.0,
                 height: size.1,
                 bytes: vec![0; Frame::size(size.0, size.1).unwrap()].into(),
-            },
+            }
+            .into(),
             start,
         ));
         let mut tick = |seconds, decoded| {

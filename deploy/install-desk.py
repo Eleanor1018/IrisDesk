@@ -209,7 +209,7 @@ def prepare(target, wheels):
         # Only code is readable by the service account. The key and database stay private.
         previous = os.umask(0o022)
         try:
-            for filename in ("install-desk.py", "desk_gateway.py", "ice6_bridge.py"):
+            for filename in ("install-desk.py", "desk_gateway.py", "desk_tls.py", "ice6_bridge.py"):
                 shutil.copyfile(HERE / filename, target / filename)
             python = target / "venv/bin/python"
             run("/usr/bin/python3", "-BI", "-m", "venv", "--without-pip", target / "venv")
@@ -313,12 +313,14 @@ def upgrade(baseline, restore_service=False):
     with tempfile.TemporaryDirectory(dir=APP, prefix=".upgrade-") as tmp:
         stage = Path(tmp)
         changed = []
-        for name in ("desk_gateway.py", "install-desk.py"):
+        for name in ("desk_tls.py", "desk_gateway.py", "install-desk.py"):
             data = trusted_source(HERE / name)
             compile(data, name, "exec")
             (stage / name).write_bytes(data)
             (stage / name).chmod(0o644)
-            if data != trusted_source(APP / name):
+            if name == "desk_tls.py" and not os.path.lexists(APP / name):
+                changed.append(name)
+            elif data != trusted_source(APP / name):
                 changed.append(name)
                 # Backups stay on the same filesystem for atomic restoration.
                 os.link(APP / name, stage / (name + ".previous"))
@@ -338,7 +340,7 @@ def upgrade(baseline, restore_service=False):
                 started = True
                 start_and_verify(baseline)
             else:
-                if "desk_gateway.py" in changed:
+                if "desk_gateway.py" in changed or "desk_tls.py" in changed:
                     # Recheck immediately before stopping a live listener.
                     require_idle()
                     started = True
@@ -348,7 +350,11 @@ def upgrade(baseline, restore_service=False):
                 require(snapshot() == baseline, "An existing service changed during upgrade")
         except BaseException:
             for name in reversed(replaced):
-                os.replace(stage / (name + ".previous"), APP / name)
+                previous = stage / (name + ".previous")
+                if name == "desk_tls.py" and not previous.exists():
+                    (APP / name).unlink()
+                else:
+                    os.replace(previous, APP / name)
             if started:
                 if restore_service:
                     rollback()

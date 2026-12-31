@@ -1,11 +1,13 @@
 //! The invitation key is unique to one connection. Authentication binds the role,
 //! message lane and version to the payload, even across signaling retries.
 #![forbid(unsafe_code)]
+mod detail;
 #[cfg(feature = "directory")]
 mod directory;
 mod identity;
 pub mod transfer;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+pub use detail::Detail;
 use hmac::{Hmac, Mac};
 pub use identity::{valid_peer_id, DeviceKey, Proof};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,36 @@ pub enum Action {
     Wheel(i32, i32),
     Key(u16, bool),
     Text(String),
+}
+
+/// Active sessions can remove an existing grant, never replace it.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Permission {
+    Control,
+    Clipboard,
+}
+
+/// A closed set of actions. The host maps these to its own native key codes.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Shortcut {
+    SwitchApp,
+    ShowDesktop,
+    TaskView,
+    TaskManager,
+    Search,
+    MissionControl,
+    AppWindows,
+}
+
+/// Only disclosed after the viewer opts in. A clipboard-only grant does
+/// not need to identify the host's keyboard platform.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopProfile {
+    RevokeOnly,
+    Mac,
+    Windows,
+    Linux,
 }
 
 /// Never relay OS error strings, device paths or clipboard contents.
@@ -51,7 +83,11 @@ pub enum Message {
         #[serde(default)]
         desktop_tools: bool,
         #[serde(default)]
+        live_tools: bool,
+        #[serde(default)]
         file_stream: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        text_tiles: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce: Option<[u8; 32]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,16 +103,23 @@ pub enum Message {
         // Negotiated per transport. Older/mobile peers never see new messages.
         #[serde(default)]
         desktop_tools: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live_tools: Option<DesktopProfile>,
         #[serde(default)]
         file_stream: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        text_tiles: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<Proof>,
     },
     Presented(u64),
     Decoded(u64, i32, i32),
     Input(u64, Action),
+    Shortcut(u64, Shortcut),
+    Revoke(Permission),
     Clipboard(String),
     File(Transfer),
+    Detail(Detail),
     // Opus frames travel on the lossy lane in the opposite direction to mouse
     // motion. A fresh generation prevents stale audio after toggling sharing.
     Sound(Option<u64>),
@@ -93,7 +136,8 @@ pub enum Message {
 }
 
 const MAX_PACKET: usize = 32 * 1024;
-const MAX_JSON: usize = MAX_PACKET - 8 - 32; // sequence and authentication tag
+const TAG_BYTES: usize = 32;
+const MAX_JSON: usize = MAX_PACKET - 8 - TAG_BYTES;
 
 impl Message {
     pub const CLIPBOARD_LIMIT: usize = 16 * 1024;
@@ -116,7 +160,9 @@ impl Message {
             report_end: false,
             nonce: None,
             desktop_tools: false,
+            live_tools: false,
             file_stream: false,
+            text_tiles: false,
             proof: None,
         }
     }
@@ -135,7 +181,9 @@ impl Message {
             screen,
             report_size: true,
             desktop_tools: false,
+            live_tools: None,
             file_stream: false,
+            text_tiles: false,
             proof: None,
         }
     }
@@ -156,6 +204,10 @@ struct FileStream {
     supported: bool,
     offered: bool,
     active: bool,
+    want_tiles: bool,
+    offered_tiles: bool,
+    tiles: bool,
+    pending_tiles: bool,
     pending: Option<Vec<u8>>,
 }
 
@@ -165,30 +217,44 @@ impl FileStream {
             Message::Request {
                 desktop_tools,
                 file_stream,
+                text_tiles,
                 ..
             } => {
                 self.offered = *desktop_tools && *file_stream;
+                self.offered_tiles = self.offered && *text_tiles;
             }
             Message::Grant {
                 desktop_tools,
                 file_stream,
+                text_tiles,
                 ..
             } => {
                 self.active = self.supported && self.offered && *desktop_tools && *file_stream;
+                self.tiles = self.active && self.want_tiles && self.offered_tiles && *text_tiles;
             }
             _ => {}
         }
     }
 
-    fn lane(&self, msg: &Message) -> Lane {
-        match msg {
+    fn lane(&self, msg: &Message, from_host: bool) -> Result<Lane, String> {
+        Ok(match msg {
+            Message::Detail(_) if !self.tiles => return Err(INVALID.into()),
+            Message::Detail(Detail::Ready { .. }) if from_host => Lane::Control,
+            Message::Detail(Detail::Pull { .. }) if !from_host => Lane::Control,
+            Message::Detail(Detail::Tiles { .. }) if from_host => Lane::File,
+            Message::Detail(_) => return Err(INVALID.into()),
             Message::Input(_, Action::Move(..)) | Message::Audio(..) => Lane::Motion,
             // Only data moves. Offers, acceptance, acknowledgements and
             // cancellation stay on control. Finish already waits for all ACKs.
             Message::File(Transfer::Data { .. }) if self.active => Lane::File,
             _ => Lane::Control,
-        }
+        })
     }
+}
+
+struct Pending {
+    permission: Option<Permission>,
+    bytes: Vec<u8>,
 }
 
 pub struct Wire {
@@ -198,7 +264,7 @@ pub struct Wire {
     key: [u8; 32],
     tx: [u64; 3],
     rx: [u64; 3],
-    reliable: VecDeque<Vec<u8>>,
+    reliable: VecDeque<Pending>,
     motion: Option<Vec<u8>>,
 }
 
@@ -237,6 +303,13 @@ impl Wire {
     pub fn enable_file_stream(&mut self) {
         self.files.supported = true;
     }
+    /// Opt in on each new desktop transport, before either handshake message.
+    pub fn enable_text_tiles(&mut self) {
+        self.files.want_tiles = true;
+    }
+    pub fn text_tiles(&self) -> bool {
+        self.files.tiles
+    }
     pub fn file_ready(&self) -> bool {
         self.reliable.is_empty() && self.files.pending.is_none()
     }
@@ -245,20 +318,24 @@ impl Wire {
             Message::Request {
                 desktop_tools,
                 file_stream,
+                text_tiles,
                 ..
             } => {
                 *file_stream = self.files.supported && *desktop_tools;
+                *text_tiles = *file_stream && self.files.want_tiles;
             }
             Message::Grant {
                 desktop_tools,
                 file_stream,
+                text_tiles,
                 ..
             } => {
                 *file_stream = self.files.supported && self.files.offered && *desktop_tools;
+                *text_tiles = *file_stream && self.files.want_tiles && self.files.offered_tiles;
             }
             _ => {}
         }
-        let lane = self.files.lane(&message);
+        let lane = self.files.lane(&message, self.host)?;
         if lane == Lane::File && self.files.pending.is_some() {
             return Err("文件通道繁忙".into());
         }
@@ -276,6 +353,7 @@ impl Wire {
         packet.extend_from_slice(&self.mac(self.host, lane, &packet).finalize().into_bytes());
         self.files.observe(&message);
         if lane == Lane::File {
+            self.files.pending_tiles = matches!(message, Message::Detail(_));
             self.files.pending = Some(packet)
         } else if lane == Lane::Motion {
             self.motion = Some(packet)
@@ -286,25 +364,72 @@ impl Wire {
             ) {
                 self.motion = None
             }
-            self.reliable.push_back(packet);
+            let permission = match message {
+                Message::Input(..) | Message::Shortcut(..) => Some(Permission::Control),
+                Message::Clipboard(_) => Some(Permission::Clipboard),
+                _ => None,
+            };
+            self.reliable.push_back(Pending {
+                permission,
+                bytes: packet,
+            });
         }
         Ok(())
+    }
+
+    /// WouldBlock accepted no bytes. Drop only the revoked traffic and
+    /// resequence the unsent tail, preserving file, audio and display state.
+    pub fn discard(&mut self, permission: Permission) {
+        if permission == Permission::Control && !self.host {
+            self.motion = None;
+        }
+        let mut queue = std::mem::take(&mut self.reliable);
+        let mut seq = self.tx[0] - queue.len() as u64;
+        let mut changed = false;
+        queue.retain_mut(|pending| {
+            if pending.permission == Some(permission) {
+                changed = true;
+                return false;
+            }
+            seq += 1;
+            if changed {
+                let packet = &mut pending.bytes;
+                packet[..8].copy_from_slice(&seq.to_be_bytes());
+                let body_len = packet.len() - TAG_BYTES;
+                let (body, tag) = packet.split_at_mut(body_len);
+                tag.copy_from_slice(
+                    &self
+                        .mac(self.host, Lane::Control, body)
+                        .finalize()
+                        .into_bytes(),
+                );
+            }
+            true
+        });
+        self.tx[0] = seq;
+        self.reliable = queue;
     }
     pub fn cancel(&mut self) {
         // WouldBlock accepts no bytes, so unsent sequence numbers can be reclaimed.
         self.tx[0] -= self.reliable.len() as u64;
         self.reliable.clear();
+        self.discard_bulk();
+        self.motion = None;
+    }
+    fn discard_bulk(&mut self) {
         if self.files.pending.take().is_some() {
             self.tx[Lane::File as usize] -= 1;
         }
-        self.motion = None;
     }
     pub fn flush(
         &mut self,
         mut send: impl FnMut(&[u8], Lane) -> Result<bool, String>,
     ) -> Result<(), String> {
         while let Some(msg) = self.reliable.front() {
-            if !send(msg, Lane::Control)? {
+            if !send(&msg.bytes, Lane::Control)? {
+                if self.files.pending_tiles {
+                    self.discard_bulk();
+                }
                 return Ok(());
             }
             self.reliable.pop_front();
@@ -315,6 +440,10 @@ impl Wire {
         if let Some(msg) = &self.files.pending {
             if send(msg, Lane::File)? {
                 self.files.pending = None;
+            } else if self.files.pending_tiles {
+                // A refinement is only useful on this tick. WouldBlock
+                // accepts no bytes, so the next file can reuse the sequence.
+                self.discard_bulk();
             }
         }
         Ok(())
@@ -323,7 +452,7 @@ impl Wire {
         if !(41..=MAX_PACKET).contains(&packet.len()) {
             return Err(INVALID.into());
         }
-        let (body, tag) = packet.split_at(packet.len() - 32);
+        let (body, tag) = packet.split_at(packet.len() - TAG_BYTES);
         self.mac(!self.host, lane, body)
             .verify_slice(tag)
             .map_err(|_| INVALID)?;
@@ -336,7 +465,7 @@ impl Wire {
             return Err(INVALID.into());
         }
         let msg = serde_json::from_slice(&body[8..]).map_err(|_| INVALID)?;
-        if self.files.lane(&msg) != lane {
+        if self.files.lane(&msg, !self.host)? != lane {
             return Err(INVALID.into());
         }
         self.verify_handshake(&msg)?;
@@ -350,8 +479,23 @@ mod tests {
     use super::*;
 
     fn negotiate(host_support: bool, viewer_support: bool, tools: bool) -> (Wire, Wire) {
+        negotiate_detail(host_support, viewer_support, tools, false, false)
+    }
+    fn negotiate_detail(
+        host_support: bool,
+        viewer_support: bool,
+        tools: bool,
+        host_text: bool,
+        viewer_text: bool,
+    ) -> (Wire, Wire) {
         let mut host = Wire::new(true, [7; 32]);
         let mut viewer = Wire::new(false, [7; 32]);
+        if host_text {
+            host.enable_text_tiles();
+        }
+        if viewer_text {
+            viewer.enable_text_tiles();
+        }
         if host_support {
             host.enable_file_stream();
         }
@@ -392,6 +536,93 @@ mod tests {
             offset: 0,
             chunk: transfer::Chunk::encode(&[1; 128]),
         })
+    }
+
+    fn tiles() -> Message {
+        Message::Detail(Detail::Tiles {
+            screen: u64::MAX,
+            sample: u64::MAX,
+            width: 16384,
+            height: 1200,
+            size: transfer::CHUNK_BYTES as u16,
+            pixels: transfer::Chunk::encode(&[255; transfer::CHUNK_BYTES]),
+        })
+    }
+
+    #[test]
+    fn text_tiles_require_two_text_desktops_with_bulk_support() {
+        for mask in 0..32 {
+            let (mut host, mut viewer) = negotiate_detail(
+                mask & 1 != 0,
+                mask & 2 != 0,
+                mask & 4 != 0,
+                mask & 8 != 0,
+                mask & 16 != 0,
+            );
+            assert_eq!(host.text_tiles(), mask == 31);
+            assert_eq!(viewer.text_tiles(), mask == 31);
+            let pull = || {
+                Message::Detail(Detail::Pull {
+                    screen: 42,
+                    sample: 5,
+                })
+            };
+            assert!(viewer.enqueue(tiles()).is_err());
+            assert!(host.enqueue(pull()).is_err());
+            assert_eq!(host.enqueue(tiles()).is_ok(), mask == 31);
+            assert_eq!(viewer.enqueue(pull()).is_ok(), mask == 31);
+            if mask == 31 {
+                deliver(&mut viewer, &mut host, Lane::Control);
+                deliver(&mut host, &mut viewer, Lane::File);
+            }
+        }
+    }
+
+    #[test]
+    fn inbound_tiles_require_matching_capability_direction_and_lane() {
+        let (mut host, mut viewer) = negotiate_detail(true, true, true, true, true);
+        // Both test handshakes use the same key. Only one allowed text tiles.
+        let (mut legacy_host, mut legacy) = negotiate(true, true, true);
+        let mut packet = Vec::new();
+        host.enqueue(tiles()).unwrap();
+        host.flush(|bytes, lane| {
+            assert_eq!(lane, Lane::File);
+            packet.extend_from_slice(bytes);
+            Ok(true)
+        })
+        .unwrap();
+        assert!(legacy.read(&packet, Lane::File).is_err());
+        assert!(host.read(&packet, Lane::File).is_err());
+        assert!(viewer.read(&packet, Lane::Control).is_err());
+        assert!(viewer.read(&packet, Lane::Motion).is_err());
+        assert_eq!(viewer.read(&packet, Lane::File).unwrap(), Some(tiles()));
+        assert_eq!(viewer.read(&packet, Lane::File).unwrap(), None);
+        // Rejection did not consume the first ordinary file sequence.
+        legacy_host.enqueue(data()).unwrap();
+        deliver(&mut legacy_host, &mut legacy, Lane::File);
+    }
+
+    #[test]
+    fn stale_tiles_never_block_a_file_or_leave_a_sequence_gap() {
+        let (mut host, mut viewer) = negotiate_detail(true, true, true, true, true);
+        for blocked in [Lane::File, Lane::Control] {
+            host.enqueue(tiles()).unwrap();
+            host.enqueue(Message::Alive).unwrap();
+            host.flush(|bytes, lane| {
+                if lane == blocked {
+                    return Ok(false);
+                }
+                assert_eq!(viewer.read(bytes, lane)?, Some(Message::Alive));
+                Ok(true)
+            })
+            .unwrap();
+            if blocked == Lane::Control {
+                deliver(&mut host, &mut viewer, Lane::Control);
+            }
+            assert!(host.file_ready());
+            host.enqueue(data()).unwrap();
+            deliver(&mut host, &mut viewer, Lane::File);
+        }
     }
 
     #[test]
@@ -505,6 +736,7 @@ mod tests {
             grant,
             Message::Grant {
                 desktop_tools: false,
+                live_tools: None,
                 ..
             }
         ));
@@ -512,9 +744,113 @@ mod tests {
             Message::request(true, true, 0),
             Message::Request {
                 desktop_tools: false,
+                live_tools: false,
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn live_tools_are_reliable_and_verbs_are_closed() {
+        let mut viewer = Wire::new(false, [4; 32]);
+        let mut host = Wire::new(true, [4; 32]);
+        viewer
+            .enqueue(Message::Shortcut(13, Shortcut::TaskManager))
+            .unwrap();
+        viewer
+            .flush(|bytes, lane| {
+                assert_eq!(lane, Lane::Control);
+                assert_eq!(
+                    host.read(bytes, lane)?,
+                    Some(Message::Shortcut(13, Shortcut::TaskManager))
+                );
+                Ok(true)
+            })
+            .unwrap();
+        assert!(serde_json::from_str::<Message>(r#"{"Shortcut":[13,"ctrlAltDel"]}"#).is_err());
+        assert!(serde_json::from_str::<Message>(r#"{"Revoke":{"Control":true}}"#).is_err());
+    }
+
+    #[test]
+    fn revocation_discards_only_blocked_traffic_with_no_reliable_gap() {
+        for revoke in [Permission::Control, Permission::Clipboard] {
+            let mut viewer = Wire::new(false, [4; 32]);
+            let mut host = Wire::new(true, [4; 32]);
+            viewer.enqueue(Message::Alive).unwrap();
+            viewer
+                .flush(|bytes, lane| {
+                    host.read(bytes, lane)?;
+                    Ok(true)
+                })
+                .unwrap();
+            viewer.enqueue(Message::Presented(13)).unwrap();
+            viewer
+                .enqueue(Message::Input(13, Action::Key(4, true)))
+                .unwrap();
+            viewer
+                .enqueue(Message::Clipboard("private".into()))
+                .unwrap();
+            viewer
+                .enqueue(Message::Shortcut(13, Shortcut::Search))
+                .unwrap();
+            viewer.enqueue(Message::Switch(13, 1)).unwrap();
+            viewer
+                .enqueue(Message::Input(13, Action::Move(1, 2)))
+                .unwrap();
+            viewer.flush(|_, _| Ok(false)).unwrap();
+            viewer.discard(revoke);
+            viewer.discard(revoke);
+            viewer.enqueue(Message::Alive).unwrap();
+            let mut messages = vec![];
+            viewer
+                .flush(|packet, lane| {
+                    messages.push(host.read(packet, lane)?.unwrap());
+                    Ok(true)
+                })
+                .unwrap();
+            let expected = match revoke {
+                Permission::Control => vec![
+                    Message::Presented(13),
+                    Message::Clipboard("private".into()),
+                    Message::Switch(13, 1),
+                    Message::Alive,
+                ],
+                Permission::Clipboard => vec![
+                    Message::Presented(13),
+                    Message::Input(13, Action::Key(4, true)),
+                    Message::Shortcut(13, Shortcut::Search),
+                    Message::Switch(13, 1),
+                    Message::Alive,
+                    Message::Input(13, Action::Move(1, 2)),
+                ],
+            };
+            assert_eq!(messages, expected);
+        }
+    }
+
+    #[test]
+    fn host_discards_pending_copies_without_disrupting_audio() {
+        let mut host = Wire::new(true, [9; 32]);
+        let mut viewer = Wire::new(false, [9; 32]);
+        host.enqueue(Message::Clipboard("private".into())).unwrap();
+        host.enqueue(Message::Audio(1, "audio".into())).unwrap();
+        host.discard(Permission::Clipboard);
+        host.discard(Permission::Control);
+        host.enqueue(Message::Revoke(Permission::Clipboard))
+            .unwrap();
+        let mut messages = vec![];
+        host.flush(|bytes, lane| {
+            messages.push(viewer.read(bytes, lane)?.unwrap());
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(
+            messages,
+            [
+                Message::Revoke(Permission::Clipboard),
+                Message::Audio(1, "audio".into())
+            ]
+        );
     }
 
     #[test]
@@ -544,7 +880,7 @@ mod tests {
         let mut a = Wire::new(true, [2; 32]);
         let mut b = Wire::new(false, [2; 32]);
         a.enqueue(Message::Alive).unwrap();
-        let mut p = a.reliable[0].clone();
+        let mut p = a.reliable[0].bytes.clone();
         assert!(a.read(&p, Lane::Control).is_err());
         assert!(b.read(&p, Lane::Motion).is_err());
         assert!(Wire::new(false, [3; 32]).read(&p, Lane::Control).is_err());

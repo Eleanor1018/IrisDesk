@@ -1,6 +1,6 @@
 # 在同一 TLS 端口验证 WSS 和 TURN
 
-这个实验用回环随机高端口模拟公网 TCP 443。Go 入口、[CrossDesk 和 Pion](../../scripts/wss/README.md) 都只监听 `127.0.0.1`。测试不更改系统信任库、公网服务或客户端设置。
+这个实验用回环端口模拟公网 TCP 443。[CrossDesk 和 Pion](../../scripts/wss/README.md) 只监听 `127.0.0.1`。Go 入口默认监听 `127.0.0.1`，IPv6 联测时使用 `::1`。测试不更改系统信任库、公网服务或客户端设置。
 
 ## 运行
 
@@ -24,23 +24,21 @@ grep -E '^(aioice|dnspython|ifaddr|websockets)==' deploy/acme-requirements.txt >
 
 ## 范围
 
-入口专用于测试，限制每条连接最长 25 秒，首条消息只接受 HTTP GET 或 TURN Allocate。脚本显式指定共用端口。[当前 CrossDesk](https://github.com/kunkundi/crossdesk-server/blob/v1.1.54/src/ice_server_config_issuer.cpp#L47) 不下发 `turns:`。本实验没有覆盖 MiniRTC 端点选择、Caddy 路径校验、线上 coturn 或公网防火墙，也没有启用产品的 443 中继。
+Go 入口专用于测试，限制每条连接最长 25 秒，首条消息只接受 HTTP GET 或 TURN Allocate。`verify.py` 显式指定共用端口。[当前 CrossDesk](https://github.com/kunkundi/crossdesk-server/blob/v1.1.54/src/ice_server_config_issuer.cpp#L47) 不下发 `turns:`。原生测试在独立副本使用 [CrossDesk 夹具补丁](patches/CROSSDESK.md)下发候选。正式部署由 [IrisDesk 网关](../../deploy/desk.md)扩展授权，不需要修改 CrossDesk。
 
-## 原生客户端和信令实验
+## 桌面客户端策略
 
-[CrossDesk 补丁和验证步骤](patches/CROSSDESK.md)为声明了能力的连接提供 443 候选。配套的客户端补丁针对项目锁定的 MiniRTC 源码，需要先应用 IrisDesk 常规补丁。以下命令只在独立的临时副本中执行。将 `lab` 设为本仓库 `tests/turn-tls/patches` 的绝对路径，将 `json_include` 设为包含 `nlohmann/json.hpp` 的目录。
+[桌面构建脚本](../../scripts/native.py)自动应用 [MiniRTC 和 libnice 补丁](../../native/turn-tls.patch)。内建 WSS 使用显式数字 IPv4 或方括号 IPv6、端口 443 或 8443，开启 SRTP 并允许 TCP 中继时，登录声明 `turn_tls` 和 `turn_tls_alpn`。手工信令、Web 数据通道和代理连接不使用此路径。
+
+客户端只接受与 WSS 同 IP 的 443/TCP TLS 候选。签发的临时凭据和期限必须匹配同次 ICE 配置里的 3478/TCP 授权。[系统信任库预检](../../native/turn-tls-anchors.patch)通过后才声明能力。各 socket 共用根证书库，独立检查证书链、IP SAN 和 `stun.turn` 协商结果，再发送 TURN 数据。原有 UDP 和 TCP 候选保留优先级。可以在完成常规桌面构建后运行下列策略测试，`json_include` 指向包含 `nlohmann/json.hpp` 的目录。
 
 ```sh
-git apply --check "$lab/turn-libnice.patch" "$lab/turn-minirtc.patch"
-git apply "$lab/turn-libnice.patch" "$lab/turn-minirtc.patch"
-c++ -std=c++17 -UNDEBUG -Isrc/api -Isrc/ice -I"$json_include" "$lab/policy.cpp" \
-  $(pkg-config --cflags --libs gio-2.0) -o check-policy
-./check-policy
+tmp=$(mktemp -d)
+c++ -std=c++17 -UNDEBUG -I.native/minirtc/src/api -I.native/minirtc/src/ice \
+  -I"$json_include" tests/turn-tls/patches/policy.cpp \
+  $(pkg-config --cflags --libs gio-2.0) -o "$tmp/check-policy"
+"$tmp/check-policy"
 ```
-
-应用这两个补丁后需要重新编译 libnice 和 MiniRTC。新入口 `MiniRtcCreatePeerWithTurnTls443` 限用桌面内建 WSS、显式数字 IP 和 443 端口，要求开启 SRTP。临时凭据必须匹配本轮 ICE 配置和到期时间，候选必须与 WSS 同 IP。只有校验系统根证书、IP SAN 和 `stun.turn` 协商结果后才允许发送 TURN 数据。新入口同时声明 `turn_tls` 和 `turn_tls_alpn`。旧代理即使支持普通 TURN/TLS 也不会收到需要 ALPN 的候选。手工信令、Web 数据通道和代理配置不启用这条路径。
-
-默认桌面和部署脚本均未应用本目录的补丁。
 
 ## macOS 原生媒体联测
 
@@ -48,10 +46,14 @@ c++ -std=c++17 -UNDEBUG -Isrc/api -Isrc/ice -I"$json_include" "$lab/policy.cpp" 
 
 ```sh
 python3 tests/turn-tls/verify_native.py
+python3 tests/turn-tls/verify_native.py --ipv6
 ```
 
-测试只在临时目录编译已打补丁的服务器和动态库。用 `127.0.0.1:24443` 模拟 443，WSS 和 TURN/TLS 均须校验证书。测试进程为本次运行创建临时 CA，不向系统安装证书。回环 TCP 3478 只绑定、不监听，确保无法走明文中继。运行时这两个端口须空闲。
+测试只在临时目录编译服务器和动态库。用 `127.0.0.1:24443` 和 `:28443` 模拟 443 和 8443，WSS 和 TURN/TLS 均须校验证书。临时 CA 仅供测试副本使用，不向系统安装证书。回环 TCP 3478 仅在回退用例中监听。运行时这三个端口须空闲。
 
-1. 两个原生端点均强制中继，先用 640 × 384 色块，再用 1920 × 1080 高细节测试图。检查真实登录、协商、加密、首帧解码和尺寸回执。高细节测试允许首帧降分辨率。
-2. 仅替换客户端验证中继证书时信任的 CA。此时两端仍须登录 WSS，但不能向 TURN 上游发送 Allocate，也不能出画。
-3. 核对 Pion 的实际转发量和关闭前的分配计数。测试结束后删除临时证书、源码副本和测试二进制。公网证书、部署入口、实际 NAT 和长期稳定性仍需单独验收。
+第二条命令用 `[::1]` 替代前端入口，覆盖 IPv6 WSS、TURN/TLS 与 TURN/TCP 回退。因 libnice 默认排除回环地址，该模式只在测试副本中额外提供 `::1` 主机候选。后端仍使用 IPv4 回环，测试无法验证公网 IPv6 可达性。
+
+1. 两个原生端点均强制中继，先通过 443 信令传输 640 × 384 色块，再通过 8443 信令传输 1920 × 1080 高细节测试图。中继均须使用 443。检查真实登录、协商、加密、首帧解码和尺寸回执。高细节测试允许首帧降分辨率。
+2. 分别令中继证书不受信任、缺少对应 IP 或不协商 ALPN。两端仍须登录 WSS，但不能向该入口发送 Allocate，也不能出画。另测缺少本机中继信任库，此时客户端不能尝试 TLS 握手。
+3. 保持中继证书不受信任，只恢复原有 3478/TCP 入口。两端须通过原有授权正常出画。分别核对两端上报的 TLS 或 TCP 路径。
+4. 核对 Pion 的实际转发量和关闭前的分配计数。测试结束后删除临时证书、源码副本和测试二进制。公网证书、部署入口、实际 NAT 和长期稳定性仍需单独验收。

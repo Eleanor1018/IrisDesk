@@ -1,0 +1,74 @@
+diff --git a/src/ice/cohosted_turn.h b/src/ice/cohosted_turn.h
+index d2b0a5a..c1ae174 100644
+--- a/src/ice/cohosted_turn.h
++++ b/src/ice/cohosted_turn.h
+@@ -2,4 +2,10 @@
+
+ #include <gio/gio.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <string>
++#include <string_view>
++
+ #include "../common/signal_server_address.h"
+ #include "ice_server_config.h"
+diff --git a/src/pc/peer_connection.cpp b/src/pc/peer_connection.cpp
+index 3430be7..56802b9 100644
+--- a/src/pc/peer_connection.cpp
++++ b/src/pc/peer_connection.cpp
+@@ -302,4 +302,6 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
+   connection_callbacks_.user_data = user_data_;
+
++  // A reused peer must not carry authority into a different signaling mode.
++  turn_tls_ip_.clear();
+   on_signal_message_ = params.on_signal_message;
+   on_signal_exchange_ = params.on_signal_exchange;
+@@ -329,6 +331,10 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
+       options.signaling_proxy.empty() && enable_srtp_ &&
+       turn_mode_ != MiniRtcTurnDisabled && turn_mode_ != MiniRtcTurnForceUdp) {
+-    turn_tls_ip_ = CoHostedTurnIp(options.server);
+-    if (!turn_tls_ip_.empty()) {
++    auto ip = CoHostedTurnIp(options.server);
++    auto* probe = ip.empty() ? nullptr :
++        static_cast<SSL_CTX*>(WsClient::CreateCoHostedTurnTlsContext());
++    if (probe) {
++      SSL_CTX_free(probe);
++      turn_tls_ip_ = std::move(ip);
+       nice_turn_tls_set_cohosted_context_factory(&WsClient::CreateCoHostedTurnTlsContext);
+       options.turn_tls_alpn = true;
+diff --git a/src/ws/ws_client_tls.cpp b/src/ws/ws_client_tls.cpp
+index 108d4f5..750cee7 100644
+--- a/src/ws/ws_client_tls.cpp
++++ b/src/ws/ws_client_tls.cpp
+@@ -18,4 +18,5 @@
+ #endif
+
++#include <memory>
+ #include <vector>
+ #if defined(__ANDROID__)
+@@ -428,5 +429,5 @@ bool IsTrustError(int error) {
+ // Only desktop system anchors. Do not consult OpenSSL environment
+ // overrides or reuse a proxy TLS context for a co-hosted relay.
+-void* WsClient::CreateCoHostedTurnTlsContext() {
++static SSL_CTX* LoadCoHostedTurnAnchors() {
+   auto* ctx = SSL_CTX_new(TLS_client_method());
+   if (!ctx) return nullptr;
+@@ -453,4 +454,17 @@ void* WsClient::CreateCoHostedTurnTlsContext() {
+ }
+
++void* WsClient::CreateCoHostedTurnTlsContext() {
++  // Enumerate system anchors once, before advertising the capability. Only
++  // the trust store is shared. libnice sets per-socket options on its own ctx.
++  using Context = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
++  static const Context roots(LoadCoHostedTurnAnchors(), &SSL_CTX_free);
++  if (!roots) return nullptr;
++  auto* store = SSL_CTX_get_cert_store(roots.get());
++  Context ctx(SSL_CTX_new(TLS_client_method()), &SSL_CTX_free);
++  if (!ctx || !store || X509_STORE_up_ref(store) != 1) return nullptr;
++  SSL_CTX_set_cert_store(ctx.get(), store);
++  return ctx.release();
++}
++
+ void* WsClient::CreateTurnTlsContext() {
+   auto ctx = SSL_CTX_new(TLS_client_method());

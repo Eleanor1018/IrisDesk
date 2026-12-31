@@ -1,13 +1,18 @@
-use super::{Frame, Latest};
+use super::{CapturedFrame, Frame};
+use iris_link::model::StageTiming;
 use std::{
     collections::hash_map::DefaultHasher,
     ffi::c_void,
     hash::{Hash, Hasher},
     ptr::NonNull,
+    sync::Mutex,
 };
 
 type Handle = *mut c_void;
+#[cfg(not(any(target_os = "macos", windows)))]
 type Sample = unsafe extern "C" fn(Handle, *const u8, i32, i32);
+#[cfg(any(target_os = "macos", windows))]
+type Sample = unsafe extern "C" fn(Handle, *const c_void, i32, i32);
 extern "C" {
     #[cfg(target_os = "linux")]
     fn iris_capture_view_only() -> i32;
@@ -17,6 +22,10 @@ extern "C" {
     #[cfg(target_os = "linux")]
     fn iris_capture_input(ctx: Handle, kind: i32, a: i32, b: i32, c: i32, d: i32) -> i32;
     fn iris_capture_displays(output: *mut NativeDisplay, capacity: i32) -> i32;
+    #[cfg_attr(
+        any(target_os = "macos", windows),
+        link_name = "iris_capture_start_native_on"
+    )]
     fn iris_capture_start_on(
         fps: i32,
         callback: Sample,
@@ -26,6 +35,7 @@ extern "C" {
     ) -> Handle;
     fn iris_capture_stop(ctx: Handle);
     fn iris_capture_status(ctx: Handle) -> i32;
+    fn iris_capture_timing(ctx: Handle, result: *mut StageTiming);
 }
 
 /// Opaque local identifier. Only expose session-scoped ordinals to a peer.
@@ -51,6 +61,15 @@ struct NativeDisplay {
 }
 
 impl NativeDisplay {
+    fn replacement(output: u64, displays: &[Self]) -> Result<Option<u64>, String> {
+        let mut matches = displays.iter().filter(|d| d.id == output);
+        match (matches.next(), matches.next()) {
+            (None, None) if output != 0 => Ok(None),
+            (Some(display), None) if display.usable() => Ok(Some(display.key())),
+            _ => Err("无法确认原显示器，已停止共享，请重新选择屏幕".into()),
+        }
+    }
+
     // A platform can recycle a monitor handle after a topology change.
     // Bind each local choice to its original desktop and pixel geometry.
     // This process-local lookup key is never an authorization credential.
@@ -70,11 +89,14 @@ impl NativeDisplay {
             && Frame::size(self.pixel_width & !1, self.pixel_height & !1).is_some()
     }
 
-    fn enumerate() -> Vec<Self> {
+    fn enumerate() -> Result<Vec<Self>, String> {
         let mut displays = [Self::default(); 32];
         // SAFETY: enumeration writes at most capacity entries and retains no pointers.
         let n = unsafe { iris_capture_displays(displays.as_mut_ptr(), displays.len() as i32) };
-        displays.get(..n as usize).unwrap_or_default().to_vec()
+        let entries = displays
+            .get(..n as usize)
+            .ok_or("桌面或权限已变化，共享已停止")?;
+        Ok(entries.to_vec())
     }
 }
 
@@ -105,22 +127,40 @@ fn display_list(native: &[NativeDisplay]) -> Vec<Display> {
 pub struct Capture {
     selected: NativeDisplay,
     handle: NonNull<c_void>,
-    frames: Box<Latest>,
+    frames: Box<Frames>,
     portal_control: Option<bool>,
 }
 
+// Capture has one producer and a single latest slot, including during
+// permission prompts. A new sample releases the displaced reference.
+type Frames = Mutex<Option<CapturedFrame>>;
+
+#[cfg(any(target_os = "macos", windows))]
+unsafe extern "C" fn sample(user: Handle, descriptor: *const c_void, w: i32, h: i32) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: called synchronously with a borrowed native descriptor.
+        if let Some(frame) = CapturedFrame::retain(descriptor, w, h) {
+            (*user.cast::<Frames>()).lock().unwrap().replace(frame);
+        }
+    });
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 unsafe extern "C" fn sample(user: Handle, bytes: *const u8, w: i32, h: i32) {
     if bytes.is_null() {
         return;
     }
     let Some(len) = Frame::size(w, h) else { return };
     let _ = std::panic::catch_unwind(|| {
-        let raw = std::slice::from_raw_parts(bytes, len);
-        (*user.cast::<Latest>()).put(Frame {
+        let frame = Frame {
             width: w,
             height: h,
-            bytes: raw.into(),
-        });
+            bytes: std::slice::from_raw_parts(bytes, len).into(),
+        };
+        (*user.cast::<Frames>())
+            .lock()
+            .unwrap()
+            .replace(frame.into());
     });
 }
 
@@ -160,11 +200,24 @@ impl Capture {
     }
 
     pub fn displays() -> Vec<Display> {
-        display_list(&NativeDisplay::enumerate())
+        display_list(&NativeDisplay::enumerate().unwrap_or_default())
     }
 
     pub fn display_id(&self) -> u64 {
         self.selected.key()
+    }
+
+    // Unlike the layout-specific display_id, this tag follows only the
+    // original output across coordinate / pixel changes. Never expose it.
+    pub fn output_id(&self) -> u64 {
+        self.selected.id
+    }
+
+    pub fn reopen(text: bool, output: u64) -> Result<Option<Self>, String> {
+        let Some(key) = NativeDisplay::replacement(output, &NativeDisplay::enumerate()?)? else {
+            return Ok(None);
+        };
+        Self::open(text, None, key, output)
     }
 
     pub fn configure_input(&self, input: &mut iris_input::Input) -> Result<(), String> {
@@ -195,19 +248,31 @@ impl Capture {
         if portal_control.is_some() && display != 0 {
             return Err("请使用系统选择器切换显示器".into());
         }
-        if portal_control.is_some() != Self::portal_required() {
-            return Err("桌面环境已变化，请重新授权".into());
-        }
         let requested = if display == 0 {
             0
         } else {
-            NativeDisplay::enumerate()
+            NativeDisplay::enumerate()?
                 .into_iter()
                 .find(|d| d.usable() && d.key() == display)
                 .ok_or("显示器布局已变化，请重新连接")?
                 .id
         };
-        let frames = Box::new(Latest::default());
+        Self::open(text, portal_control, display, requested)?
+            .ok_or_else(|| "无法采集屏幕，请检查系统权限和桌面状态".into())
+    }
+
+    // None means the output is between modes. A denial is terminal even
+    // when a new enumeration could immediately see the display again.
+    fn open(
+        text: bool,
+        portal_control: Option<bool>,
+        display: u64,
+        requested: u64,
+    ) -> Result<Option<Self>, String> {
+        if portal_control.is_some() != Self::portal_required() {
+            return Err("桌面环境已变化，请重新授权".into());
+        }
+        let frames = Box::<Frames>::default();
         let user = std::ptr::from_ref(&*frames).cast_mut().cast();
         let fps = if text { 30 } else { 60 };
         let mut selected = NativeDisplay::default();
@@ -220,8 +285,14 @@ impl Capture {
                 None => iris_capture_start_on(fps, sample, user, requested, &mut selected),
             }
         };
+        let Some(handle) = NonNull::new(handle) else {
+            if selected.primary < 0 {
+                return Err("桌面或权限已变化，共享已停止".into());
+            }
+            return Ok(None);
+        };
         let capture = Self {
-            handle: NonNull::new(handle).ok_or("无法采集屏幕，请检查系统权限和桌面状态")?,
+            handle,
             selected,
             frames,
             portal_control,
@@ -231,9 +302,9 @@ impl Capture {
         if portal_control.is_none()
             && (!selected.usable() || (display != 0 && capture.display_id() != display))
         {
-            return Err("显示器布局或尺寸已变化，请重新连接".into());
+            return Ok(None);
         }
-        Ok(capture)
+        Ok(Some(capture))
     }
 
     /// Called after gating remote input and before showing a local dialog.
@@ -272,19 +343,35 @@ impl Capture {
         })
     }
 
-    pub fn check(&self) -> Result<(), String> {
-        if unsafe { iris_capture_status(self.handle.as_ptr()) } != 0 {
-            return Err(match self.portal_control {
+    pub fn layout_changed(&self) -> Result<bool, String> {
+        match unsafe { iris_capture_status(self.handle.as_ptr()) } {
+            0 => Ok(false),
+            1 if self.portal_control.is_none() => Ok(true),
+            _ => Err(match self.portal_control {
                 Some(true) => "系统未授予或已停止屏幕与键鼠共享",
                 Some(false) => "已取消共享或系统已停止屏幕采集",
                 None => "桌面或权限已变化，共享已停止",
             }
-            .into());
+            .into()),
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.layout_changed()? {
+            return Err("显示器布局已变化，请重新选择屏幕".into());
         }
         Ok(())
     }
-    pub fn take(&self) -> Option<Frame> {
-        self.frames.take()
+    pub fn timing(&self) -> StageTiming {
+        let mut timing = StageTiming::default();
+        // SAFETY: capture stays open for the call. The native side only
+        // writes the three u64 fields of the repr(C) snapshot.
+        unsafe { iris_capture_timing(self.handle.as_ptr(), &mut timing) };
+        timing
+    }
+
+    pub fn take(&self) -> Option<CapturedFrame> {
+        self.frames.lock().unwrap().take()
     }
 }
 
@@ -367,6 +454,45 @@ mod tests {
         let moved = NativeDisplay { x: 0, ..retina };
         assert_ne!(retina.key(), moved.key());
         assert_eq!(NativeDisplay::default().key(), 0);
+    }
+
+    #[test]
+    fn recovery_requires_the_original_unique_output_even_if_the_primary_looks_identical() {
+        use super::NativeDisplay;
+        let original = NativeDisplay {
+            id: 31,
+            width: 1440,
+            height: 900,
+            pixel_width: 2880,
+            pixel_height: 1800,
+            ..Default::default()
+        };
+        let primary = NativeDisplay {
+            id: 57,
+            primary: 1,
+            ..original
+        };
+        let resized = NativeDisplay {
+            x: -1440,
+            pixel_width: 1440,
+            pixel_height: 900,
+            ..original
+        };
+        let replacement = |list: &[NativeDisplay]| NativeDisplay::replacement(original.id, list);
+        assert_ne!(original.key(), resized.key());
+        assert_eq!(
+            replacement(&[primary, resized]).unwrap(),
+            Some(resized.key())
+        );
+        assert_eq!(replacement(&[primary]).unwrap(), None);
+        assert_eq!(replacement(&[]).unwrap(), None);
+        assert!(replacement(&[original, resized]).is_err());
+        assert!(replacement(&[NativeDisplay {
+            width: 0,
+            ..original
+        }])
+        .is_err());
+        assert!(NativeDisplay::replacement(0, &[NativeDisplay::default()]).is_err());
     }
 
     #[test]

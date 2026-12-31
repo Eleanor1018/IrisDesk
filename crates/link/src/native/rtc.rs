@@ -1,4 +1,5 @@
-use super::{Frame, Latest};
+use super::{capture::Storage, CapturedFrame, Frame, Latest};
+use crate::model::CodecTiming;
 use crossbeam_channel::{bounded, Receiver, Select, Sender};
 use iris_protocol::Lane;
 use iris_wan::Login;
@@ -42,6 +43,8 @@ extern "C" {
     fn iris_signal(p: Handle, msg: *const u8, n: usize) -> i32;
     fn iris_send(p: Handle, id: *const u8, n: usize, msg: *const u8, len: usize, lane: i32) -> i32;
     fn iris_reset_video(p: Handle, id: *const u8, n: usize) -> i32;
+    #[cfg(any(target_os = "macos", windows))]
+    fn iris_native_frame(p: Handle, id: *const u8, n: usize, handle: Handle) -> i32;
     fn iris_frame(
         p: Handle,
         id: *const u8,
@@ -70,9 +73,11 @@ pub enum Event {
         relay: bool,
         secure: bool,
         file_stream: bool,
+        text_path: bool,
         path_detail: &'static str,
         rtt: i32,
         backend: String,
+        codec: Option<Box<CodecTiming>>,
     },
     Failed,
 }
@@ -105,6 +110,19 @@ fn path_detail(relay: bool, flags: i32) -> &'static str {
         (true, 11) => "TLS",
         _ => "",
     }
+}
+
+fn codec_report(bytes: &[u8]) -> Option<(Box<CodecTiming>, &[u8])> {
+    const SIZE: usize = std::mem::size_of::<CodecTiming>();
+    const _: () = assert!(SIZE == 12 * std::mem::size_of::<u64>());
+    let (prefix, name) = bytes.split_at_checked(SIZE)?;
+    if name.len() > 128 {
+        return None;
+    }
+    // SAFETY: repr(C) with only u64 fields, every bit pattern valid. The
+    // native callback lends us a byte array without alignment guarantees.
+    let timing = unsafe { prefix.as_ptr().cast::<CodecTiming>().read_unaligned() };
+    Some((Box::new(timing), name))
 }
 
 unsafe extern "C" fn notify(
@@ -142,15 +160,25 @@ unsafe extern "C" fn notify(
                 },
                 bytes: bytes.into(),
             },
-            3 => Event::Stats {
-                remote: remote.into(),
-                relay: code == 1,
-                secure: h & 1 != 0,
-                file_stream: h & 0x10 != 0,
-                path_detail: path_detail(code == 1, h & 0xf),
-                rtt: w,
-                backend: String::from_utf8_lossy(bytes).into_owned(),
-            },
+            3 | 9 => {
+                let (codec, backend) = if kind == 9 {
+                    let (timing, backend) = codec_report(bytes)?;
+                    (Some(timing), backend)
+                } else {
+                    (None, bytes)
+                };
+                Event::Stats {
+                    remote: remote.into(),
+                    relay: code == 1,
+                    secure: h & 1 != 0,
+                    file_stream: h & 0x10 != 0,
+                    text_path: h & 0x20 != 0,
+                    path_detail: path_detail(code == 1, h & 0xf),
+                    rtt: w,
+                    backend: String::from_utf8_lossy(backend).into_owned(),
+                    codec,
+                }
+            }
             4 => Event::Connection(code, remote.into()),
             5 => Event::Signal(code, remote.into()),
             6 => Event::Message(bytes.into()),
@@ -343,6 +371,15 @@ impl Peer {
     pub fn reset_video(&self, id: &str) -> Result<(), String> {
         check(unsafe { iris_reset_video(self.raw(), id.as_ptr(), id.len()) })
     }
+    pub fn captured_frame(&self, id: &str, frame: &CapturedFrame) -> Result<(), String> {
+        match &frame.storage {
+            Storage::Packed(f) => self.frame(id, f),
+            #[cfg(any(target_os = "macos", windows))]
+            Storage::Native(f) => {
+                check(unsafe { iris_native_frame(self.raw(), id.as_ptr(), id.len(), f.0.as_ptr()) })
+            }
+        }
+    }
     pub fn frame(&self, id: &str, f: &Frame) -> Result<(), String> {
         check(unsafe {
             iris_frame(
@@ -361,6 +398,74 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codec_prefix_is_bounded_and_does_not_pollute_the_backend_name() {
+        let mut report = vec![0u8];
+        for field in 1u64..=12 {
+            report.extend_from_slice(&field.to_ne_bytes());
+        }
+        report.extend_from_slice(b"VideoToolbox");
+        let (timing, name) = codec_report(&report[1..]).unwrap();
+        assert_eq!(name, b"VideoToolbox");
+        assert_eq!(timing.prepare.samples, 1);
+        assert_eq!(timing.encode.total_us, 5);
+        assert_eq!(timing.decode.max_us, 9);
+        assert_eq!(timing.pixel_buffer_frames, 10);
+        assert_eq!(timing.scaled_pixel_buffer_frames, 11);
+        assert_eq!(timing.materialized_frames, 12);
+        assert!(codec_report(&report[1..96]).is_none());
+        assert!(codec_report(&[0; 96 + 129]).is_none());
+    }
+
+    #[test]
+    fn timed_and_route_only_stats_keep_the_same_flags_and_backend() {
+        let peer = Peer::new("", false, false, true, false).unwrap();
+        let ctx = std::ptr::from_ref(&*peer.ctx).cast_mut().cast();
+        for kind in [9, 3] {
+            let mut data = Vec::new();
+            if kind == 9 {
+                for field in 1u64..=12 {
+                    data.extend_from_slice(&field.to_ne_bytes());
+                }
+            }
+            data.extend_from_slice(b"VideoToolbox");
+            let result = unsafe {
+                notify(
+                    ctx,
+                    kind,
+                    1,
+                    b"id".as_ptr(),
+                    2,
+                    data.as_ptr(),
+                    data.len(),
+                    8,
+                    0x17,
+                )
+            };
+            assert_eq!(result, 0);
+            let Event::Stats {
+                remote,
+                relay,
+                secure,
+                file_stream,
+                path_detail,
+                rtt,
+                backend,
+                codec,
+                ..
+            } = peer.events.try_recv().unwrap()
+            else {
+                panic!("expected network stats")
+            };
+            assert!(secure && relay && file_stream);
+            assert_eq!(remote, "id");
+            assert_eq!(path_detail, "UDP");
+            assert_eq!(rtt, 8);
+            assert_eq!(backend, "VideoToolbox");
+            assert_eq!(codec.map(|c| c.encode.samples), (kind == 9).then_some(4));
+        }
+    }
+
     #[test]
     fn path_requires_a_matching_selected_pair() {
         for (flags, relay, detail) in [

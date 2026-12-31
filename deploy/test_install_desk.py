@@ -60,7 +60,7 @@ class DeskInstallTests(unittest.TestCase):
         for directory in (desk.CONFIG, desk.APP, desk.STATE):
             directory.mkdir()
         self.enterContext(patch.object(desk, "HERE", self.root))
-        for name in ("desk_gateway.py", "install-desk.py"):
+        for name in ("desk_gateway.py", "install-desk.py", "desk_tls.py"):
             (desk.APP / name).write_bytes(b"# original")
             (desk.HERE / name).write_bytes(b"# replacement")
         (desk.APP / "ice6_bridge.py").write_bytes(b"# bridge")
@@ -78,7 +78,7 @@ class DeskInstallTests(unittest.TestCase):
             self.enterContext(patch.object(socket, "socket"))
 
     def assert_sources(self, expected):
-        for name in ("desk_gateway.py", "install-desk.py"):
+        for name in ("desk_gateway.py", "install-desk.py", "desk_tls.py"):
             self.assertEqual((desk.APP / name).read_bytes(), expected)
         self.assertEqual((desk.APP / "ice6_bridge.py").read_bytes(), b"# bridge")
         self.assertEqual((desk.CONFIG / "master.hex").read_bytes(), b"master")
@@ -87,6 +87,17 @@ class DeskInstallTests(unittest.TestCase):
         self.assertFalse(list(desk.APP.glob(".upgrade-*")))
         for command in self.run_cmd.call_args_list:
             self.assertTrue(set(command.args).isdisjoint(desk.EXISTING))
+
+    def test_gateway_upgrade_installs_new_relay_module_and_rolls_back_on_failure(self):
+        self.installed()
+        module = desk.APP / "desk_tls.py"
+        module.unlink()
+        self.verified.side_effect = [ValueError("fixture"), None, None]
+        with self.assertRaises(ValueError):
+            desk.upgrade("baseline")
+        self.assertFalse(module.exists())
+        desk.upgrade("baseline")
+        self.assert_sources(b"# replacement")
 
     def test_active_upgrade_only_restarts_for_changed_gateway(self):
         self.installed()

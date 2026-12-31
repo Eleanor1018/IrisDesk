@@ -1,6 +1,7 @@
 #ifndef IRIS_DESK_CAPTURE_H
 #define IRIS_DESK_CAPTURE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -13,14 +14,14 @@
  *   - Frame callbacks execute on an internal capture thread strictly during
  *     the handle lifetime; iris_capture_stop synchronously stops and drains
  *     in-flight callbacks before returning.
- *   - Each callback delivers a tightly packed, contiguous, module-owned NV12
+ *   - The packed callbacks deliver a tightly packed, contiguous, module-owned NV12
  *     buffer in BT.601 video range (Y plane: width * height bytes, immediately
  *     followed by interleaved UV plane: width * (height / 2) bytes), valid for
  *     the duration of the callback.
  *   - Output dimensions are the physical even-rounded size of the selected monitor.
- *   - No audio is captured. No silent recovery is attempted across display
- *     changes, permission loss, or secure desktop transitions; status becomes
- *     -1 so the host can tear down and restart cleanly.
+ *   - No audio is captured. Layout changes stop frame delivery. The host
+ *     may reopen only the same identified direct output. Permission loss,
+ *     secure desktop transitions and portal failures are terminal.
  *
  * Required link flags:
  *   macOS (ObjC++17, -fobjc-arc, macOS 14.0+):
@@ -55,7 +56,9 @@ typedef struct IrisDisplay {
     int primary;
 } IrisDisplay;
 
-/* Returns the number written, or zero on failure or portal-only desktops. */
+/* Returns the number written, zero while no outputs are available, or -1
+ * if the desktop/session is unauthorized. A failed explicit open may also
+ * set selected->primary to -1 to report an explicit authorization refusal. */
 IRIS_CAPTURE_API int iris_capture_displays(IrisDisplay* output, int capacity);
 
 /* Zero selects the default display. A missing explicit ID always fails.
@@ -65,14 +68,39 @@ IRIS_CAPTURE_API void* iris_capture_start_on(
     void (*frame)(void* user, const unsigned char* nv12, int width, int height),
     void* user, uint64_t display, IrisDisplay* selected);
 
+#if defined(__APPLE__) || defined(_WIN32)
+/* Borrowed descriptor, not a pixel address. Retain during the callback to
+ * obtain an independent, immutable handle for use after capture stops.
+ * iris_frame_release must be called exactly once per successful retain. */
+typedef void (*IrisNativeSample)(void* user, const void* descriptor, int width, int height);
+IRIS_CAPTURE_API void* iris_capture_start_native_on(
+    int fps, IrisNativeSample frame, void* user, uint64_t display, IrisDisplay* selected);
+void* iris_frame_retain(const void* descriptor, int width, int height);
+void iris_frame_release(void* handle);
+/* Optional snapshot of one retained frame. On success all size bytes were
+ * written as packed NV12. Callers must discard the destination on error. */
+int iris_frame_copy_nv12(const void* handle, unsigned char* dst, size_t size,
+                         int width, int height);
+#endif
+
 IRIS_CAPTURE_API void* iris_capture_start(
     int fps,
     void (*frame)(void* user, const unsigned char* nv12, int width, int height),
     void* user);
 
+/* Local, cumulative CPU-side handling through callback return. Serialized
+ * with stop. Excludes pacing and waits for the next capture notification. */
+typedef struct IrisStageTiming {
+    uint64_t samples, total_us, max_us;
+} IrisStageTiming;
+IRIS_CAPTURE_API void iris_capture_timing(void* handle, IrisStageTiming* result);
+
 IRIS_CAPTURE_API void iris_capture_stop(void* handle);
 
-IRIS_CAPTURE_API int iris_capture_status(void* handle); // 0 healthy/starting, -1 error or lost permission/secure desktop.
+/* A positive status is a hint to re-enumerate, never permission to capture a
+ * new default screen. Zero means healthy/starting. All errors return -1. */
+enum { IRIS_CAPTURE_LAYOUT_CHANGED = 1 };
+IRIS_CAPTURE_API int iris_capture_status(void* handle);
 
 #if defined(__linux__) && !defined(__ANDROID__)
 /* Legacy probe: nonzero means this desktop requires the Wayland portal.

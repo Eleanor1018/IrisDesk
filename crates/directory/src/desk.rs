@@ -1,6 +1,6 @@
 //! Temporary assistance via a device number and a single-use, locally generated PIN.
 //! Each authenticated socket owns its requests, reply channels and publications.
-use super::{retry_delay, write, Socket, LIMIT};
+use super::{read, retry_delay, socket, write, Socket};
 use futures_util::{stream::FuturesUnordered, SinkExt, StreamExt};
 use iris_protocol::{valid_peer_id, DeviceKey, Wire};
 use serde::{Deserialize, Serialize};
@@ -16,10 +16,7 @@ use tokio::{
     sync::{mpsc, oneshot, Notify},
     time::{sleep_until, timeout, Instant, MissedTickBehavior},
 };
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
-};
+use tokio_tungstenite::tungstenite::Message;
 
 const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const LIFETIME: Duration = Duration::from_secs(300);
@@ -333,9 +330,6 @@ impl Drop for Call {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Event {
-    Challenge {
-        nonce: String,
-    },
     Ready {
         number: String,
         token: String,
@@ -395,28 +389,9 @@ struct Worker {
     incoming: Box<dyn Fn(Incoming) + Send>,
 }
 
-async fn read(socket: &mut Socket) -> Option<Event> {
-    loop {
-        match socket.next().await?.ok()? {
-            Message::Text(t) => return serde_json::from_str(&t).ok(),
-            Message::Ping(_) | Message::Pong(_) => continue,
-            _ => return None,
-        }
-    }
-}
-
 impl Worker {
     async fn login(&self, base: &str) -> Option<(Socket, String)> {
-        let config = WebSocketConfig::default()
-            .max_frame_size(Some(LIMIT))
-            .max_message_size(Some(LIMIT));
-        let (mut socket, _) =
-            connect_async_with_config(format!("{base}/desk-v1"), Some(config), true)
-                .await
-                .ok()?;
-        let Event::Challenge { nonce } = read(&mut socket).await? else {
-            return None;
-        };
+        let (mut socket, nonce) = socket::connect(&format!("{base}/desk-v1")).await?;
         let signature = self.key.desk_signature(&nonce)?;
         write(
             &mut socket,

@@ -174,6 +174,15 @@ impl Input {
     pub fn scroll(&mut self, x: i32, y: i32) -> Result<(), String> {
         self.record(Action::Wheel(x, y))
     }
+    pub fn shortcut(&mut self, keys: &[u16]) -> Result<(), String> {
+        for &key in keys {
+            self.key(key, true)?;
+        }
+        for &key in keys.iter().rev() {
+            self.key(key, false)?;
+        }
+        Ok(())
+    }
     pub fn pause(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -192,6 +201,10 @@ impl SimulatedBroadcast {
     pub fn send(&self) -> Result<(), ()> {
         Ok(())
     }
+}
+
+pub mod desktop {
+    pub fn revoke_control(_: &super::AppHandle) {}
 }
 
 pub mod native {
@@ -239,7 +252,7 @@ pub mod native {
     }
     use super::*;
     use crossbeam_channel::{bounded, Receiver, Sender};
-    pub use iris_link::native::Frame;
+    pub use iris_link::native::{CapturedFrame, Frame};
     use std::{cell::Cell, time::Instant};
 
     pub struct Display {
@@ -250,10 +263,16 @@ pub mod native {
     }
     pub static HOLD_SECOND_CAPTURE: AtomicBool = AtomicBool::new(false);
     pub static SECOND: AtomicBool = AtomicBool::new(false);
+    pub static THIRD_ATTACHED: AtomicBool = AtomicBool::new(false);
+    pub static MODE_CHANGED: AtomicBool = AtomicBool::new(false);
+    pub static REOPEN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+    pub static REBOUND: AtomicBool = AtomicBool::new(false);
+    pub static RESIZED: AtomicBool = AtomicBool::new(false);
     pub struct Capture(Instant, Cell<Option<u64>>, u64);
     impl Capture {
         pub fn displays() -> Vec<Display> {
-            vec![
+            let resized = MODE_CHANGED.load(SeqCst);
+            let mut list = vec![
                 Display {
                     id: 1,
                     width: 960,
@@ -261,17 +280,61 @@ pub mod native {
                     primary: true,
                 },
                 Display {
-                    id: 2,
+                    id: if resized { 22 } else { 2 },
+                    width: if resized { 960 } else { 640 },
+                    height: if resized { 640 } else { 480 },
+                    primary: false,
+                },
+            ];
+            if THIRD_ATTACHED.load(SeqCst) {
+                list.push(Display {
+                    id: 3,
                     width: 640,
                     height: 480,
                     primary: false,
-                },
-            ]
+                });
+            }
+            list
         }
         pub fn display_id(&self) -> u64 {
-            self.2
+            if self.2 == 21 {
+                22
+            } else {
+                self.2
+            }
+        }
+        pub fn layout_changed(&self) -> Result<bool, String> {
+            if self.2 == 21 {
+                // The mode was valid at open, then disappeared before a frame.
+                return Ok(self.1.replace(Some(0)).is_some());
+            }
+            Ok(self.2 == 2 && MODE_CHANGED.load(SeqCst))
+        }
+        pub fn output_id(&self) -> u64 {
+            if self.2 == 22 {
+                2
+            } else {
+                self.2
+            }
+        }
+        pub fn reopen(_: bool, output: u64) -> Result<Option<Self>, String> {
+            assert_eq!(output, 2, "must not reopen the primary");
+            assert!(MODE_CHANGED.load(SeqCst));
+            assert_eq!(CAPTURES.load(SeqCst), 0, "old capture must be released");
+            let mode = match REOPEN_ATTEMPTS.fetch_add(1, SeqCst) {
+                0 => return Ok(None), // transient missing output
+                1 => 20,              // capture opened but not yet present in the list
+                2 => 21,              // mode changed again before the first frame
+                3 => 22,
+                _ => panic!("stable output reopened unnecessarily"),
+            };
+            assert_eq!(CAPTURES.fetch_add(1, SeqCst), 0);
+            Ok(Some(Self(Instant::now(), Cell::new(None), mode)))
         }
         pub fn configure_input(&self, _: &mut Input) -> Result<(), String> {
+            if self.2 == 22 {
+                REBOUND.store(true, SeqCst);
+            }
             Ok(())
         }
         pub fn start_on(_: bool, portal: Option<bool>, id: u64) -> Result<Self, String> {
@@ -310,12 +373,15 @@ pub mod native {
         pub fn check(&self) -> Result<(), String> {
             Ok(())
         }
-        pub fn take(&self) -> Option<Frame> {
-            if self.2 == 2 && HOLD_SECOND_CAPTURE.load(SeqCst) {
+        pub fn timing(&self) -> iris_link::model::StageTiming {
+            Default::default()
+        }
+        pub fn take(&self) -> Option<CapturedFrame> {
+            if self.2 != 1 && HOLD_SECOND_CAPTURE.load(SeqCst) {
                 return None;
             }
             if crate::detail::ENABLED.load(SeqCst) && STARTS.load(SeqCst) == 1 {
-                return crate::detail::capture(&self.1);
+                return crate::detail::capture(&self.1).map(Into::into);
             }
             let measuring = latency::ENABLED.load(SeqCst);
             let tick = if measuring {
@@ -326,7 +392,12 @@ pub mod native {
             if self.1.replace(Some(tick)) == Some(tick) {
                 return None;
             }
-            let (w, h) = if self.2 == 1 { (960, 540) } else { (640, 480) };
+            let (w, h) = match self.2 {
+                1 => (960, 540),
+                2 => (640, 480),
+                22 => (960, 640),
+                _ => panic!("unexpected display capture"),
+            };
             let mut pixels = vec![128u8; w * h * 3 / 2];
             pixels[..w * h].fill(218);
             let x = (tick as usize * 9) % (w - 192);
@@ -336,11 +407,14 @@ pub mod native {
             if measuring {
                 latency::paint(&mut pixels[..w * h], w, h);
             }
-            Some(Frame {
-                width: w as i32,
-                height: h as i32,
-                bytes: pixels.into(),
-            })
+            Some(
+                Frame {
+                    width: w as i32,
+                    height: h as i32,
+                    bytes: pixels.into(),
+                }
+                .into(),
+            )
         }
     }
     impl Drop for Capture {
@@ -374,6 +448,9 @@ pub mod native {
                 shown: Cell::new(false),
             }
         }
+        pub fn timing(&self) -> iris_link::model::StageTiming {
+            Default::default()
+        }
         pub fn rearm(&self) {
             self.shown.set(false);
         }
@@ -391,6 +468,9 @@ pub mod native {
             }
             if frame.width * 3 == frame.height * 4 {
                 SECOND.store(true, SeqCst);
+            }
+            if frame.width * 2 == frame.height * 3 {
+                RESIZED.store(true, SeqCst);
             }
             if !self.shown.replace(true) {
                 if PRESENTED.load(SeqCst) == 1 && STARTS.load(SeqCst) == 1 {

@@ -10,6 +10,10 @@ EXPORTS
     iris_minimums
     iris_reset_video
     iris_frame
+    iris_frame_retain
+    iris_frame_release
+    iris_frame_copy_nv12
+    iris_native_frame
     iris_send
     iris_audio_init
     iris_audio_sender

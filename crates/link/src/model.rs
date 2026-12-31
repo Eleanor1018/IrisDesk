@@ -1,3 +1,4 @@
+pub use crate::stats::LinkStats;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -139,11 +140,55 @@ impl ConnectionTiming {
     }
 }
 
+/// Cumulative local measurements. A zero sample count means unavailable.
+/// Consumers can difference two snapshots without assuming a reporting rate.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StageTiming {
+    pub samples: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl StageTiming {
+    pub fn record(&mut self, duration: std::time::Duration) {
+        let us = duration.as_micros().min(u64::MAX as u128) as u64;
+        self.samples = self.samples.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+}
+
+/// Mirrors the fixed-size MiniRtcVideoTiming prefix in native/rtc.cpp.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodecTiming {
+    pub prepare: StageTiming,
+    pub encode: StageTiming,
+    pub decode: StageTiming,
+    pub pixel_buffer_frames: u64,
+    pub scaled_pixel_buffer_frames: u64,
+    pub materialized_frames: u64,
+}
+
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTiming {
+    pub capture: StageTiming,
+    #[serde(flatten)]
+    pub codec: CodecTiming,
+    pub present: StageTiming,
+}
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     #[serde(flatten)]
     pub timing: ConnectionTiming,
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), serde(skip))]
+    pub video_timing: VideoTiming,
     pub directory: String,
     pub default_server: String,
     pub desk_available: bool,
@@ -161,6 +206,9 @@ pub struct Status {
     pub clipboard_warning: String,
     pub reconnecting: bool,
     pub view_only: bool,
+    /// Applies only to the pending approval. It never restricts clipboard.
+    #[serde(skip)]
+    pub control_locked: bool,
     pub tools_focus: u32,
     pub tools_available: bool,
     pub approval_id: String,
@@ -180,6 +228,7 @@ pub struct Status {
     pub path_detail: &'static str,
     pub fps: u32,
     pub rtt: i32,
+    pub link_stats: LinkStats,
     pub width: i32,
     pub height: i32,
     pub hardware: String,
@@ -195,6 +244,17 @@ fn seconds_left(expires: Instant, now: Instant) -> u64 {
 }
 
 impl Status {
+    /// The existing approval UI hides both switches for view-only sessions.
+    /// Project a control restriction onto the snapshot only if neither
+    /// permission is available. Keep the underlying policy independent.
+    pub fn snapshot(&self) -> Self {
+        let mut snapshot = self.clone();
+        if self.phase == Phase::Approval && self.control_locked && !self.clipboard_requested {
+            snapshot.view_only = true;
+        }
+        snapshot
+    }
+
     pub(crate) fn wait_for_invite(&mut self, invite: String, expires: Instant) {
         self.set(Phase::Waiting, "等待对方使用共享码");
         self.invite = invite;
@@ -249,16 +309,29 @@ impl Status {
                 .approval_expires
                 .is_none_or(|until| Instant::now() < until)
             && !(self.view_only && (control || clipboard))
+            && !(self.control_locked && control)
             && (!clipboard || self.clipboard_requested)
     }
 
     pub fn set(&mut self, phase: Phase, message: &str) {
+        // Approval and capture startup can both use Connecting on a live
+        // transport. Only an actual restart invalidates its measurements.
+        if matches!(phase, Phase::Idle | Phase::Error | Phase::Starting) {
+            self.reset_media();
+            self.link_stats = LinkStats::default();
+        } else if phase == Phase::Connecting
+            && (self.phase == Phase::Streaming || self.route.is_empty())
+        {
+            self.reset_media();
+        }
+        self.control_locked = false;
         if phase != Phase::Approval {
             self.check_code.clear();
         }
         if phase != Phase::Streaming {
             self.control_granted = false;
             self.clipboard_granted = false;
+            self.tools_available = false;
             self.clipboard_warning.clear();
         }
         if phase != Phase::Waiting {
@@ -335,6 +408,33 @@ mod tests {
         assert!(status.phase == Phase::Connecting);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn video_stage_snapshots_keep_local_counts_and_units() {
+        let mut state = Status::default();
+        let timing = &mut state.video_timing;
+        for us in [0, 12, 7] {
+            timing.capture.record(std::time::Duration::from_micros(us));
+        }
+        timing
+            .codec
+            .encode
+            .record(std::time::Duration::from_millis(4));
+        timing.codec.pixel_buffer_frames = 1;
+        let snapshot = serde_json::to_value(state).unwrap();
+        let video = &snapshot["videoTiming"];
+        assert_eq!(
+            video["capture"],
+            serde_json::json!({"samples":3,"totalUs":19,"maxUs":12})
+        );
+        assert_eq!(video["encode"]["totalUs"], 4000);
+        assert_eq!(video["pixelBufferFrames"], 1);
+        for stage in ["prepare", "decode", "present"] {
+            assert_eq!(video[stage]["samples"], 0);
+        }
+        assert_eq!(snapshot["connectMs"], 0);
+    }
+
     #[test]
     fn connection_times_cover_all_attempts_and_end_at_presentation() {
         let mut timing = ConnectionTiming::default();
@@ -349,6 +449,45 @@ mod tests {
         timing.start(t(1500));
         timing.presented(t(1700));
         assert_eq!((timing.connect_ms, timing.recovery_ms), (400, 600));
+    }
+
+    #[test]
+    fn reconnect_clears_live_tool_and_permission_status() {
+        let mut status = Status {
+            phase: Phase::Streaming,
+            tools_available: true,
+            control_granted: true,
+            clipboard_granted: true,
+            clipboard_warning: "previous".into(),
+            ..Default::default()
+        };
+        status.set(Phase::Connecting, "");
+        assert!(!status.tools_available && !status.control_granted && !status.clipboard_granted);
+        assert!(status.clipboard_warning.is_empty());
+    }
+
+    #[test]
+    fn control_denial_is_scoped_to_one_approval_and_keeps_clipboard_independent() {
+        let mut status = Status::default();
+        status.request(true, 123).unwrap();
+        status.control_locked = true;
+        let id = &status.approval_id;
+        assert!(status.permit(id, false, true));
+        assert!(!status.permit(id, true, false));
+        assert!(!status.permit(id, true, true));
+        let ui = status.snapshot();
+        assert!(!ui.view_only && ui.clipboard_requested);
+
+        status.request(false, 456).unwrap();
+        assert!(!status.control_locked);
+        status.control_locked = true;
+        assert!(status.snapshot().view_only);
+        assert!(!status.view_only);
+        assert!(status.permit(&status.approval_id, false, false));
+        status.set(Phase::Connecting, "");
+        assert!(!status.control_locked && !status.snapshot().view_only);
+        status.request(true, 789).unwrap();
+        assert!(status.permit(&status.approval_id, true, true));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod desk;
+mod socket;
 
 use futures_util::{SinkExt, StreamExt};
 use iris_protocol::{valid_peer_id, DeviceKey, EndReason};
@@ -17,11 +18,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch, Notify},
     time::{sleep, timeout, Instant},
 };
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type Contacts = BTreeSet<String>;
@@ -243,7 +240,6 @@ impl Directory {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Event {
-    Challenge { nonce: String },
     Ready { online: Contacts },
     Online { online: Contacts },
     Message { from: String, body: String },
@@ -271,7 +267,7 @@ async fn write(socket: &mut Socket, json: serde_json::Value) -> Option<()> {
     .ok()?
     .ok()
 }
-async fn read(socket: &mut Socket) -> Option<Event> {
+async fn read<T: serde::de::DeserializeOwned>(socket: &mut Socket) -> Option<T> {
     loop {
         match socket.next().await?.ok()? {
             Message::Text(t) => return serde_json::from_str(&t).ok(),
@@ -289,15 +285,7 @@ impl Client {
         state.online = online;
     }
     async fn login(&mut self, url: &str) -> Option<Socket> {
-        let config = WebSocketConfig::default()
-            .max_frame_size(Some(LIMIT))
-            .max_message_size(Some(LIMIT));
-        let (mut socket, _) = connect_async_with_config(url, Some(config), true)
-            .await
-            .ok()?;
-        let Event::Challenge { nonce } = read(&mut socket).await? else {
-            return None;
-        };
+        let (mut socket, nonce) = socket::connect(url).await?;
         let signature = self.key.directory_signature(&nonce)?;
         let peers = self.contacts.borrow_and_update().clone();
         write(

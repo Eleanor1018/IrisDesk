@@ -104,6 +104,7 @@ jobs:
           nm -D --defined-only --format=just-symbols native/out/libiris_native.so > "$RUNNER_TEMP/iris-exports"
           grep -Fx iris_create "$RUNNER_TEMP/iris-exports"
           grep -Fx iris_capture_start_wayland "$RUNNER_TEMP/iris-exports"
+          grep -Fx iris_capture_timing "$RUNNER_TEMP/iris-exports"
           grep -Fx iris_capture_input "$RUNNER_TEMP/iris-exports"
           if grep -v '^iris_' "$RUNNER_TEMP/iris-exports"; then exit 1; fi
       - name: Check TURN startup resolution and keyframe budgets
@@ -112,9 +113,15 @@ jobs:
           c++ -std=c++17 -I.native/minirtc/src -I.native/minirtc/src/qos \
             native/test_relay_startup.cc -o "$RUNNER_TEMP/test-relay-startup"
           "$RUNNER_TEMP/test-relay-startup"
+          c++ -std=c++17 -I.native/minirtc/src/api native/test_text_path.cc -o "$RUNNER_TEMP/test-text-path"
+          "$RUNNER_TEMP/test-text-path"
       - name: Check direct and TURN desktop bandwidth probes
         if: runner.os == 'macOS'
         run: |
+          nm -gU native/out/libiris_native.dylib | awk '{print $NF}' > "$RUNNER_TEMP/iris-exports"
+          for symbol in iris_capture_start_native_on iris_capture_timing iris_frame_retain iris_frame_release iris_frame_copy_nv12; do
+            grep -Fx "_$symbol" "$RUNNER_TEMP/iris-exports"
+          done
           M=.native/minirtc
           for test in direct_probe relay_probe smooth_latency; do
             c++ -std=c++17 -Wall -Wextra -Werror -isystem "$M/src" -isystem "$M/src/common" -isystem "$M/src/qos" \
