@@ -1,3 +1,4 @@
+pub use crate::stats::LinkStats;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -180,6 +181,7 @@ pub struct Status {
     pub path_detail: &'static str,
     pub fps: u32,
     pub rtt: i32,
+    pub link_stats: LinkStats,
     pub width: i32,
     pub height: i32,
     pub hardware: String,
@@ -253,6 +255,16 @@ impl Status {
     }
 
     pub fn set(&mut self, phase: Phase, message: &str) {
+        // Approval and capture startup can both use Connecting on a live
+        // transport. Only an actual restart invalidates its measurements.
+        if matches!(phase, Phase::Idle | Phase::Error | Phase::Starting) {
+            self.reset_media();
+            self.link_stats = LinkStats::default();
+        } else if phase == Phase::Connecting
+            && (self.phase == Phase::Streaming || self.route.is_empty())
+        {
+            self.reset_media();
+        }
         if phase != Phase::Approval {
             self.check_code.clear();
         }

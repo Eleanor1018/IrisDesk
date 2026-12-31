@@ -4,6 +4,7 @@ use crate::{
     model::{Options, Phase, Shared},
     native::{Event, Peer},
     protocol::{Lane, Message, Wire},
+    stats::RttWindow,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -192,6 +193,7 @@ pub struct Transport {
     ice: Ice,
     connected: bool,
     secure: bool,
+    latency: RttWindow,
     interrupted: bool,
     private_invite: Option<String>,
     paired_host: bool,
@@ -214,6 +216,7 @@ impl Transport {
         identity: Option<iris_protocol::DeviceKey>,
         login: Option<ViewerLogin>,
     ) -> Result<Self, String> {
+        status.lock().unwrap().reset_media();
         let host = o.host();
         if o.identity != identity.is_some() {
             return Err("无法使用本机设备身份".into());
@@ -288,6 +291,7 @@ impl Transport {
             ice: Ice::Waiting,
             connected: false,
             secure: false,
+            latency: RttWindow::default(),
             interrupted: false,
             private_invite: None,
             paired_host: host && !o.expected_peer.is_empty(),
@@ -454,6 +458,12 @@ impl Transport {
         Ok(())
     }
     pub fn poll(&mut self) -> Result<Vec<Message>, String> {
+        self.poll_events().inspect_err(|_| {
+            self.status.lock().unwrap().reset_media();
+        })
+    }
+
+    fn poll_events(&mut self) -> Result<Vec<Message>, String> {
         if !self.peer.healthy() {
             return Err("原生事件队列溢出，已断开".into());
         }
@@ -542,24 +552,25 @@ impl Transport {
                     path_detail,
                     rtt,
                     backend,
-                } if remote == self.remote => {
+                } if self.connected && remote == self.remote => {
                     if self.require_relay && !relay {
                         return Err("当前连接未使用指定的 TURN 中继".into());
                     }
                     if self.secure && !secure {
                         return Err("加密状态异常，已断开".into());
                     }
-                    if secure && !self.secure {
+                    if !secure {
+                        continue;
+                    }
+                    let mut s = self.status.lock().unwrap();
+                    if !self.secure {
                         if file_stream {
                             self.wire.enable_file_stream();
                         }
                         self.secure = true;
-                        self.status.lock().unwrap().message = "加密通道已建立，等待对方确认".into();
+                        s.message = "加密通道已建立，等待对方确认".into();
                     }
-                    let mut s = self.status.lock().unwrap();
-                    s.route = if relay { "TURN" } else { "P2P" }.into();
-                    s.path_detail = path_detail;
-                    s.rtt = rtt;
+                    self.latency.observe(&mut s, relay, path_detail, rtt);
                     if !backend.is_empty() {
                         s.hardware = backend
                     }
@@ -609,6 +620,19 @@ mod tests {
     use crate::model::{Quality, Role};
     use crate::native::Frame;
     use std::{sync::Arc, thread};
+
+    #[test]
+    fn failed_negotiation_cannot_display_the_previous_media_path() {
+        let status = Shared::default();
+        RttWindow::default().observe(&mut status.lock().unwrap(), false, "IPv6", 12);
+        let mut o = options(true, String::new(), "", false);
+        o.identity = true;
+        assert!(Transport::new(&o, status.clone(), &AtomicBool::new(false), None).is_err());
+        let snapshot = status.lock().unwrap();
+        assert!(snapshot.route.is_empty() && snapshot.path_detail.is_empty());
+        assert_eq!(snapshot.link_stats.samples, 0);
+        assert_eq!(snapshot.rtt, -1);
+    }
 
     #[test]
     fn unused_code_expiry_is_not_a_network_timeout() {
