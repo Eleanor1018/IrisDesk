@@ -26,6 +26,7 @@ import {
   findSavedPeerById,
   formatBackendError,
   isValidPeerId,
+  normalizeLinkStats,
   normalizePathDetail,
   sanitizeSensitiveText,
 } from '../api/backend';
@@ -56,6 +57,8 @@ const SHORTCUTS: readonly [key: string, action: string][] = [
   ['T', '会话工具'],
   ['D', '断开连接（按两次）'],
 ];
+
+const MIN_LINK_STATS_SAMPLES = 5;
 
 /** Names assigned by the app until someone picks a recognizable one. */
 function isPlaceholderName(name: string, peerId: string): boolean {
@@ -166,6 +169,12 @@ export function SessionPanel({
   const routeInfo = formatRouteInfo(status.route, status.pathDetail ?? '');
   const hardwareLabel = status.hardware.trim();
   const rttText = formatRttMs(status.rtt, routeInfo.kind !== 'none');
+  const linkStats = normalizeLinkStats(status.linkStats);
+  const hasLinkLatency = linkStats.samples >= MIN_LINK_STATS_SAMPLES;
+  const medianRttText = hasLinkLatency ? formatLatencyMs(linkStats.medianMs) : '';
+  const p95RttText = hasLinkLatency ? formatLatencyMs(linkStats.p95Ms) : '';
+  const pathChangesText = linkStats.pathChanges > 0 ? `${linkStats.pathChanges} 次` : '';
+  const hasPathChanges = pathChangesText.length > 0;
   const fpsText =
     Number.isFinite(status.fps) && status.fps > 0 ? `${Math.round(status.fps)} fps` : '';
   const resolutionText =
@@ -190,6 +199,8 @@ export function SessionPanel({
     Boolean(rttText) ||
     Boolean(fpsText) ||
     Boolean(resolutionText) ||
+    hasLinkLatency ||
+    hasPathChanges ||
     Boolean(connectTiming) ||
     Boolean(recoveryTiming);
   const showDiagBlock = !isReconnecting && (isStreaming || hasDiagnostics);
@@ -553,6 +564,33 @@ export function SessionPanel({
                   {resolutionText || '—'}
                 </dd>
               </div>
+              {hasLinkLatency ? (
+                <>
+                  <div
+                    className={`diag-cell diag-cell-meta${hasPathChanges ? '' : ' diag-span-2'}`}
+                    title="当前路径近期有效往返延迟（RTT）中位数"
+                  >
+                    <dt>RTT 典型延迟</dt>
+                    <dd className="diag-nowrap">{medianRttText}</dd>
+                  </div>
+                  <div
+                    className={`diag-cell diag-cell-meta${hasPathChanges ? '' : ' diag-span-2'}`}
+                    title="当前路径近期有效往返延迟（RTT）P95"
+                  >
+                    <dt>RTT P95</dt>
+                    <dd className="diag-nowrap">{p95RttText}</dd>
+                  </div>
+                </>
+              ) : null}
+              {hasPathChanges ? (
+                <div
+                  className={`diag-cell diag-cell-meta ${hasLinkLatency ? 'diag-span-2' : 'diag-span'}`}
+                  title="当前会话内实际媒体路径切换次数"
+                >
+                  <dt>路径切换</dt>
+                  <dd className="diag-nowrap">{pathChangesText}</dd>
+                </div>
+              ) : null}
               {connectTiming ? (
                 <div className="diag-cell diag-cell-meta">
                   <dt>连接耗时</dt>
@@ -649,10 +687,15 @@ function formatRouteInfo(
   return { label, kind };
 }
 
+function formatLatencyMs(ms: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+  if (ms < 1) return '<1 ms';
+  return `${Math.round(ms)} ms`;
+}
+
 function formatRttMs(rtt: number, hasRoute: boolean): string {
-  if (!hasRoute || typeof rtt !== 'number' || !Number.isFinite(rtt) || rtt < 0) return '';
-  if (rtt < 1) return '<1 ms';
-  return `${Math.round(rtt)} ms`;
+  if (!hasRoute) return '';
+  return formatLatencyMs(rtt);
 }
 
 function formatTimingMs(ms: number): string {
