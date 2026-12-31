@@ -35,6 +35,7 @@ if is_plat("macosx") then
         add_deps("minirtc")
         add_defines("IRIS_DESKTOP")
         add_includedirs("src/api", "src/frame", "src/shared")
+        add_frameworks("CoreFoundation", "CoreVideo", "VideoToolbox")
         add_files("../../native/test_capture_frame.cc", "../../native/rtc.cpp")
     target_end()
 end

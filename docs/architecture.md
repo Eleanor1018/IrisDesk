@@ -74,7 +74,7 @@ flowchart TD
 
 共享端在采集回调内保留最新一帧。发送队列和静止刷新分别持有引用，替换、超时或撤销时释放。重发时使用新的发送时间戳。Rust 只在会话线程决定是否发送，指针不会进入 IPC。
 
-- macOS 使用 MiniRTC 的 `DescribePixelBuffer` 传递 ScreenCaptureKit 的 NV12 IOSurface。布局和颜色符合要求时，VideoToolbox 可直接编码，按需通过 `VTPixelTransferSession` 缩放。软件编码或原生缩放失败时，MiniRTC 才按行读取 NV12。非 IOSurface、全范围或 BT.709 缓冲先转换为 BT.601 视频范围。尺寸或平面无效时停止共享。
+- macOS 使用 MiniRTC 的 `DescribePixelBuffer` 传递 ScreenCaptureKit 的 NV12 IOSurface。布局和颜色符合要求时，VideoToolbox 可直接编码，按需通过 `VTPixelTransferSession` 缩放。软件编码或原生缩放失败时，MiniRTC 才按行读取 NV12。非 IOSurface、全范围或 BT.709 缓冲先转换为 BT.601 视频范围。应用在深度为 5 的采集队列中最多同时保留 3 个不同的原生样本，重复发送共用名额。达到上限后只复制当前输入，下一帧再尝试直传。尺寸或平面无效时停止共享。
 - Windows 仍经 DXGI 暂存纹理读回 BGRA、旋转和合成指针。libyuv 直接写入 MiniRTC 的 NV12 池，Rust 保留引用。编码器不接受该描述符或需要 CPU 缩放时，仍会复制像素。Linux 采集和各平台的解码、SDL 纹理上传保留原有 CPU 缓冲。
 - 桌面本地状态的 `videoTiming` 按阶段报告累计 `samples`、`totalUs` 和 `maxUs`。用相邻两次快照的总微秒增量除以样本增量得到区间平均值。没有新增样本时跳过。重连重新计数，切换采集器后 `capture` 单独重新计数。
 

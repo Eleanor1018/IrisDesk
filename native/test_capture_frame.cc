@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <future>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -36,6 +37,8 @@ CVPixelBufferRef surface(bool shared) {
   CHECK(CVPixelBufferCreate(nullptr, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                             attrs, &pb) == kCVReturnSuccess);
   CFRelease(attrs);
+  CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                        kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVAttachmentMode_ShouldPropagate);
   CHECK(CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess);
   for (size_t i = 0; i < 2; ++i) {
     auto *data = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, i));
@@ -50,6 +53,7 @@ CVPixelBufferRef surface(bool shared) {
 }
 
 void packed_callback() {
+  iris::capture::PixelBuffers buffers;
   auto pb = surface(true);
   int count = 0;
   iris::capture::Output out{[](void *user, const unsigned char *nv12, int x, int y) {
@@ -60,7 +64,7 @@ void packed_callback() {
   CHECK(timing.snapshot().samples == 0);
   for (int i = 0; i < 2; ++i) {
     const auto start = std::chrono::steady_clock::now();
-    CHECK(iris::capture::deliver(out, pb, w, h));
+    CHECK(buffers.deliver(out, pb, w, h));
     timing.record(start);
   }
   auto stats = timing.snapshot();
@@ -68,16 +72,58 @@ void packed_callback() {
   CVPixelBufferRelease(pb);
 }
 
+void surface_pressure() {
+  using Buffers = iris::capture::PixelBuffers;
+  std::vector<NativeVideoFrameRef> held;
+  {
+    Buffers buffers;
+    iris::capture::Output output{nullptr, [](void *user, const void *sample, int, int) {
+      static_cast<std::vector<NativeVideoFrameRef> *>(user)->emplace_back(
+          static_cast<const MiniRtcNativeVideoFrame *>(sample));
+    }, &held};
+    const auto submit = [&](bool bt709 = false) {
+      auto pb = surface(true);
+      if (bt709)
+        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey,
+                              kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                              kCVAttachmentMode_ShouldPropagate);
+      CHECK(buffers.deliver(output, pb, w, h));
+      CVPixelBufferRelease(pb);
+      return held.back().Get()->type;
+    };
+    CHECK(submit(true) == MiniRtcNativeVideoFrameCpuNv12);
+    for (unsigned i = 0; i < Buffers::max_held; ++i)
+      CHECK(submit() == MiniRtcNativeVideoFrameCVPixelBuffer);
+    // The two-buffer idle cache must not cap the number of live frames.
+    for (int i = 0; i < 6; ++i)
+      CHECK(submit() == MiniRtcNativeVideoFrameCpuNv12);
+    auto repeat = held[1];
+    held[1].Reset();
+    CHECK(submit() == MiniRtcNativeVideoFrameCpuNv12);
+    std::thread([ref = std::move(repeat)]() mutable { ref.Reset(); }).join();
+    CHECK(submit() == MiniRtcNativeVideoFrameCVPixelBuffer);
+  }
+  // Both the surface budget and the CPU pool can outlive their capture.
+  std::thread([frames = std::move(held)] {
+    for (const auto &frame : frames) {
+      if (!frame) continue;
+      RawFrame queued(*frame.Get());
+      CHECK(queued.MaterializeNativeFrame() && queued.Buffer()[w * h - 1] == 72);
+    }
+  }).join();
+}
+
 RawFrame captured(bool shared) {
+  iris::capture::PixelBuffers buffers;
   auto pb = surface(shared);
   void *held = nullptr;
   iris::capture::Output output{nullptr, [](void *user, const void *sample, int x, int y) {
     CHECK(!iris_frame_retain(sample, x + 2, y));
     *static_cast<void **>(user) = iris_frame_retain(sample, x, y);
   }, &held};
-  CHECK(!iris::capture::deliver(output, pb, w, h - 2));
+  CHECK(!buffers.deliver(output, pb, w, h - 2));
   CHECK(!held);
-  CHECK(iris::capture::deliver(output, pb, w, h));
+  CHECK(buffers.deliver(output, pb, w, h));
   CHECK(held);
   CVPixelBufferRelease(pb);
   const auto *frame = static_cast<NativeVideoFrameRef *>(held)->Get();
@@ -131,6 +177,7 @@ void roundtrip(MediaCodec &encoder, RawFrame input, const std::shared_ptr<System
 int main() {
   auto clock = std::make_shared<SystemClock>();
   packed_callback();
+  surface_pressure();
   auto source = captured(true);
   CHECK(!source.Buffer());
   auto fallback = captured(false);
