@@ -209,7 +209,7 @@ class X11 final : public Capture {
         continue;
       // A RandR name alone can be reused for another set of outputs. Keep
       // the login session, root and backing outputs pinned across mode changes.
-      display::Identity source;
+      iris::display::Identity source;
       source.append(session_.path().data(), session_.path().size());
       source.add(root_.root);
       source.add(m.name);
@@ -349,7 +349,7 @@ public:
   int list(IrisDisplay *out, int capacity) {
     const char *display = std::getenv("DISPLAY");
     if (!display || display[0] != ':' || !session_.open("x11", display))
-      return 0;
+      return -1;
 
     int index = 0;
     connection_.reset(xcb_connect(display, &index));
@@ -374,6 +374,10 @@ public:
   bool start(int fps, Callback frame, void *user, uint64_t requested, IrisDisplay &selected) {
     IrisDisplay displays[32];
     const int count = list(displays, 32);
+    if (count < 0) {
+      selected.primary = -1;
+      return false;
+    }
     for (int i = 0; i < count; ++i) {
       const auto &d = displays[i];
       if (requested && d.id != requested)
@@ -440,7 +444,9 @@ extern "C" int iris_capture_input(void *handle, int kind, int a, int b, int c, i
 
 extern "C" int iris_capture_displays(IrisDisplay *output, int capacity) {
   try {
-    if (iris_capture_view_only() || !output || capacity <= 0)
+    if (iris_capture_view_only())
+      return -1;
+    if (!output || capacity <= 0)
       return 0;
     return X11().list(output, capacity);
   } catch (...) {

@@ -310,6 +310,10 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
 extern "C" {
 
 int iris_capture_displays(IrisDisplay* output, int capacity) {
+    if (!CGPreflightScreenCaptureAccess() ||
+        iris_capture_mac::is_session_locked_or_off_console()) {
+        return -1;
+    }
     CGDirectDisplayID ids[32];
     uint32_t count = 0;
     if (!output || capacity <= 0 || CGGetActiveDisplayList(32, ids, &count) != kCGErrorSuccess) {
@@ -340,11 +344,13 @@ static void* start_capture(int fps, iris::capture::Output output,
             // Preflight Screen Recording permission; explicitly request only on start.
             if (!CGPreflightScreenCaptureAccess()) {
                 if (requested || !CGRequestScreenCaptureAccess() || !CGPreflightScreenCaptureAccess()) {
+                    selected->primary = -1;
                     return nullptr;
                 }
             }
 
             if (iris_capture_mac::is_session_locked_or_off_console()) {
+                selected->primary = -1;
                 return nullptr;
             }
 
@@ -382,6 +388,9 @@ static void* start_capture(int fps, iris::capture::Output output,
                 return nullptr;
             }
             if (content_error != nil || shareable_content == nil) {
+                if (content_error.code == SCStreamErrorUserDeclined ||
+                    content_error.code == SCStreamErrorUserStopped)
+                    selected->primary = -1;
                 return nullptr;
             }
 
@@ -490,6 +499,9 @@ static void* start_capture(int fps, iris::capture::Output output,
             const long wait_rc = dispatch_semaphore_wait(
                 start_sem, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC));
             if (wait_rc != 0 || start_error != nil) {
+                if (wait_rc == 0 && (start_error.code == SCStreamErrorUserDeclined ||
+                                     start_error.code == SCStreamErrorUserStopped))
+                    selected->primary = -1;
                 ctx->stopping.store(true, std::memory_order_release);
                 if (wait_rc != 0) {
                     dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);

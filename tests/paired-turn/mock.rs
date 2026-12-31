@@ -265,6 +265,7 @@ pub mod native {
     pub static SECOND: AtomicBool = AtomicBool::new(false);
     pub static THIRD_ATTACHED: AtomicBool = AtomicBool::new(false);
     pub static MODE_CHANGED: AtomicBool = AtomicBool::new(false);
+    pub static REOPEN_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
     pub static REBOUND: AtomicBool = AtomicBool::new(false);
     pub static RESIZED: AtomicBool = AtomicBool::new(false);
     pub struct Capture(Instant, Cell<Option<u64>>, u64);
@@ -296,9 +297,17 @@ pub mod native {
             list
         }
         pub fn display_id(&self) -> u64 {
-            self.2
+            if self.2 == 21 {
+                22
+            } else {
+                self.2
+            }
         }
         pub fn layout_changed(&self) -> Result<bool, String> {
+            if self.2 == 21 {
+                // The mode was valid at open, then disappeared before a frame.
+                return Ok(self.1.replace(Some(0)).is_some());
+            }
             Ok(self.2 == 2 && MODE_CHANGED.load(SeqCst))
         }
         pub fn output_id(&self) -> u64 {
@@ -308,11 +317,19 @@ pub mod native {
                 self.2
             }
         }
-        pub fn reopen(_: bool, output: u64) -> Result<Self, String> {
+        pub fn reopen(_: bool, output: u64) -> Result<Option<Self>, String> {
             assert_eq!(output, 2, "must not reopen the primary");
             assert!(MODE_CHANGED.load(SeqCst));
+            assert_eq!(CAPTURES.load(SeqCst), 0, "old capture must be released");
+            let mode = match REOPEN_ATTEMPTS.fetch_add(1, SeqCst) {
+                0 => return Ok(None), // transient missing output
+                1 => 20,              // capture opened but not yet present in the list
+                2 => 21,              // mode changed again before the first frame
+                3 => 22,
+                _ => panic!("stable output reopened unnecessarily"),
+            };
             assert_eq!(CAPTURES.fetch_add(1, SeqCst), 0);
-            Ok(Self(Instant::now(), Cell::new(None), 22))
+            Ok(Some(Self(Instant::now(), Cell::new(None), mode)))
         }
         pub fn configure_input(&self, _: &mut Input) -> Result<(), String> {
             if self.2 == 22 {

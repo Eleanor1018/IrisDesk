@@ -61,10 +61,11 @@ struct NativeDisplay {
 }
 
 impl NativeDisplay {
-    fn replacement(output: u64, displays: &[Self]) -> Result<u64, String> {
+    fn replacement(output: u64, displays: &[Self]) -> Result<Option<u64>, String> {
         let mut matches = displays.iter().filter(|d| d.id == output);
         match (matches.next(), matches.next()) {
-            (Some(display), None) if display.usable() => Ok(display.key()),
+            (None, None) if output != 0 => Ok(None),
+            (Some(display), None) if display.usable() => Ok(Some(display.key())),
             _ => Err("无法确认原显示器，已停止共享，请重新选择屏幕".into()),
         }
     }
@@ -88,11 +89,14 @@ impl NativeDisplay {
             && Frame::size(self.pixel_width & !1, self.pixel_height & !1).is_some()
     }
 
-    fn enumerate() -> Vec<Self> {
+    fn enumerate() -> Result<Vec<Self>, String> {
         let mut displays = [Self::default(); 32];
         // SAFETY: enumeration writes at most capacity entries and retains no pointers.
         let n = unsafe { iris_capture_displays(displays.as_mut_ptr(), displays.len() as i32) };
-        displays.get(..n as usize).unwrap_or_default().to_vec()
+        let entries = displays
+            .get(..n as usize)
+            .ok_or("桌面或权限已变化，共享已停止")?;
+        Ok(entries.to_vec())
     }
 }
 
@@ -196,7 +200,7 @@ impl Capture {
     }
 
     pub fn displays() -> Vec<Display> {
-        display_list(&NativeDisplay::enumerate())
+        display_list(&NativeDisplay::enumerate().unwrap_or_default())
     }
 
     pub fn display_id(&self) -> u64 {
@@ -209,9 +213,11 @@ impl Capture {
         self.selected.id
     }
 
-    pub fn reopen(text: bool, output: u64) -> Result<Self, String> {
-        let key = NativeDisplay::replacement(output, &NativeDisplay::enumerate())?;
-        Self::start_on(text, None, key)
+    pub fn reopen(text: bool, output: u64) -> Result<Option<Self>, String> {
+        let Some(key) = NativeDisplay::replacement(output, &NativeDisplay::enumerate()?)? else {
+            return Ok(None);
+        };
+        Self::open(text, None, key, output)
     }
 
     pub fn configure_input(&self, input: &mut iris_input::Input) -> Result<(), String> {
@@ -242,18 +248,30 @@ impl Capture {
         if portal_control.is_some() && display != 0 {
             return Err("请使用系统选择器切换显示器".into());
         }
-        if portal_control.is_some() != Self::portal_required() {
-            return Err("桌面环境已变化，请重新授权".into());
-        }
         let requested = if display == 0 {
             0
         } else {
-            NativeDisplay::enumerate()
+            NativeDisplay::enumerate()?
                 .into_iter()
                 .find(|d| d.usable() && d.key() == display)
                 .ok_or("显示器布局已变化，请重新连接")?
                 .id
         };
+        Self::open(text, portal_control, display, requested)?
+            .ok_or_else(|| "无法采集屏幕，请检查系统权限和桌面状态".into())
+    }
+
+    // None means the output is between modes. A denial is terminal even
+    // when a new enumeration could immediately see the display again.
+    fn open(
+        text: bool,
+        portal_control: Option<bool>,
+        display: u64,
+        requested: u64,
+    ) -> Result<Option<Self>, String> {
+        if portal_control.is_some() != Self::portal_required() {
+            return Err("桌面环境已变化，请重新授权".into());
+        }
         let frames = Box::<Frames>::default();
         let user = std::ptr::from_ref(&*frames).cast_mut().cast();
         let fps = if text { 30 } else { 60 };
@@ -267,8 +285,14 @@ impl Capture {
                 None => iris_capture_start_on(fps, sample, user, requested, &mut selected),
             }
         };
+        let Some(handle) = NonNull::new(handle) else {
+            if selected.primary < 0 {
+                return Err("桌面或权限已变化，共享已停止".into());
+            }
+            return Ok(None);
+        };
         let capture = Self {
-            handle: NonNull::new(handle).ok_or("无法采集屏幕，请检查系统权限和桌面状态")?,
+            handle,
             selected,
             frames,
             portal_control,
@@ -278,9 +302,9 @@ impl Capture {
         if portal_control.is_none()
             && (!selected.usable() || (display != 0 && capture.display_id() != display))
         {
-            return Err("显示器布局或尺寸已变化，请重新连接".into());
+            return Ok(None);
         }
-        Ok(capture)
+        Ok(Some(capture))
     }
 
     /// Called after gating remote input and before showing a local dialog.
@@ -456,8 +480,12 @@ mod tests {
         };
         let replacement = |list: &[NativeDisplay]| NativeDisplay::replacement(original.id, list);
         assert_ne!(original.key(), resized.key());
-        assert_eq!(replacement(&[primary, resized]).unwrap(), resized.key());
-        assert!(replacement(&[primary]).is_err());
+        assert_eq!(
+            replacement(&[primary, resized]).unwrap(),
+            Some(resized.key())
+        );
+        assert_eq!(replacement(&[primary]).unwrap(), None);
+        assert_eq!(replacement(&[]).unwrap(), None);
         assert!(replacement(&[original, resized]).is_err());
         assert!(replacement(&[NativeDisplay {
             width: 0,

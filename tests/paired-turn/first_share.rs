@@ -58,7 +58,9 @@ pub(super) fn end(host: &AppHandle, viewer: &AppHandle, stopped_by: Role) {
 }
 
 fn hotplug(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
-    use mock::native::{HOLD_SECOND_CAPTURE, MODE_CHANGED, REBOUND, RESIZED, THIRD_ATTACHED};
+    use mock::native::{
+        HOLD_SECOND_CAPTURE, MODE_CHANGED, REBOUND, REOPEN_ATTEMPTS, RESIZED, THIRD_ATTACHED,
+    };
     let bus = &host.state::<Controller>().tools;
     let before = bus.snapshot().unwrap().token;
     THIRD_ATTACHED.store(true, SeqCst);
@@ -83,9 +85,13 @@ fn hotplug(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
     HOLD_PRESENTATION.store(true, SeqCst);
     MODE_CHANGED.store(true, SeqCst);
     wait("released old geometry", host, viewer, |_, _| {
-        bus.endpoint(&unchanged).is_err() && CAPTURES.load(SeqCst) == 0
+        bus.endpoint(&unchanged).is_err() && REOPEN_ATTEMPTS.load(SeqCst) > 0
     });
     viewer.input(Action::Text("stale".into()));
+    wait("retried transient modes", host, viewer, |_, _| {
+        REOPEN_ATTEMPTS.load(SeqCst) == 4
+    });
+    assert!(!REBOUND.load(SeqCst));
     HOLD_SECOND_CAPTURE.store(false, SeqCst);
     wait("remapped second output", host, viewer, |_, _| {
         REBOUND.load(SeqCst)

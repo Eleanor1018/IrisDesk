@@ -36,6 +36,33 @@ pub enum Exit {
     Network,
 }
 
+struct Reopening {
+    output: u64,
+    deadline: Instant,
+    retry_at: Instant,
+}
+
+impl Reopening {
+    fn new(output: u64, now: Instant) -> Self {
+        Self {
+            output,
+            deadline: now + Duration::from_secs(10),
+            retry_at: now + Duration::from_millis(250),
+        }
+    }
+
+    fn check_deadline(&self, now: Instant) -> Result<(), String> {
+        if now >= self.deadline {
+            return Err("无法恢复原显示器，已停止共享".into());
+        }
+        Ok(())
+    }
+
+    fn defer(&mut self, now: Instant) {
+        self.retry_at = now + Duration::from_millis(400);
+    }
+}
+
 struct Session<'a> {
     call: Option<&'a mut Call>,
     incoming: Option<iris_directory::desk::Incoming>,
@@ -50,7 +77,7 @@ struct Session<'a> {
     tools: Option<Tools>,
     holding_video: bool,
     switching: Option<(Capture, u8, Instant)>,
-    reopening: Option<(u64, Instant)>,
+    reopening: Option<Reopening>,
     first_frame: Option<CapturedFrame>,
     awaiting_screen: Option<Instant>,
     remote_end: Option<EndReason>,
@@ -400,7 +427,10 @@ impl Session<'_> {
                     return Err("未按时确认或收到首帧，已断开".into());
                 }
                 if now >= check_at {
-                    self.check_capture(now)?;
+                    if self.check_capture(now)? {
+                        // Releasing a native capture may drain a slow OS queue.
+                        last_tick = SystemTime::now();
+                    }
                     check_at = now + Duration::from_millis(200)
                 }
                 // Never execute stale input after liveness expires.
@@ -1003,12 +1033,12 @@ impl Session<'_> {
         }
         self.input.as_mut().ok_or(UNEXPECTED)?.pause()
     }
-    fn check_capture(&mut self, now: Instant) -> Result<(), String> {
+    fn check_capture(&mut self, now: Instant) -> Result<bool, String> {
         let Some(capture) = &self.capture else {
-            return Ok(());
+            return Ok(false);
         };
         if !capture.layout_changed()? {
-            return Ok(());
+            return Ok(false);
         }
         // Older clients cannot acknowledge an input coordinate change. Portal
         // ownership is never transferable to a new capture or desktop.
@@ -1022,7 +1052,7 @@ impl Session<'_> {
             return Err("显示器布局已变化，请重新连接并选择屏幕".into());
         }
         self.pause_input()?;
-        self.reopening = Some((output, now));
+        self.reopening = Some(Reopening::new(output, now));
         self.switching = None;
         self.clear_source();
         self.decoded = None;
@@ -1034,7 +1064,7 @@ impl Session<'_> {
             .ok_or(UNEXPECTED)?
             .suspend_displays(self.screen);
         self.transport.send(revoke)?;
-        Ok(())
+        Ok(true)
     }
 
     fn tick_tools(
@@ -1052,7 +1082,7 @@ impl Session<'_> {
         }
         let mut tools = self.tools.take().ok_or(UNEXPECTED)?;
         if let Some(capture) = &self.capture {
-            if let Some(layout) = tools.poll_displays(capture, self.screen) {
+            if let Some(layout) = tools.poll_displays(capture, self.screen, now) {
                 self.switching = None;
                 self.transport.send(layout)?;
             }
@@ -1075,21 +1105,27 @@ impl Session<'_> {
                 Err(e) => tools.warn(e),
             }
         }
-        if let Some((output, since)) = self.reopening {
+        if let Some(reopen) = self.reopening.as_mut() {
             // Let a mode set coalesce without sleeping through stop, health
             // or authorization checks. Never fall back to the new primary.
-            if since.elapsed() > Duration::from_secs(10) {
-                return Err("无法恢复原显示器，已停止共享".into());
-            }
+            reopen.check_deadline(now)?;
             if self.switching.is_none()
-                && since.elapsed() >= Duration::from_millis(250)
+                && now >= reopen.retry_at
                 && !self.bus.paused()
                 && !self.holding_video
                 && !stop.load(Ordering::Acquire)
             {
-                let next = Capture::reopen(self.options.text(), output)?;
-                let index = tools.restored_display(&next)?;
-                self.switching = Some((next, index, Instant::now()));
+                if let Some(next) = Capture::reopen(self.options.text(), reopen.output)? {
+                    // An intermediate mode may disappear between enumeration
+                    // and the first valid frame. Denials propagate immediately.
+                    if !next.layout_changed()? {
+                        if let Some(index) = tools.restored_display(&next) {
+                            self.switching = Some((next, index, Instant::now()));
+                        }
+                    }
+                }
+                reopen.defer(Instant::now());
+                reopen.check_deadline(Instant::now())?;
                 started_capture = true;
             }
         } else if self.awaiting_screen.is_none()
@@ -1114,11 +1150,19 @@ impl Session<'_> {
         // Keep sending the previous approved display until a viable replacement
         // has a frame. A failed picker must never fall back to another screen.
         if let Some((next, index, since)) = self.switching.take() {
-            if since.elapsed() > Duration::from_secs(8) || next.check().is_err() {
-                if self.reopening.is_some() {
-                    return Err("无法恢复原显示器，已停止共享".into());
+            let invalid = if self.reopening.is_some() {
+                next.layout_changed()?
+            } else {
+                next.check().is_err()
+            };
+            if invalid || since.elapsed() > Duration::from_secs(8) {
+                if let Some(reopen) = &mut self.reopening {
+                    reopen.defer(Instant::now());
+                    self.transport.send(tools.suspend_displays(self.screen))?;
+                    started_capture = true;
+                } else {
+                    tools.warn("无法采集所选屏幕，仍在共享原屏幕".into());
                 }
-                tools.warn("无法采集所选屏幕，仍在共享原屏幕".into());
             } else if let Some(frame) = next.take() {
                 self.reopening = None;
                 if let Some(input) = &mut self.input {
@@ -1335,6 +1379,21 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_retries_keep_one_absolute_deadline() {
+        let now = Instant::now();
+        let mut pending = Reopening::new(91, now);
+        assert_eq!(pending.retry_at, now + Duration::from_millis(250));
+        pending.defer(now + Duration::from_millis(9900));
+        assert!(pending
+            .check_deadline(now + Duration::from_millis(9999))
+            .is_ok());
+        assert!(pending
+            .check_deadline(now + Duration::from_secs(10))
+            .is_err());
+        assert_eq!(pending.output, 91);
+    }
 
     #[test]
     fn portal_control_always_requires_this_attempts_local_confirmation() {
