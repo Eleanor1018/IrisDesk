@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "capture.h"
+#include "display_identity.hpp"
 
 namespace iris_capture_mac {
 
@@ -88,7 +89,12 @@ bool describe_display(CGDirectDisplayID display_id, IrisDisplay& result) {
         return false;
     }
     // Quartz input uses logical display bounds, independently of Retina scaling.
-    result = {display_id, static_cast<int>(bounds.origin.x), static_cast<int>(bounds.origin.y),
+    iris::display::Identity panel;
+    panel.add(CGDisplayVendorNumber(display_id));
+    panel.add(CGDisplayModelNumber(display_id));
+    panel.add(CGDisplaySerialNumber(display_id));
+    const uint64_t output = (panel.id() << 32) | display_id;
+    result = {output, static_cast<int>(bounds.origin.x), static_cast<int>(bounds.origin.y),
               static_cast<int>(bounds.size.width), static_cast<int>(bounds.size.height),
               static_cast<int>(pw), static_cast<int>(ph), CGDisplayIsMain(display_id) ? 1 : 0};
     return true;
@@ -187,7 +193,7 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
     bool check_display_unchanged() const {
         const auto id = static_cast<CGDirectDisplayID>(selected.id);
         IrisDisplay now{};
-        return describe_display(id, now) &&
+        return describe_display(id, now) && now.id == selected.id &&
                now.x == selected.x && now.y == selected.y &&
                now.width == selected.width && now.height == selected.height &&
                now.pixel_width == selected.pixel_width && now.pixel_height == selected.pixel_height &&
@@ -419,7 +425,7 @@ void* iris_capture_start(int fps, iris_capture_mac::FrameCallback frame, void* u
 
 void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void* user,
                             uint64_t requested, IrisDisplay* selected) {
-    if (fps <= 0 || frame == nullptr || !selected || requested > UINT32_MAX) {
+    if (fps <= 0 || frame == nullptr || !selected) {
         return nullptr;
     }
 
@@ -427,7 +433,7 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
         @autoreleasepool {
             // Preflight Screen Recording permission; explicitly request only on start.
             if (!CGPreflightScreenCaptureAccess()) {
-                if (!CGRequestScreenCaptureAccess() || !CGPreflightScreenCaptureAccess()) {
+                if (requested || !CGRequestScreenCaptureAccess() || !CGPreflightScreenCaptureAccess()) {
                     return nullptr;
                 }
             }
@@ -438,7 +444,8 @@ void* iris_capture_start_on(int fps, iris_capture_mac::FrameCallback frame, void
 
             const auto display_id = requested ? static_cast<CGDirectDisplayID>(requested)
                                                : CGMainDisplayID();
-            if (!iris_capture_mac::describe_display(display_id, *selected)) {
+            if (!iris_capture_mac::describe_display(display_id, *selected) ||
+                (requested && requested != selected->id)) {
                 return nullptr;
             }
             const size_t phys_w = selected->pixel_width;
@@ -669,16 +676,17 @@ int iris_capture_status(void* handle) {
     if (@available(macOS 14.0, *)) {
         @autoreleasepool {
             auto* ctx = static_cast<iris_capture_mac::MacCapture*>(handle);
-            if (ctx->status.load(std::memory_order_acquire) != 0) {
-                return -1;
-            }
             if (!CGPreflightScreenCaptureAccess() ||
-                iris_capture_mac::is_session_locked_or_off_console() ||
-                !ctx->check_display_unchanged()) {
+                iris_capture_mac::is_session_locked_or_off_console()) {
                 ctx->fail_session();
                 return -1;
             }
-            return 0;
+            // SCStream can stop before its next sample on a mode change.
+            if (!ctx->check_display_unchanged()) {
+                ctx->fail_session();
+                return IRIS_CAPTURE_LAYOUT_CHANGED;
+            }
+            return ctx->status.load(std::memory_order_acquire);
         }
     }
 

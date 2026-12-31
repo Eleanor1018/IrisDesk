@@ -18,9 +18,9 @@
  *     followed by interleaved UV plane: width * (height / 2) bytes), valid for
  *     the duration of the callback.
  *   - Output dimensions are the physical even-rounded size of the selected monitor.
- *   - No audio is captured. No silent recovery is attempted across display
- *     changes, permission loss, or secure desktop transitions; status becomes
- *     -1 so the host can tear down and restart cleanly.
+ *   - No audio is captured. Layout changes stop frame delivery. The host
+ *     may reopen only the same identified direct output. Permission loss,
+ *     secure desktop transitions and portal failures are terminal.
  *
  * Required link flags:
  *   macOS (ObjC++17, -fobjc-arc, macOS 14.0+):
@@ -72,7 +72,10 @@ IRIS_CAPTURE_API void* iris_capture_start(
 
 IRIS_CAPTURE_API void iris_capture_stop(void* handle);
 
-IRIS_CAPTURE_API int iris_capture_status(void* handle); // 0 healthy/starting, -1 error or lost permission/secure desktop.
+/* A positive status is a hint to re-enumerate, never permission to capture a
+ * new default screen. Zero means healthy/starting. All errors return -1. */
+enum { IRIS_CAPTURE_LAYOUT_CHANGED = 1 };
+IRIS_CAPTURE_API int iris_capture_status(void* handle);
 
 #if defined(__linux__) && !defined(__ANDROID__)
 /* Legacy probe: nonzero means this desktop requires the Wayland portal.

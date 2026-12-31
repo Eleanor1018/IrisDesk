@@ -6,6 +6,7 @@
 #include "capture.h"
 #include "capture_linux.hpp"
 #include "cursor.hpp"
+#include "display_identity.hpp"
 #include "portal_input_linux.hpp"
 
 #include <dlfcn.h>
@@ -206,7 +207,14 @@ class X11 final : public Capture {
       if (!m.name || m.x < 0 || m.y < 0 || m.width < 2 || m.height < 2 ||
           m.x + m.width > root_.width_in_pixels || m.y + m.height > root_.height_in_pixels)
         continue;
-      out[used++] = {m.name, m.x, m.y, m.width, m.height, m.width, m.height, m.primary};
+      // A RandR name alone can be reused for another set of outputs. Keep
+      // the login session, root and backing outputs pinned across mode changes.
+      display::Identity source;
+      source.append(session_.path().data(), session_.path().size());
+      source.add(root_.root);
+      source.add(m.name);
+      source.append(it.data + 1, size_t(m.nOutput) * sizeof(xcb_randr_output_t));
+      out[used++] = {source.id(), m.x, m.y, m.width, m.height, m.width, m.height, m.primary};
     }
     return used;
   }
@@ -241,6 +249,14 @@ class X11 final : public Capture {
           dlsym(xfixes_.get(), "xcb_xfixes_get_cursor_image"));
   }
 
+  bool layout_changed() {
+    // Pre-RandR servers expose the whole root. Never silently broaden the
+    // authorized area by reopening a differently sized desktop there.
+    if (randr_ && session_.unlocked())
+      status_ = IRIS_CAPTURE_LAYOUT_CHANGED;
+    return false;
+  }
+
   bool read_frame() {
     if (!session_.unlocked() || stopping_)
       return false;
@@ -260,14 +276,13 @@ class X11 final : public Capture {
       return false;
     const auto deadline = Clock::now() + 750ms;
     auto pixels = receive<xcb_get_image_reply_t>(image.sequence, deadline);
-    if (!pixels || pixels->depth != root_.root_depth ||
-        pixels->visual != root_.root_visual ||
-        pixels->length != static_cast<uint32_t>(width_ * height_))
-      return false;
+    // A shrinking root can make the old GetImage rectangle invalid. Check
+    // the matching geometry reply before treating that as a protocol error.
     auto size = receive<xcb_get_geometry_reply_t>(geometry.sequence, deadline);
-    if (!size || size->width != root_.width_in_pixels ||
-        size->height != root_.height_in_pixels || size->depth != root_.root_depth)
+    if (!size || size->depth != root_.root_depth)
       return false;
+    if (size->width != root_.width_in_pixels || size->height != root_.height_in_pixels)
+      return layout_changed();
     if (randr_) {
       IrisDisplay current[32];
       const int count = monitors(layout, deadline, current, 32);
@@ -275,8 +290,12 @@ class X11 final : public Capture {
             return d.id == selected_.id && d.x == selected_.x && d.y == selected_.y &&
                    d.width == selected_.width && d.height == selected_.height;
           }))
-        return false;
+        return count > 0 ? layout_changed() : false;
     }
+    if (!pixels || pixels->depth != root_.root_depth ||
+        pixels->visual != root_.root_visual ||
+        pixels->length != static_cast<uint32_t>(width_ * height_))
+      return false;
     auto *bgra = xcb_get_image_data(pixels.get());
     if (pointer) {
       auto shape = receive<xcb_xfixes_get_cursor_image_reply_t>(pointer, deadline);
@@ -309,7 +328,7 @@ class X11 final : public Capture {
       while (!stopping_) {
         const auto next = Clock::now() + period;
         if (!read_frame()) {
-          if (!stopping_)
+          if (!stopping_ && !status_.load())
             status_ = -1;
           return;
         }

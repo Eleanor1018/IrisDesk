@@ -29,6 +29,7 @@ class Session {
 public:
   bool open(std::string_view kind, std::string_view display = {});
   bool unlocked() const;
+  std::string_view path() const { return path_; }
 };
 
 std::unique_ptr<Capture> start_wayland(int fps, Callback frame, void *user, bool control);
