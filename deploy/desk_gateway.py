@@ -32,11 +32,12 @@ from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
 if __package__:
-    from . import ice6_bridge as bridge
+    from . import desk_tls, ice6_bridge as bridge
 else:
     # Production runs python -BI in a root-owned installation directory.
     if sys.flags.isolated:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import desk_tls
     import ice6_bridge as bridge
 
 SIGNAL = "/run/iris-ice6/signal.sock"
@@ -420,7 +421,8 @@ class Broker:
 class LimitedReader:
     """Bound bytes and messages per 10 seconds without buffering a second queue."""
 
-    def __init__(self, socket, frame_limit, byte_limit):
+    def __init__(self, socket, frame_limit, byte_limit, transform=None):
+        self.transform = transform
         self.socket, self.frame_limit, self.byte_limit = socket, frame_limit, byte_limit
         self.reset = 0
 
@@ -434,7 +436,7 @@ class LimitedReader:
         self.bytes += size
         if size > self.frame_limit or self.messages > 200 or self.bytes > self.byte_limit:
             raise ValueError
-        return data
+        return self.transform(data) if self.transform else data
 
 
 async def bind_presence(client, peer):
@@ -457,7 +459,8 @@ async def bind_presence(client, peer):
 
 
 class Gateway:
-    def __init__(self, registry, signal=SIGNAL, presence=PRESENCE):
+    def __init__(self, registry, signal=SIGNAL, presence=PRESENCE, *, relays=None):
+        self.relay = desk_tls.Relay(relays, Limit(60, 48, 240)) if relays else None
         self.registry, self.broker = registry, Broker(registry)
         self.signal, self.presence = signal, presence
         self.handshakes = Limit(60, 60, 400)
@@ -485,7 +488,7 @@ class Gateway:
         return grant is not None and client.grant is grant
 
     def check(self, client, request):
-        source = client.remote_address[0]
+        source = desk_tls.rate_key(client.remote_address[0])
         client.device, client.mode = None, "desk"
         route = ROUTE.fullmatch(request.path)
         try:
@@ -516,14 +519,22 @@ class Gateway:
         reply = 16 * 1024 if presence else bridge.MAX_REPLY
         async with unix_connect(upstream, uri="ws://localhost" + path, proxy=None,
                                 additional_headers=headers, max_size=reply, **bridge.OPTIONS) as peer:
+            outbound = inbound = None
             if presence:
                 await bind_presence(client, peer)
+            elif self.relay:
+                public = self.relay.bindings.get(ipaddress.ip_address(client.local_address[0]))
+                if public:
+                    policy = desk_tls.SignalPolicy(public)
+                    outbound, inbound = policy.request, policy.reply
             async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(bridge.forward(LimitedReader(client, limit, 1024 * 1024), peer))
-                tasks.create_task(bridge.forward(LimitedReader(peer, reply, 8 * 1024 * 1024), client))
+                to_peer = LimitedReader(client, limit, 1024 * 1024, outbound)
+                to_client = LimitedReader(peer, reply, 8 * 1024 * 1024, inbound)
+                tasks.create_task(bridge.forward(to_peer, peer))
+                tasks.create_task(bridge.forward(to_client, client))
 
     async def handle(self, client):
-        source, device = client.remote_address[0], client.device
+        source, device = desk_tls.rate_key(client.remote_address[0]), client.device
         # Multiple upgrades may have passed check before any handler started.
         if self.full(client, source):
             await client.close(1013)
@@ -533,7 +544,7 @@ class Gateway:
             if device is None:
                 await self.broker.run(client, source)
             elif self.authorized(client):
-                await self.proxy(client, source)
+                await self.proxy(client, client.remote_address[0])
             else:
                 await client.close(1008)
         except ConnectionClosed:
@@ -572,7 +583,10 @@ class Gateway:
 
     @asynccontextmanager
     async def listen(self, host, port, tls):
+        if self.relay:
+            tls.set_alpn_protocols(["http/1.1", "stun.turn"])
         async with serve(self.handle, host, port, ssl=tls, ssl_handshake_timeout=5,
+                         create_connection=self.relay.connection if self.relay else None,
                          process_request=self.check, server_header=None, backlog=32,
                          max_size=64 * 1024, **bridge.OPTIONS) as server:
             async with asyncio.TaskGroup() as tasks:
@@ -581,6 +595,8 @@ class Gateway:
                     yield server
                 finally:
                     monitor.cancel()
+                    if self.relay:
+                        await self.relay.close()
 
 
 async def run(args):
@@ -592,14 +608,20 @@ async def run(args):
         raise ValueError
     with closing(sqlite3.connect(args.db, timeout=0.25)) as db:
         registry = Registry(db, bytes.fromhex(master), args.max_devices, not args.no_register)
-        gateway = Gateway(registry, args.signal, args.presence)
+        listeners = [ipaddress.ip_address(args.bind)]
+        if args.bind6:
+            if listeners[0].version != 4:
+                raise ValueError("expected an IPv4 first listener")
+            listeners.append(ipaddress.IPv6Address(args.bind6))
+        relays = desk_tls.public_relays(args.turn_tls_public, listeners, args.port)
+        gateway = Gateway(registry, args.signal, args.presence, relays=relays)
         # PrivatePIDs runs the gateway as PID 1 in its namespace. Install an
         # explicit SIGTERM handler so service upgrades and renewal drain cleanly.
         stopped = asyncio.Event()
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGTERM, stopped.set)
         try:
-            async with gateway.listen(str(ipaddress.IPv4Address(args.bind)), args.port, tls):
+            async with gateway.listen([str(ip) for ip in listeners], args.port, tls):
                 await stopped.wait()
         finally:
             loop.remove_signal_handler(signal.SIGTERM)
@@ -609,6 +631,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default=os.getenv("IRIS_DESK_DB", "/var/lib/iris-desk/devices.db"))
     parser.add_argument("--bind", default=os.getenv("IRIS_DESK_BIND", "0.0.0.0"))
+    parser.add_argument("--bind6", default=os.getenv("IRIS_DESK_BIND6"),
+                        help="second explicit IPv6 address sharing the same device registry")
+    parser.add_argument("--turn-tls-public", default=os.getenv("IRIS_DESK_TURN_TLS_PUBLIC"),
+                        help="enable ALPN on port 443 for these public relay IPs, comma separated")
     parser.add_argument("--port", type=int, default=os.getenv("IRIS_DESK_PORT", "8443"))
     parser.add_argument("--cert", default=os.getenv("IRIS_DESK_CERT"))
     parser.add_argument("--key", default=os.getenv("IRIS_DESK_KEY"))

@@ -82,3 +82,29 @@ sudo /usr/bin/python3 -BI /opt/irisdesk/desk/install-desk.py rollback
 ```bash
 sudo /usr/bin/python3 -BI /opt/irisdesk/desk/install-desk.py resume
 ```
+
+## 0.3.17 可选双栈网关和 TURN/TLS
+
+默认安装仍由原有 IPv4 的 8443 服务接入。以下方案用于有独立地址或空闲 443 的自托管网关。已有 Caddy、IPv6 入口或其他程序占用相同地址和端口时，保留原监听。安装器的自动核验、升级和续期检查仍面向默认 8443 服务。自定义监听器需要单独管理证书、健康检查和维护窗口。
+
+### 共用设备注册表
+
+一个网关进程同时接收两个地址上的 WSS，请用同一份证书覆盖所有入口使用的名称或 IP。不要启动两个共用数据库的进程，在线会话与待审批消息保存在单个进程中。为 `desk_gateway.py` 提供原来的证书、私钥、设备主密钥、SQLite 路径和受保护的 Unix 上游套接字，再增加以下参数。
+
+| 参数 | 作用 |
+| --- | --- |
+| `--bind` | 本机实际监听的 IPv4 地址，也支持单独监听 IPv6 |
+| `--bind6` | 同时监听的 IPv6 地址，只能配合 IPv4 的 `--bind` |
+| `--port` | 两个入口使用同一端口 |
+| `--turn-tls-public` | 可选，逗号分隔的公网 IP 字面量，每个地址族最多一个。仅限端口 443 和明确的本地监听 IP，省略时不转发 TURN |
+
+也可设置 `IRIS_DESK_BIND6`、`IRIS_DESK_TURN_TLS_PUBLIC`。现有 systemd 单元把 IPv4 地址和 8443 写在命令行中，并禁用 IPv6 和低端口绑定。独立实例需仅允许实际使用的地址族和端口，使用低端口时仅授予绑定低端口所需权限，保留进程隔离与凭据访问限制。不要将设备数据库、主密钥和私有路径作为公开配置。
+
+同时有 A 与 AAAA 记录时，设备号和目录客户端保留系统首选地址族，交错尝试备选地址。首个有效挑战胜出后才发送一次签名登录。TLS 使用原域名校验。IPv6 的来源限速按 /64 统计，目录上游仍接收真实来源地址。DNS 接入可使用双栈 WSS 和普通中继。当前桌面的同端口 TURN/TLS 限定为 WSS 的数字 IP，域名入口不会把临时凭据转发给解析出的任意地址。
+
+### 启用前检查
+
+- 在隔离环境确认同一 IP 的 TURN/TCP 3478 可用，使用服务端签发的短期凭据、原有配额、对端 ACL 和受限 UDP 中继端口。为每个启用的地址族部署相应的 coturn。网关只会向本机对应监听 IP 的 3478 发起连接，客户端无法选择上游。
+- 给独立监听 IP 配置有效的 IP SAN 证书。启用 443 后，HTTP/1.1 和无 ALPN 的连接仍走 WSS。只有协商 `stun.turn` 并以 TURN Allocate 开始的连接才进入中继。网关不代替 coturn 验证分配权限。
+- 桌面登录声明支持协商后，网关仅在原有短期 ICE 授权已包含匹配的 TURN/TCP 3478 时添加同 IP 的 TLS 候选。原有直连与中继候选继续保留。中继真实传输协议以会话诊断为准。关闭该选项后新登录不再获得 TLS 候选。
+- 禁止把测试 CA 加入系统信任库。执行 `python3 -B -m unittest deploy.test_desk_gateway deploy.test_desk_tls deploy.test_install_desk`。安装[隔离中继测试](../tests/turn-tls/README.md)的依赖以及设备网关使用的 cryptography 后，运行 `python3 -B tests/turn-tls/verify_gateway.py`。该流程使用随机回环端口、临时证书和两份短期授权。
