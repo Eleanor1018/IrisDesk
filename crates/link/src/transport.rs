@@ -221,6 +221,9 @@ impl Transport {
         if stop.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
+        // Shared status can outlive both a controller and its capture/view.
+        // Clear before waiting for a fresh invitation or login.
+        status.lock().unwrap().video_timing = Default::default();
         let (link, target, key) = if o.server.is_empty() {
             let link = if host {
                 let listener = iris_lan::Listener::bind(iris_lan::local_ip()?)?;
@@ -548,6 +551,7 @@ impl Transport {
                         return Err("当前连接未使用指定的 TURN 中继".into());
                     }
                     if self.secure && !secure {
+                        self.status.lock().unwrap().video_timing = Default::default();
                         return Err("加密状态异常，已断开".into());
                     }
                     if secure && !self.secure {
@@ -561,6 +565,8 @@ impl Transport {
                     s.route = if relay { "TURN" } else { "P2P" }.into();
                     s.path_detail = path_detail;
                     s.rtt = rtt;
+                    // Selected-pair changes emit route-only stats on the same
+                    // controller. Keep its cumulative counters until the next tick.
                     if let (true, Some(timing)) = (secure, codec) {
                         s.video_timing.codec = *timing;
                     }
@@ -613,6 +619,24 @@ mod tests {
     use crate::model::{Quality, Role};
     use crate::native::Frame;
     use std::{sync::Arc, thread};
+
+    #[test]
+    fn new_attempt_clears_all_video_stages_before_login() {
+        let state = Shared::default();
+        {
+            let mut previous = state.lock().unwrap();
+            previous.video_timing.codec.encode.samples = 17;
+            previous.video_timing.capture.samples = 19;
+            previous.video_timing.present.samples = 11;
+        }
+        // Wire::split rejects this locally, before peer creation or network I/O.
+        let viewer = options(false, "no-key".into(), "wss://unused.invalid", false);
+        assert!(Transport::new(&viewer, state.clone(), &AtomicBool::new(false), None).is_err());
+        let current = state.lock().unwrap();
+        assert_eq!(current.video_timing.capture.samples, 0);
+        assert_eq!(current.video_timing.codec.encode.samples, 0);
+        assert_eq!(current.video_timing.present.samples, 0);
+    }
 
     #[test]
     fn unused_code_expiry_is_not_a_network_timeout() {
