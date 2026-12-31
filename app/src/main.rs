@@ -19,6 +19,7 @@ mod refresh;
 mod service;
 use iris_protocol as protocol;
 mod session;
+mod shortcuts;
 mod tools;
 mod transfer;
 mod vault;
