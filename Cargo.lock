@@ -2363,10 +2363,12 @@ dependencies = [
 name = "iris-link"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "crossbeam-channel",
  "iris-lan",
  "iris-protocol",
  "iris-wan",
+ "miniz_oxide 0.9.1",
  "rand 0.9.5",
  "serde",
  "serde_json",
