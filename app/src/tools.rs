@@ -202,6 +202,12 @@ impl Tools {
         self.state.warning = error;
     }
 
+    pub fn transferring(&self) -> bool {
+        self.files
+            .snapshot()
+            .is_some_and(|file| file.phase == "transferring")
+    }
+
     pub fn take_switch(&mut self) -> Option<(u8, u64)> {
         let index = self.switch.take()?;
         Some((index, *self.ids.get(index as usize)?))

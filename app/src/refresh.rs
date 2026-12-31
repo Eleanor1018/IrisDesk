@@ -69,6 +69,24 @@ impl Refresh {
         }
     }
 
+    // Move the final sample into the optional lossless pass. Never shorten
+    // H.264 recovery, extend its absolute expiry or rely on a past resize.
+    pub(crate) fn settled(
+        slot: &mut Option<Self>,
+        now: Instant,
+        decoded: Option<(i32, i32)>,
+    ) -> Option<(Frame, Instant)> {
+        let sample = slot.as_ref()?;
+        if decoded? != (sample.frame.width, sample.frame.height)
+            || now < sample.native_since? + REFINE_WINDOW
+            || now >= sample.expires
+        {
+            return None;
+        }
+        let sample = slot.take()?;
+        Some((sample.frame, sample.expires))
+    }
+
     pub(crate) fn next(
         slot: &mut Option<Self>,
         now: Instant,
@@ -95,6 +113,32 @@ impl Refresh {
     }
 }
 
+// X11 polls even when there is no damage. Keep a shared reference only
+// while those callbacks continue, so duplicates don't restart the idle timer.
+// Damage-driven captures on macOS and Windows never enter this comparison.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(crate) struct Repeats(Option<(Frame, Instant)>);
+
+#[cfg(any(target_os = "linux", test))]
+impl Repeats {
+    pub fn duplicate(&mut self, frame: Option<&Frame>, now: Instant) -> bool {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= Duration::from_millis(250))
+        {
+            self.0 = None;
+        }
+        let Some(next) = frame else { return false };
+        let same = self.0.as_ref().is_some_and(|(last, _)| {
+            (last.width, last.height) == (next.width, next.height) && last.bytes == next.bytes
+        });
+        self.0 = Some((next.clone(), now));
+        same
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +152,52 @@ mod tests {
             },
             start,
         )
+    }
+
+    #[test]
+    fn handoff_waits_for_full_size_and_preserves_the_hard_limit() {
+        let start = Instant::now();
+        let native = Some((16, 16));
+        let mut slot = Some(source(start));
+        assert!(Refresh::settled(&mut slot, start, native).is_none());
+        Refresh::next(&mut slot, start, false, native);
+        assert!(Refresh::settled(&mut slot, start + REFINE_WINDOW, Some((8, 8))).is_none());
+        assert!(Refresh::settled(
+            &mut slot,
+            start + REFINE_WINDOW - Duration::from_millis(1),
+            native
+        )
+        .is_none());
+        let (_, end) = Refresh::settled(&mut slot, start + REFINE_WINDOW, native).unwrap();
+        assert!(slot.is_none());
+        assert_eq!(end, start + HARD_LIMIT);
+        let mut slot = Some(source(start));
+        Refresh::next(&mut slot, start, false, native);
+        assert!(Refresh::settled(&mut slot, start + HARD_LIMIT, native).is_none());
+    }
+
+    #[test]
+    fn continuous_polling_only_resets_idle_on_real_pixel_changes() {
+        let start = Instant::now();
+        let mut repeats = Repeats::default();
+        let image = || Frame {
+            width: 16,
+            height: 16,
+            bytes: vec![128; 384].into(),
+        };
+        assert!(!repeats.duplicate(Some(&image()), start));
+        for i in 1..100 {
+            assert!(repeats.duplicate(Some(&image()), start + Duration::from_millis(i * 33)));
+        }
+        let now = start + Duration::from_millis(3300);
+        let mut next = image();
+        *std::sync::Arc::get_mut(&mut next.bytes)
+            .unwrap()
+            .last_mut()
+            .unwrap() += 1;
+        assert!(!repeats.duplicate(Some(&next), now));
+        repeats.duplicate(None, now + Duration::from_millis(250));
+        assert!(repeats.0.is_none());
     }
 
     #[test]
