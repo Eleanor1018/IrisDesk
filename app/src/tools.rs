@@ -678,7 +678,7 @@ mod tests {
     #[test]
     fn suspended_scan_cannot_update_a_new_layout_or_spawn_another_worker() {
         let now = Instant::now();
-        let mut host = Tools::open(Bus::default(), None);
+        let mut host = Tools::open(Bus::default(), None, host_access(false), Arc::default());
         let (requests, jobs) = bounded(1);
         host.watch = Some(DisplayWatch {
             requests,
