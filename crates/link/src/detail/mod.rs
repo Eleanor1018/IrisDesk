@@ -5,7 +5,10 @@ mod tiles;
 
 use crate::native::Frame;
 use iris_protocol::{transfer::Chunk, Detail};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const WINDOW: Duration = Duration::from_millis(1500);
 const RESPONSE: Duration = Duration::from_millis(750);
@@ -140,7 +143,7 @@ pub struct Viewer {
     frame: Option<Frame>,
     expires: Option<Instant>,
     requested: Option<(u64, u64)>,
-    refined: Option<Frame>,
+    pending: Option<Vec<u8>>,
 }
 
 impl Viewer {
@@ -164,18 +167,17 @@ impl Viewer {
                 height,
                 size,
                 pixels,
-            } if self.requested == Some((screen, sample)) => {
-                // Consume the anchor even on invalid data. At most one bounded
-                // inflate and one presentation are possible for this decode.
-                let mut frame = self.frame.take()?;
+            } if self.requested == Some((screen, sample)) && self.pending.is_none() => {
+                // Consume the anchor even on invalid data. Retain only the
+                // bounded compressed payload until video has had priority.
+                let frame = self.frame.take()?;
                 if (frame.width, frame.height) != (width.into(), height.into())
                     || usize::from(size) > budget(width, height, relay)
                 {
                     return None;
                 }
-                let encoded = pixels.decode(size.into())?;
-                tiles::apply(&mut frame, &encoded)?;
-                self.refined = Some(frame);
+                self.pending = Some(pixels.decode(size.into())?);
+                self.frame = Some(frame);
                 None
             }
             _ => None,
@@ -196,7 +198,15 @@ impl Viewer {
         if self.expires.is_some_and(|end| now >= end) {
             *self = Self::default();
         }
-        self.refined.take()
+        // The main thread borrows the Arc until its SDL upload completes.
+        // Wait within the original pull deadline; never copy an entire desktop
+        // or repeatedly decompress a rejected packet to work around contention.
+        if self.pending.is_none() || Arc::strong_count(&self.frame.as_ref()?.bytes) != 1 {
+            return None;
+        }
+        let mut frame = self.frame.take()?;
+        tiles::apply(&mut frame, &self.pending.take()?)?;
+        Some(frame)
     }
 }
 

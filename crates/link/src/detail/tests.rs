@@ -1,6 +1,5 @@
 use super::*;
 use iris_protocol::{Lane, Message, Wire};
-use std::sync::Arc;
 
 const SCREEN: u64 = 47;
 
@@ -298,6 +297,57 @@ fn native_readback_failure_and_busy_presentation_are_optional() {
     assert!(tiles::apply(&mut base, &compressed).is_none());
     drop(queued);
     assert!(tiles::apply(&mut base, &compressed).is_some());
+}
+
+#[test]
+fn busy_upload_waits_without_copying_and_never_outlives_the_pull() {
+    let now = Instant::now();
+    let mut f = blank(64, 64);
+    glyph(&mut f, 2, 2);
+    let mut source = Source::default();
+    for delay in [Duration::from_millis(20), RESPONSE] {
+        let mut viewer = Viewer::default();
+        let queued = viewer.present(Some(decoded(&f)), now).unwrap();
+        let original = queued.bytes.as_ptr();
+        let ready = offer(&mut source, f.clone(), now, false).unwrap();
+        let Detail::Pull { screen, sample } = viewer.receive(ready, now, false).unwrap() else {
+            panic!()
+        };
+        source.pull(screen, sample);
+        let (msg, _) = source.poll(now, Some(false)).unwrap();
+        viewer.receive(msg, now, false);
+        assert!(viewer.present(None, now).is_none());
+        assert!(viewer.pending.is_some());
+        drop(queued);
+        let result = viewer.present(None, now + delay);
+        if delay == RESPONSE {
+            assert!(result.is_none());
+        } else {
+            let repaired = result.unwrap();
+            assert_eq!(repaired.bytes.as_ptr(), original);
+            assert_eq!(repaired.bytes, f.bytes);
+        }
+        assert!(viewer.frame.is_none() && viewer.pending.is_none());
+        assert!(viewer.present(None, now + delay).is_none());
+    }
+}
+
+#[test]
+fn malformed_geometry_is_rejected_before_packing_or_inflation() {
+    for (width, height, len) in [
+        (65, 64, 6240),
+        (64, 65, 6240),
+        (64, 64, 6143),
+        (64, 64, 6145),
+    ] {
+        let mut f = Frame {
+            width,
+            height,
+            bytes: vec![128; len].into(),
+        };
+        assert!(tiles::Scan::new(f.clone()).is_none());
+        assert!(tiles::apply(&mut f, &[]).is_none());
+    }
 }
 
 #[test]
