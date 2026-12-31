@@ -54,7 +54,7 @@ def build(repo, temp, target, fail_once, force_both, *, live=False, mobile=False
 extern crate self as tauri;
 extern crate self as iris_input;
 mod mock;
-use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
+use mock::{AppHandle, Manager, State, Input, clipboard, desktop, native, vault};
 """
     main = replace_once(main, "use tauri::{Manager, State};", "")
     main = head + main.replace("#[tauri::command]", "") + (HERE / "scenario.rs").read_text()
@@ -71,7 +71,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, native, vault};
     shutil.copy(HERE / "desk_live.rs", src)
     shutil.copy(HERE / "detail.rs", src)
     shutil.copy(HERE / "latency.rs", src)
-    for name in ("refresh.rs", "service.rs", "tools.rs", "transfer.rs"):
+    for name in ("refresh.rs", "service.rs", "shortcuts.rs", "tools.rs", "transfer.rs"):
         shutil.copy(app / name, src)
     wake = (app / "wake.rs").read_text().replace("#[tauri::command]", "")
     # Even a regression in relay authorization cannot send a LAN broadcast.

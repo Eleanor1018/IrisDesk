@@ -225,6 +225,41 @@ fn tools_roundtrip(
         assert_eq!(std::fs::read(out).unwrap(), content);
     }
     println!("desktop tools: audio packets, screen switch, bidirectional file saves passed");
+    use protocol::{Permission, Shortcut};
+    let binding = shortcuts::bindings(Some(shortcuts::local_profile(true)))
+        .iter()
+        .find(|b| b.id == Shortcut::SwitchApp)
+        .unwrap();
+    let current = v.endpoint(&v.snapshot().unwrap().token)?;
+    current.shortcut(binding.id)?;
+    expected.extend(binding.codes.iter().map(|k| Action::Key(*k, true)));
+    expected.extend(binding.codes.iter().rev().map(|k| Action::Key(*k, false)));
+    wait(
+        "approved shortcut on the replacement display",
+        host,
+        viewer,
+        |_, _| *RECEIVED.lock().unwrap() == expected,
+    );
+    h.revoke(&h.snapshot().unwrap().token, Permission::Control)?;
+    wait(
+        "live keyboard revocation without ending video",
+        host,
+        viewer,
+        |local, remote| {
+            local.phase == Phase::Streaming
+                && remote.phase == Phase::Streaming
+                && !local.control_granted
+                && !remote.control_granted
+                && INPUTS.load(SeqCst) == 0
+        },
+    );
+    // A command queued by a stale menu must never reach the old injector.
+    let _ = current.shortcut(binding.id);
+    assert!(v
+        .endpoint(&v.snapshot().unwrap().token)?
+        .shortcut(binding.id)
+        .is_err());
+    println!("desktop tools: shortcut and live input revocation passed");
     Ok(expected)
 }
 fn relay_roundtrip(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {

@@ -174,6 +174,15 @@ impl Input {
     pub fn scroll(&mut self, x: i32, y: i32) -> Result<(), String> {
         self.record(Action::Wheel(x, y))
     }
+    pub fn shortcut(&mut self, keys: &[u16]) -> Result<(), String> {
+        for &key in keys {
+            self.key(key, true)?;
+        }
+        for &key in keys.iter().rev() {
+            self.key(key, false)?;
+        }
+        Ok(())
+    }
     pub fn pause(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -192,6 +201,10 @@ impl SimulatedBroadcast {
     pub fn send(&self) -> Result<(), ()> {
         Ok(())
     }
+}
+
+pub mod desktop {
+    pub fn revoke_control(_: &super::AppHandle) {}
 }
 
 pub mod native {
