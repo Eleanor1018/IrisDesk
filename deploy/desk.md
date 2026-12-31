@@ -105,6 +105,6 @@ sudo /usr/bin/python3 -BI /opt/irisdesk/desk/install-desk.py resume
 ### 启用前检查
 
 - 在隔离环境确认同一 IP 的 TURN/TCP 3478 可用，使用服务端签发的短期凭据、原有配额、对端 ACL 和受限 UDP 中继端口。为每个启用的地址族部署相应的 coturn。网关只会向本机对应监听 IP 的 3478 发起连接，客户端无法选择上游。
-- 给独立监听 IP 配置有效的 IP SAN 证书。启用 443 后，HTTP/1.1 和无 ALPN 的连接仍走 WSS。只有协商 `stun.turn` 并以 TURN Allocate 开始的连接才进入中继。网关不代替 coturn 验证分配权限。
+- 给独立监听 IP 配置有效的 IP SAN 证书。启用 443 后，HTTP/1.1 和无 ALPN 的连接仍走 WSS。只有协商 `stun.turn` 并以 TURN Allocate 开始的连接才进入中继。网关不代替 coturn 验证分配权限。coturn 看到的 TCP 来源是网关本机，按公网来源限速需要在网关入口执行。
 - 桌面登录声明支持协商后，网关仅在原有短期 ICE 授权已包含匹配的 TURN/TCP 3478 时添加同 IP 的 TLS 候选。原有直连与中继候选继续保留。中继真实传输协议以会话诊断为准。关闭该选项后新登录不再获得 TLS 候选。
 - 禁止把测试 CA 加入系统信任库。执行 `python3 -B -m unittest deploy.test_desk_gateway deploy.test_desk_tls deploy.test_install_desk`。安装[隔离中继测试](../tests/turn-tls/README.md)的依赖以及设备网关使用的 cryptography 后，运行 `python3 -B tests/turn-tls/verify_gateway.py`。该流程使用随机回环端口、临时证书和两份短期授权。
