@@ -1,4 +1,4 @@
-use super::{Frame, Latest};
+use super::{capture::Storage, CapturedFrame, Frame, Latest};
 use crossbeam_channel::{bounded, Receiver, Select, Sender};
 use iris_protocol::Lane;
 use iris_wan::Login;
@@ -42,6 +42,8 @@ extern "C" {
     fn iris_signal(p: Handle, msg: *const u8, n: usize) -> i32;
     fn iris_send(p: Handle, id: *const u8, n: usize, msg: *const u8, len: usize, lane: i32) -> i32;
     fn iris_reset_video(p: Handle, id: *const u8, n: usize) -> i32;
+    #[cfg(any(target_os = "macos", windows))]
+    fn iris_native_frame(p: Handle, id: *const u8, n: usize, handle: Handle) -> i32;
     fn iris_frame(
         p: Handle,
         id: *const u8,
@@ -342,6 +344,15 @@ impl Peer {
     /// error. Already transmitted frames still need a receiver-side barrier.
     pub fn reset_video(&self, id: &str) -> Result<(), String> {
         check(unsafe { iris_reset_video(self.raw(), id.as_ptr(), id.len()) })
+    }
+    pub fn captured_frame(&self, id: &str, frame: &CapturedFrame) -> Result<(), String> {
+        match &frame.storage {
+            Storage::Packed(f) => self.frame(id, f),
+            #[cfg(any(target_os = "macos", windows))]
+            Storage::Native(f) => {
+                check(unsafe { iris_native_frame(self.raw(), id.as_ptr(), id.len(), f.0.as_ptr()) })
+            }
+        }
     }
     pub fn frame(&self, id: &str, f: &Frame) -> Result<(), String> {
         check(unsafe {

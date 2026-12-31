@@ -1,6 +1,6 @@
 //! Bounded retries for a desktop that goes idle after a single damage event.
 //! The session still owns the source, its permissions and the send decision.
-use crate::native::Frame;
+use crate::native::CapturedFrame;
 use std::time::{Duration, Instant};
 
 const DETAIL_WINDOW: Duration = Duration::from_secs(24);
@@ -12,7 +12,7 @@ const HARD_LIMIT: Duration = Duration::from_secs(36);
 const REFINE_WINDOW: Duration = Duration::from_secs(2);
 
 pub(crate) struct Refresh {
-    frame: Frame,
+    frame: CapturedFrame,
     expires: Instant,
     acknowledged: Option<Instant>,
     sent: Instant,
@@ -22,7 +22,7 @@ pub(crate) struct Refresh {
 }
 
 impl Refresh {
-    pub(crate) fn new(frame: Frame, now: Instant) -> Self {
+    pub(crate) fn new(frame: CapturedFrame, now: Instant) -> Self {
         Self {
             frame,
             expires: now + HARD_LIMIT,
@@ -74,7 +74,7 @@ impl Refresh {
         now: Instant,
         awaiting_ack: bool,
         decoded: Option<(i32, i32)>,
-    ) -> Option<&Frame> {
+    ) -> Option<&CapturedFrame> {
         let sample = slot.as_mut()?;
         let limit = sample.expires;
         let (end, interval_ms) = if awaiting_ack {
@@ -98,6 +98,7 @@ impl Refresh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native::Frame;
 
     fn source(start: Instant) -> Refresh {
         Refresh::new(
@@ -105,7 +106,8 @@ mod tests {
                 width: 16,
                 height: 16,
                 bytes: vec![128; 16 * 16 * 3 / 2].into(),
-            },
+            }
+            .into(),
             start,
         )
     }
@@ -200,7 +202,8 @@ mod tests {
                 width: size.0,
                 height: size.1,
                 bytes: vec![0; Frame::size(size.0, size.1).unwrap()].into(),
-            },
+            }
+            .into(),
             start,
         ));
         let mut tick = |seconds, decoded| {

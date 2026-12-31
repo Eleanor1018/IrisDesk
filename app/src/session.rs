@@ -5,7 +5,7 @@ use crate::{
     clipboard::Clipboard,
     devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
-    native::{Capture, Feedback, Frame, View},
+    native::{Capture, CapturedFrame, Feedback, Frame, View},
     protocol::{Action, EndReason, Message},
     refresh::Refresh,
     tools::{Bus, Command, Tools},
@@ -46,7 +46,7 @@ struct Session<'a> {
     tools: Option<Tools>,
     holding_video: bool,
     switching: Option<(Capture, u8, Instant)>,
-    first_frame: Option<Frame>,
+    first_frame: Option<CapturedFrame>,
     awaiting_screen: Option<Instant>,
     remote_end: Option<EndReason>,
     #[cfg(target_os = "macos")]
@@ -930,7 +930,9 @@ impl Session<'_> {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.transport.peer.frame(&self.transport.remote, &frame)?;
+            self.transport
+                .peer
+                .captured_frame(&self.transport.remote, &frame)?;
             self.refresh = Some(Refresh::new(frame, now));
             self.frames += 1;
         } else if let Some(frame) = Refresh::next(
@@ -945,7 +947,9 @@ impl Session<'_> {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.transport.peer.frame(&self.transport.remote, frame)?;
+            self.transport
+                .peer
+                .captured_frame(&self.transport.remote, frame)?;
         }
         Ok(())
     }
