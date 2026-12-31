@@ -84,14 +84,16 @@ impl Source {
         }
     }
 
-    /// Call only after draining fresh captures. None for the path means
-    /// blocked or stale feedback; discard immediately without retrying.
-    pub fn poll(&mut self, now: Instant, relay: Option<bool>) -> Option<Detail> {
-        let mut job = self.job.take()?;
-        let limit = budget(job.width, job.height, relay?);
-        if now >= job.expires {
+    /// Drain fresh captures first. Brief transport pressure pauses the work,
+    /// never its deadline. The caller rechecks expiry after OS permission checks.
+    pub fn poll(&mut self, now: Instant, relay: Option<bool>) -> Option<(Detail, Instant)> {
+        if now >= self.job.as_ref()?.expires {
+            self.cancel();
             return None;
         }
+        let relay = relay?;
+        let mut job = self.job.take()?;
+        let limit = budget(job.width, job.height, relay);
         let mut outgoing = None;
         match &mut job.stage {
             Stage::Scan(scan) => {
@@ -113,19 +115,23 @@ impl Source {
                     return None;
                 }
                 if *pulled {
-                    return Some(Detail::Tiles {
-                        screen: job.screen,
-                        sample: job.sample,
-                        width: job.width,
-                        height: job.height,
-                        size: bytes.len() as u16,
-                        pixels: Chunk::encode(bytes),
-                    });
+                    return Some((
+                        Detail::Tiles {
+                            screen: job.screen,
+                            sample: job.sample,
+                            width: job.width,
+                            height: job.height,
+                            size: bytes.len() as u16,
+                            pixels: Chunk::encode(bytes),
+                        },
+                        job.expires,
+                    ));
                 }
             }
         }
+        let expires = job.expires;
         self.job = Some(job);
-        outgoing
+        outgoing.map(|message| (message, expires))
     }
 }
 
