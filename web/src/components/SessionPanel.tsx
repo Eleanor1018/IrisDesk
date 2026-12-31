@@ -28,9 +28,10 @@ import {
   isValidPeerId,
   normalizeLinkStats,
   normalizePathDetail,
+  normalizeVideoTiming,
   sanitizeSensitiveText,
 } from '../api/backend';
-import type { Phase, RouteKind, Status } from '../api/backend';
+import type { Phase, Role, RouteKind, Status, TimingStat, VideoTiming } from '../api/backend';
 import {
   copyText,
   formatServerHost,
@@ -59,6 +60,19 @@ const SHORTCUTS: readonly [key: string, action: string][] = [
 ];
 
 const MIN_LINK_STATS_SAMPLES = 5;
+
+type VideoTimingStageKey = 'capture' | 'prepare' | 'encode' | 'decode' | 'present';
+
+const HOST_VIDEO_TIMING_STAGES: readonly (readonly [VideoTimingStageKey, string])[] = [
+  ['capture', '采集耗时'],
+  ['prepare', '预处理耗时'],
+  ['encode', '编码耗时'],
+];
+
+const VIEWER_VIDEO_TIMING_STAGES: readonly (readonly [VideoTimingStageKey, string])[] = [
+  ['decode', '解码耗时'],
+  ['present', '呈现耗时'],
+];
 
 /** Names assigned by the app until someone picks a recognizable one. */
 function isPlaceholderName(name: string, peerId: string): boolean {
@@ -184,6 +198,7 @@ export function SessionPanel({
     status.height > 0
       ? `${Math.round(status.width)} × ${Math.round(status.height)}`
       : '';
+  const videoTimingItems = buildVideoTimingItems(status.role, normalizeVideoTiming(status.videoTiming));
   const connectTiming = formatTimingMs(status.connectMs);
   const recoveryTiming = formatTimingMs(status.recoveryMs);
   const timingCount = (connectTiming ? 1 : 0) + (recoveryTiming ? 1 : 0);
@@ -201,6 +216,7 @@ export function SessionPanel({
     Boolean(resolutionText) ||
     hasLinkLatency ||
     hasPathChanges ||
+    videoTimingItems.length > 0 ||
     Boolean(connectTiming) ||
     Boolean(recoveryTiming);
   const showDiagBlock = !isReconnecting && (isStreaming || hasDiagnostics);
@@ -591,6 +607,15 @@ export function SessionPanel({
                   <dd className="diag-nowrap">{pathChangesText}</dd>
                 </div>
               ) : null}
+              {videoTimingItems.map((item, index) => (
+                <div
+                  key={item.key}
+                  className={`diag-cell diag-cell-meta${videoTimingSpanClass(index, videoTimingItems.length)}`}
+                >
+                  <dt>{item.label}</dt>
+                  <dd className="diag-nowrap">{item.value}</dd>
+                </div>
+              ))}
               {connectTiming ? (
                 <div className="diag-cell diag-cell-meta">
                   <dt>连接耗时</dt>
@@ -714,4 +739,48 @@ function formatTimingMs(ms: number): string {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   return minutes > 0 ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+}
+
+function buildVideoTimingItems(
+  role: Role,
+  videoTiming: VideoTiming | undefined,
+): { key: VideoTimingStageKey; label: string; value: string }[] {
+  if (!videoTiming) return [];
+  const stages =
+    role === 'host'
+      ? HOST_VIDEO_TIMING_STAGES
+      : role === 'viewer'
+        ? VIEWER_VIDEO_TIMING_STAGES
+        : [...HOST_VIDEO_TIMING_STAGES, ...VIEWER_VIDEO_TIMING_STAGES];
+  const items: { key: VideoTimingStageKey; label: string; value: string }[] = [];
+  for (const [key, label] of stages) {
+    const value = formatStageAvgMs(videoTiming[key]);
+    if (value) items.push({ key, label, value });
+  }
+  return items;
+}
+
+function videoTimingSpanClass(index: number, count: number): string {
+  if (count === 1) return ' diag-span';
+  if (count === 2) return ' diag-span-2';
+  if (count === 3 && index === 2) return ' diag-span-2';
+  if (count === 5 && index === 4) return ' diag-span';
+  return '';
+}
+
+function formatStageAvgMs(stat: TimingStat): string {
+  if (
+    !Number.isSafeInteger(stat.samples) ||
+    stat.samples <= 0 ||
+    !Number.isSafeInteger(stat.totalUs) ||
+    stat.totalUs < 0
+  ) {
+    return '';
+  }
+  const avgMs = stat.totalUs / stat.samples / 1000;
+  if (!Number.isFinite(avgMs) || avgMs < 0 || avgMs > 86_400_000) return '';
+  if (avgMs < 0.1) return '<0.1 ms';
+  const tenths = Math.round(avgMs * 10);
+  if (tenths < 100) return `${(tenths / 10).toFixed(1)} ms`;
+  return `${Math.round(avgMs)} ms`;
 }

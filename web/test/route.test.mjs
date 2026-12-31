@@ -34,3 +34,20 @@ test('diagnostics retain a zero median and discard incomplete or impossible wind
     assert.deepEqual(link({ ...window, ...invalid }), { samples: 0, medianMs: 0, p95Ms: 0, pathChanges: 1 });
   }
 });
+
+test('stage timings are optional and reject malformed per-stage counters independently', () => {
+  const capture = { samples: 5, totalUs: 7500, maxUs: 2200 };
+  assert.equal(normalizeStatus({}).videoTiming, undefined);
+  const videoTiming = normalizeStatus({
+    videoTiming: {
+      capture,
+      encode: { samples: 4, totalUs: Infinity },
+      prepare: { samples: 1.5, totalUs: 2 },
+      pixelBufferFrames: -3,
+    },
+  }).videoTiming;
+  assert.deepEqual(videoTiming.capture, capture);
+  assert.equal(videoTiming.encode.samples, 0);
+  assert.equal(videoTiming.prepare.samples, 0);
+  assert.equal(videoTiming.pixelBufferFrames, 0);
+});

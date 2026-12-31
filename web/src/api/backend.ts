@@ -41,6 +41,23 @@ export interface LinkStats {
   pathChanges: number;
 }
 
+export interface TimingStat {
+  samples: number;
+  totalUs: number;
+  maxUs: number;
+}
+
+export interface VideoTiming {
+  capture: TimingStat;
+  prepare: TimingStat;
+  encode: TimingStat;
+  decode: TimingStat;
+  present: TimingStat;
+  pixelBufferFrames: number;
+  scaledPixelBufferFrames: number;
+  materializedFrames: number;
+}
+
 export interface Status {
   phase: Phase;
   approvalId: string;
@@ -68,6 +85,7 @@ export interface Status {
   route: string;
   pathDetail?: string;
   linkStats?: LinkStats;
+  videoTiming?: VideoTiming;
   fps: number;
   rtt: number;
   width: number;
@@ -384,6 +402,8 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
         )
       : '';
 
+  const videoTiming = normalizeVideoTiming(raw.videoTiming);
+
   return {
     phase,
     role,
@@ -419,6 +439,7 @@ export function normalizeStatus(raw: Partial<Status> | null | undefined): Status
     route,
     pathDetail: normalizePathDetail(route, raw.pathDetail),
     linkStats: normalizeLinkStats(raw.linkStats),
+    ...(videoTiming ? { videoTiming } : {}),
     fps: typeof raw.fps === 'number' && Number.isFinite(raw.fps) ? raw.fps : 0,
     rtt: normalizeRttMs(raw.rtt, route),
     width: typeof raw.width === 'number' && Number.isFinite(raw.width) ? raw.width : 0,
@@ -498,6 +519,49 @@ export function normalizeLinkStats(value: unknown): LinkStats {
     return { samples: 0, medianMs: 0, p95Ms: 0, pathChanges };
   }
   return { samples: raw.samples, medianMs: raw.medianMs, p95Ms: raw.p95Ms, pathChanges };
+}
+
+function isNonNegSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function normalizeTimingStat(value: unknown): TimingStat {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { samples: 0, totalUs: 0, maxUs: 0 };
+  }
+  const raw = value as Partial<TimingStat>;
+  if (
+    !isNonNegSafeInt(raw.samples) ||
+    raw.samples === 0 ||
+    !isNonNegSafeInt(raw.totalUs) ||
+    (raw.maxUs !== undefined && !isNonNegSafeInt(raw.maxUs))
+  ) {
+    return { samples: 0, totalUs: 0, maxUs: 0 };
+  }
+  return {
+    samples: raw.samples,
+    totalUs: raw.totalUs,
+    maxUs: raw.maxUs ?? 0,
+  };
+}
+
+export function normalizeVideoTiming(value: unknown): VideoTiming | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const raw = value as Partial<VideoTiming>;
+  return {
+    capture: normalizeTimingStat(raw.capture),
+    prepare: normalizeTimingStat(raw.prepare),
+    encode: normalizeTimingStat(raw.encode),
+    decode: normalizeTimingStat(raw.decode),
+    present: normalizeTimingStat(raw.present),
+    pixelBufferFrames: isNonNegSafeInt(raw.pixelBufferFrames) ? raw.pixelBufferFrames : 0,
+    scaledPixelBufferFrames: isNonNegSafeInt(raw.scaledPixelBufferFrames)
+      ? raw.scaledPixelBufferFrames
+      : 0,
+    materializedFrames: isNonNegSafeInt(raw.materializedFrames) ? raw.materializedFrames : 0,
+  };
 }
 
 function normalizeRttMs(value: unknown, route: string): number {
