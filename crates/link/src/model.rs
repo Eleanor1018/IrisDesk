@@ -315,6 +315,7 @@ impl Status {
         if phase != Phase::Streaming {
             self.control_granted = false;
             self.clipboard_granted = false;
+            self.tools_available = false;
             self.clipboard_warning.clear();
         }
         if phase != Phase::Waiting {
@@ -431,6 +432,21 @@ mod tests {
         timing.start(t(1500));
         timing.presented(t(1700));
         assert_eq!((timing.connect_ms, timing.recovery_ms), (400, 600));
+    }
+
+    #[test]
+    fn reconnect_clears_live_tool_and_permission_status() {
+        let mut status = Status {
+            phase: Phase::Streaming,
+            tools_available: true,
+            control_granted: true,
+            clipboard_granted: true,
+            clipboard_warning: "previous".into(),
+            ..Default::default()
+        };
+        status.set(Phase::Connecting, "");
+        assert!(!status.tools_available && !status.control_granted && !status.clipboard_granted);
+        assert!(status.clipboard_warning.is_empty());
     }
 
     #[test]

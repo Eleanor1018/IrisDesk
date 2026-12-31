@@ -1,6 +1,7 @@
 //! The webview never supplies a path. Both dialogs and their results are
 //! scoped to a single transport and, for incoming files, one local offer.
 use crate::{
+    protocol::{Permission, Shortcut},
     tools::{Command, Snapshot},
     Controller,
 };
@@ -18,6 +19,9 @@ pub enum Action {
     Muted { enabled: bool },
     AllowSwitch { enabled: bool },
     Display { index: u8 },
+    RevokeControl {},
+    RevokeClipboard {},
+    Shortcut { id: Shortcut },
 }
 
 #[tauri::command]
@@ -66,6 +70,9 @@ fn run(app: AppHandle, token: String, action: Action) -> Result<(), String> {
         }
     }
     let command = match action {
+        Action::Shortcut { id } => return ep.shortcut(id),
+        Action::RevokeControl {} => return bus.revoke(&token, Permission::Control),
+        Action::RevokeClipboard {} => return bus.revoke(&token, Permission::Clipboard),
         Action::SendFile => {
             let Some(path) = app
                 .dialog()
@@ -102,4 +109,36 @@ fn run(app: AppHandle, token: String, action: Action) -> Result<(), String> {
         Action::Display { index } => Command::Display(index),
     };
     ep.send(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::value::{Error, MapDeserializer};
+
+    fn parse(fields: &[(&str, &str)]) -> Result<Action, Error> {
+        Action::deserialize(MapDeserializer::new(fields.iter().copied()))
+    }
+
+    #[test]
+    fn ipc_accepts_only_named_shortcuts_and_one_way_revocation() {
+        assert!(matches!(
+            parse(&[("kind", "revokeControl")]),
+            Ok(Action::RevokeControl {})
+        ));
+        assert!(matches!(
+            parse(&[("kind", "revokeClipboard")]),
+            Ok(Action::RevokeClipboard {})
+        ));
+        assert!(matches!(
+            parse(&[("kind", "shortcut"), ("id", "taskManager")]),
+            Ok(Action::Shortcut {
+                id: Shortcut::TaskManager
+            })
+        ));
+        assert!(parse(&[("kind", "revokeControl"), ("enabled", "true")]).is_err());
+        assert!(parse(&[("kind", "grantControl")]).is_err());
+        assert!(parse(&[("kind", "shortcut"), ("id", "ctrlAltDel")]).is_err());
+        assert!(parse(&[("kind", "shortcut"), ("id", "search"), ("keys", "raw")]).is_err());
+    }
 }

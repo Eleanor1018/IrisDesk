@@ -6,9 +6,10 @@ use crate::{
     devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, CapturedFrame, Feedback, Frame, View},
-    protocol::{Action, Detail, EndReason, Message},
+    protocol::{Action, DesktopProfile, Detail, EndReason, Message, Permission, Shortcut},
     refresh::Refresh,
-    tools::{Bus, Command, Tools},
+    shortcuts,
+    tools::{Bus, Command, Revocations, ToolAccess, Tools},
     transport::{Transport, ViewerLogin},
     Controller,
 };
@@ -44,6 +45,8 @@ struct Session<'a> {
     report_end: bool,
     bus: Bus,
     tools_enabled: bool,
+    live_tools: Option<DesktopProfile>,
+    revoked: Arc<Revocations>,
     tools: Option<Tools>,
     holding_video: bool,
     switching: Option<(Capture, u8, Instant)>,
@@ -80,6 +83,7 @@ struct Session<'a> {
 pub struct Setup {
     pub login: Option<ViewerLogin>,
     pub introduction: Option<crate::desk::Introduction>,
+    pub revoked: Arc<Revocations>,
 }
 
 pub fn run(
@@ -128,6 +132,8 @@ pub fn run(
         report_end: false,
         bus: app.state::<Controller>().tools.clone(),
         tools_enabled: false,
+        live_tools: None,
+        revoked: setup.revoked,
         tools: None,
         holding_video: false,
         switching: None,
@@ -234,10 +240,10 @@ pub fn run(
 
 // A saved control preference cannot replace this attempt's local approval
 // on Wayland. A view-only contact must never see a control-capable request.
-fn automatic_approval(access: Access, portal: bool) -> Option<Approval> {
+fn automatic_approval(access: Access, portal: bool, control_revoked: bool) -> Option<Approval> {
     let control = match access {
         Access::View => false,
-        Access::Control if !portal => true,
+        Access::Control if !portal => !control_revoked,
         _ => return None,
     };
     Some(Approval {
@@ -402,6 +408,7 @@ impl Session<'_> {
                     self.network_lost = true;
                     return Err(LOST.into());
                 }
+                self.apply_revocations(&app)?;
                 for msg in pending.drain(..) {
                     if stop.load(Ordering::Acquire) {
                         return Ok(());
@@ -449,7 +456,7 @@ impl Session<'_> {
                     }
                 }
                 if self.step == Step::Active
-                    && self.tools.is_some()
+                    && self.tools_enabled
                     && self.tick_tools(now, stop, &app)?
                 {
                     last_tick = SystemTime::now();
@@ -493,6 +500,7 @@ impl Session<'_> {
                 }
                 // Send input and heartbeats before potentially blocking on the
                 // platform clipboard or serializing a full file chunk.
+                self.apply_revocations(&app)?;
                 self.transport.flush()?;
                 if self.step == Step::Active && !self.bus.paused() && now >= clipboard_at {
                     self.poll_clipboard()?;
@@ -518,7 +526,7 @@ impl Session<'_> {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                if self.step == Step::Active {
+                if self.step == Step::Active && self.tools_enabled {
                     if let Some(tools) = &mut self.tools {
                         tools.queue_file(&mut self.transport, Instant::now())?;
                     }
@@ -526,6 +534,7 @@ impl Session<'_> {
                         self.queue_detail(stop)?;
                     }
                 }
+                self.apply_revocations(&app)?;
                 self.transport.flush()?;
                 // The viewer has presented the first frame and flushed its
                 // acknowledgement, or the host has received that acknowledgement.
@@ -552,7 +561,9 @@ impl Session<'_> {
         if !self.options.host() || self.step != Step::Approving {
             return Err(UNEXPECTED.into());
         }
-        if approval.clipboard && (self.portal || !self.share_clipboard) {
+        if (approval.control && self.revoked.contains(Permission::Control))
+            || (approval.clipboard && (self.portal || !self.share_clipboard))
+        {
             return Err(UNEXPECTED.into());
         }
         self.step = Step::Starting;
@@ -579,6 +590,9 @@ impl Session<'_> {
     }
 
     fn poll_clipboard(&mut self) -> Result<(), String> {
+        if self.revoked.contains(Permission::Clipboard) {
+            return Ok(());
+        }
         let Some(clipboard) = &mut self.clipboard else {
             return Ok(());
         };
@@ -644,13 +658,18 @@ impl Session<'_> {
                 check,
                 report_end,
                 desktop_tools,
+                live_tools,
                 ..
             } if host && self.step == Step::Connecting => {
                 self.report_end = report_end;
                 self.tools_enabled = desktop_tools;
+                self.live_tools =
+                    (desktop_tools && live_tools).then_some(DesktopProfile::RevokeOnly);
                 self.step = Step::Approving;
                 self.remote_mac = mac;
-                self.share_clipboard = clipboard && !self.portal;
+                self.share_clipboard =
+                    clipboard && !self.portal && !self.revoked.contains(Permission::Clipboard);
+                let control_revoked = self.revoked.contains(Permission::Control);
                 let id = self
                     .transport
                     .wire
@@ -664,12 +683,17 @@ impl Session<'_> {
                     }
                     crate::calls::check_access(call, app)?;
                     self.share_clipboard &= call.accepts_clipboard();
-                    if let Some(approval) = automatic_approval(call.access, self.portal) {
+                    if let Some(approval) =
+                        automatic_approval(call.access, self.portal, control_revoked)
+                    {
                         return self.approve(approval);
                     }
                 }
                 {
                     let mut status = self.status.lock().unwrap();
+                    // Paired retries already require a new clipboard decision
+                    // on a new call. A revoked keyboard cannot be re-approved here.
+                    status.view_only |= control_revoked;
                     status.request(self.share_clipboard, check)?;
                     status.approval_expires = Some(self.deadline);
                 }
@@ -687,6 +711,7 @@ impl Session<'_> {
                 self.status.lock().unwrap().peer_id = peer.to_owned();
                 self.screen = grant.screen;
                 self.tools_enabled = grant.desktop_tools;
+                self.live_tools = grant.live_tools;
                 self.decoded = grant.report_size.then_some((0, 0));
                 self.control = grant.control;
                 self.share_clipboard = grant.clipboard;
@@ -734,16 +759,26 @@ impl Session<'_> {
                     }
                 }
             }
+            Message::Revoke(permission)
+                if !host && self.step == Step::Active && self.live_tools.is_some() =>
+            {
+                self.revoke(permission, app)?;
+            }
+            // Revocation crosses input and clipboard packets already in
+            // flight, including from a legacy viewer. Keep streaming.
+            Message::Input(..) | Message::Shortcut(..)
+                if host && self.revoked.contains(Permission::Control) => {}
+            Message::Clipboard(_) if host && self.revoked.contains(Permission::Clipboard) => {}
             Message::Input(screen, action) if host && self.control => {
                 // Cursor packets can overtake the reliable first-presentation ACK.
-                if self.step != Step::Active
-                    || screen != self.screen
-                    || self.awaiting_screen.is_some()
-                    || self.bus.paused()
-                {
-                    return Ok(());
+                if self.can_inject(screen) {
+                    self.inject(action)?;
                 }
-                self.inject(action)?;
+            }
+            Message::Shortcut(screen, id) if host && self.control && self.live_tools.is_some() => {
+                if self.can_inject(screen) && self.switching.is_none() {
+                    self.shortcut(id)?;
+                }
             }
             msg @ (Message::File(_)
             | Message::Layout { .. }
@@ -754,6 +789,7 @@ impl Session<'_> {
             {
                 let tools = self.tools.as_mut().ok_or(UNEXPECTED)?;
                 if let Some(screen) = tools.receive(msg, self.screen)? {
+                    tools.shortcut_screen(None);
                     self.screen = screen;
                     self.awaiting_screen = Some(Instant::now());
                     self.decoded = Some((0, 0));
@@ -781,8 +817,27 @@ impl Session<'_> {
     }
     fn activate(&mut self) {
         self.step = Step::Active;
-        if self.tools_enabled {
-            self.tools = Some(Tools::open(self.bus.clone(), self.capture.as_ref()));
+        // Legacy and mobile viewers can never require the host to keep
+        // sharing input. The local-only endpoint accepts no peer tools.
+        if self.tools_enabled || (self.options.host() && (self.control || self.share_clipboard)) {
+            let access = if self.options.host() {
+                ToolAccess::Host {
+                    control: self.control,
+                    clipboard: self.share_clipboard,
+                    permissions_only: !self.tools_enabled,
+                }
+            } else {
+                ToolAccess::Viewer {
+                    profile: self.live_tools,
+                    screen: self.screen,
+                }
+            };
+            self.tools = Some(Tools::open(
+                self.bus.clone(),
+                self.capture.as_ref(),
+                access,
+                self.revoked.clone(),
+            ));
         }
         if let Some(call) = self.call.as_mut() {
             call.presented();
@@ -804,10 +859,97 @@ impl Session<'_> {
             },
         );
         status.control_granted = self.control;
-        status.tools_available = self.tools_enabled;
+        status.tools_available = self.tools.is_some();
         status.clipboard_granted = self.clipboard.is_some();
         status.clipboard_warning = self.clipboard_warning.into();
     }
+    fn apply_revocations(&mut self, app: &tauri::AppHandle) -> Result<(), String> {
+        if self.options.host() && self.step == Step::Active {
+            if self.control && self.revoked.contains(Permission::Control) {
+                self.revoke(Permission::Control, app)?;
+            }
+            if self.share_clipboard && self.revoked.contains(Permission::Clipboard) {
+                self.revoke(Permission::Clipboard, app)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn revoke(&mut self, permission: Permission, app: &tauri::AppHandle) -> Result<(), String> {
+        let host = self.options.host();
+        match permission {
+            Permission::Control if self.control => {
+                if host {
+                    // Confirm release before discarding the injector. The portal
+                    // drains its own queue and keeps only the video stream in use.
+                    self.pause_input()?;
+                    self.input.take();
+                    crate::desktop::revoke_control(app);
+                }
+                self.control = false;
+                self.live_tools = self.live_tools.map(|_| DesktopProfile::RevokeOnly);
+                let mut status = self.status.lock().unwrap();
+                status.control_granted = false;
+                if status.phase == Phase::Streaming {
+                    status.message = if host {
+                        "正在共享屏幕，对方只能观看"
+                    } else {
+                        "已连接，仅观看"
+                    }
+                    .into();
+                }
+            }
+            Permission::Clipboard if self.share_clipboard => {
+                self.share_clipboard = false;
+                self.clipboard.take();
+                self.clipboard_warning = "";
+                let mut status = self.status.lock().unwrap();
+                status.clipboard_granted = false;
+                status.clipboard_warning.clear();
+            }
+            _ => return Ok(()),
+        }
+        self.tools.as_mut().ok_or(UNEXPECTED)?.revoked(permission);
+        if !self.tools_enabled && !self.control && !self.share_clipboard {
+            self.tools.take();
+            self.status.lock().unwrap().tools_available = false;
+        }
+        self.transport.wire.discard(permission);
+        if host && self.live_tools.is_some() {
+            self.transport.send(Message::Revoke(permission))?;
+        }
+        Ok(())
+    }
+
+    fn input_ready(&self) -> bool {
+        self.control
+            && self.step == Step::Active
+            && self.awaiting_screen.is_none()
+            && !self.revoked.contains(Permission::Control)
+    }
+
+    fn can_inject(&self, screen: u64) -> bool {
+        self.input_ready() && self.screen == screen && !self.holding_video && !self.bus.paused()
+    }
+
+    fn shortcut(&mut self, id: Shortcut) -> Result<(), String> {
+        let Some(binding) = shortcuts::bindings(self.live_tools)
+            .iter()
+            .find(|b| b.id == id)
+        else {
+            return Ok(());
+        };
+        #[cfg(target_os = "linux")]
+        if self.portal {
+            let capture = self.capture.as_ref().ok_or(UNEXPECTED)?;
+            return binding.portal(|action| capture.portal_input(action, false));
+        }
+        self.input
+            .as_mut()
+            .ok_or(UNEXPECTED)?
+            .shortcut(binding.codes)
+    }
+
     fn inject(&mut self, action: Action) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         if self.portal {
@@ -872,6 +1014,10 @@ impl Session<'_> {
         }
         let mut tools = self.tools.take().ok_or(UNEXPECTED)?;
         while let Ok(cmd) = tools.messages().try_recv() {
+            if matches!(cmd, Command::Shortcut(..)) && !self.input_ready() {
+                tools.warn("当前无法发送快捷键".into());
+                continue;
+            }
             if let Command::Pause(ack) = cmd {
                 let _ = ack.try_send(self.prepare_dialog());
                 continue;
@@ -999,8 +1145,17 @@ impl Session<'_> {
                 self.dimensions = dims;
                 self.screen = rand::random();
                 let mut grant = Message::grant(self.control, self.share_clipboard, self.screen);
-                if let Message::Grant { desktop_tools, .. } = &mut grant {
+                if let Message::Grant {
+                    desktop_tools,
+                    live_tools,
+                    ..
+                } = &mut grant
+                {
                     *desktop_tools = self.tools_enabled;
+                    self.live_tools = self
+                        .live_tools
+                        .map(|_| shortcuts::local_profile(self.control));
+                    *live_tools = self.live_tools;
                 }
                 self.transport.send(grant)?;
                 self.phase(Phase::Connecting, "正在共享屏幕，等待对方显示首帧");
@@ -1076,13 +1231,11 @@ impl Session<'_> {
                     self.transport.send(Message::Presented(self.screen))?;
                     if self.awaiting_screen.take().is_none() {
                         self.activate();
+                    } else if let Some(tools) = &mut self.tools {
+                        tools.shortcut_screen(Some(self.screen));
                     }
                 }
-                Feedback::Input(a)
-                    if self.control
-                        && self.step == Step::Active
-                        && self.awaiting_screen.is_none() =>
-                {
+                Feedback::Input(a) if self.input_ready() => {
                     self.transport.send(Message::Input(self.screen, a))?
                 }
                 _ => {}
@@ -1106,13 +1259,21 @@ mod tests {
 
     #[test]
     fn portal_control_always_requires_this_attempts_local_confirmation() {
-        assert!(automatic_approval(Access::Ask, true).is_none());
-        assert!(automatic_approval(Access::Control, true).is_none());
+        assert!(automatic_approval(Access::Ask, true, false).is_none());
+        assert!(automatic_approval(Access::Control, true, false).is_none());
         for portal in [true, false] {
-            let watch = automatic_approval(Access::View, portal).unwrap();
+            let watch = automatic_approval(Access::View, portal, false).unwrap();
             assert!(!watch.control && !watch.clipboard);
         }
-        let direct = automatic_approval(Access::Control, false).unwrap();
+        let direct = automatic_approval(Access::Control, false, false).unwrap();
         assert!(direct.control && !direct.clipboard);
+    }
+
+    #[test]
+    fn recovery_cannot_restore_revoked_control_from_saved_access() {
+        let watch = automatic_approval(Access::Control, false, true).unwrap();
+        assert!(!watch.control && !watch.clipboard);
+        assert!(automatic_approval(Access::Control, true, true).is_none());
+        assert!(automatic_approval(Access::Ask, false, true).is_none());
     }
 }

@@ -73,6 +73,84 @@ fn viewer_rejects_escalation_identity_change_and_replayed_grant() {
 }
 
 #[test]
+fn shortcut_profiles_require_desktop_tools_and_a_control_grant() {
+    let grant = |tools, control, profile| {
+        let mut msg = Message::grant(control, true, 99);
+        if let Message::Grant {
+            desktop_tools,
+            live_tools,
+            ..
+        } = &mut msg
+        {
+            *desktop_tools = tools;
+            *live_tools = profile;
+        }
+        msg
+    };
+    for offered in [true, false] {
+        let mut step = Step::Connecting;
+        let (_, request) = step.request(true, true, offered).unwrap();
+        assert!(matches!(request, Message::Request { live_tools, .. } if live_tools == offered));
+        for (tools, control) in [(false, true), (true, false)] {
+            let invalid = grant(tools, control, Some(DesktopProfile::Mac));
+            assert!(step.grant(invalid, "", "", true, offered).is_err());
+        }
+        let profile = offered.then_some(DesktopProfile::RevokeOnly);
+        let valid = grant(offered, false, profile);
+        assert_eq!(
+            step.grant(valid, "", "", true, offered).unwrap().live_tools,
+            profile
+        );
+    }
+}
+
+#[test]
+fn a_new_transport_must_negotiate_its_own_shortcut_profile() {
+    use iris_protocol::Wire;
+    let roundtrip = |profile| {
+        let mut viewer = Wire::new(false, [4; 32]);
+        let mut host = Wire::new(true, [4; 32]);
+        let mut step = Step::Connecting;
+        let (_, request) = step.request(true, false, true).unwrap();
+        viewer.enqueue(request).unwrap();
+        viewer
+            .flush(|bytes, lane| {
+                assert!(matches!(
+                    host.read(bytes, lane)?,
+                    Some(Message::Request {
+                        live_tools: true,
+                        desktop_tools: true,
+                        ..
+                    })
+                ));
+                Ok(true)
+            })
+            .unwrap();
+        let mut grant = Message::grant(true, false, 7);
+        if let Message::Grant {
+            desktop_tools,
+            live_tools,
+            ..
+        } = &mut grant
+        {
+            *desktop_tools = true;
+            *live_tools = profile;
+        }
+        host.enqueue(grant).unwrap();
+        host.flush(|bytes, lane| {
+            let msg = viewer.read(bytes, lane)?.unwrap();
+            let granted = step.grant(msg, "", "", false, true)?;
+            assert_eq!(granted.live_tools, profile);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(step, Step::Granted);
+    };
+    roundtrip(Some(DesktopProfile::Windows));
+    roundtrip(None);
+}
+
+#[test]
 fn heartbeats_wait_for_handshake_and_do_not_extend_receive_deadline() {
     let now = Instant::now();
     let mut clock = Health::new(now);
