@@ -13,8 +13,13 @@ from unittest.mock import patch
 
 from websockets.asyncio.client import connect
 
-from . import desk_gateway as desk, desk_tls as tls
-from .test_ice6_bridge import offer, URLS, V4, V6
+if __package__:
+    from . import desk_gateway as desk, desk_tls as tls
+    from .test_ice6_bridge import offer, URLS, V4, V6
+else:
+    import desk_gateway as desk
+    import desk_tls as tls
+    from test_ice6_bridge import offer, URLS, V4, V6
 
 
 LOGIN = dict(type="login", ice_config_version=1, turn_tls=True, turn_tls_alpn=True)
