@@ -94,7 +94,7 @@ fn status(
     devices: State<Devices>,
     hub: State<calls::Hub>,
 ) -> Result<Status, String> {
-    let mut s = service.status.lock().unwrap().clone();
+    let mut s = service.status.lock().unwrap().snapshot();
     s.devices = devices.list()?;
     s.peers = devices.peers()?;
     s.directory = devices.directory()?;

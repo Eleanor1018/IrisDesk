@@ -58,6 +58,22 @@ fn shortcuts_release_prior_keys_and_drag_then_use_the_target_layout() {
 }
 
 #[test]
+fn failed_shortcut_must_pass_a_release_check_before_input_can_continue() {
+    let (mut input, trace) = fixture();
+    // Both downs succeed, then the target key fails to lift.
+    trace.borrow_mut().fail_after = Some(2);
+    assert!(input.shortcut(&[226, 43]).is_err());
+    assert_eq!(input.held, [map_key(43, false).unwrap()]);
+    trace.borrow_mut().fail_next = true;
+    assert!(input.pause().is_err());
+    assert!(!input.held.is_empty());
+    input.pause().unwrap();
+    assert!(input.held.is_empty());
+    input.shortcut(&[226, 43]).unwrap();
+    assert!(input.held.is_empty());
+}
+
+#[test]
 fn shortcuts_validate_before_pressing_and_unwind_partial_failures() {
     let (mut input, trace) = fixture();
     assert!(input.shortcut(&[226, 0]).is_err());
