@@ -40,7 +40,7 @@ fn decoded(f: &Frame) -> Frame {
 fn offer(source: &mut Source, frame: Frame, now: Instant, relay: bool) -> Option<Detail> {
     source.begin(SCREEN, frame, now, now + WINDOW);
     for _ in 0..160 {
-        let ready = source.poll(now, Some(relay));
+        let ready = source.poll(now, Some(relay)).map(|(msg, _)| msg);
         if source.job.is_none() || ready.is_some() {
             return ready;
         }
@@ -103,7 +103,7 @@ fn refine(source: &mut Source, original: Frame, base: Frame, relay: bool) -> (Fr
         panic!()
     };
     source.pull(screen, sample);
-    let msg = source.poll(now, Some(relay)).unwrap();
+    let (msg, _) = source.poll(now, Some(relay)).unwrap();
     assert!(source.poll(now, Some(relay)).is_none());
     let Message::Detail(tiles @ Detail::Tiles { size, .. }) =
         exchange(&mut host, &mut client, Message::Detail(msg), Lane::File)
@@ -184,12 +184,14 @@ fn fresh_capture_decode_timeout_or_pressure_cancels_only_the_refinement() {
             0 => source.cancel(),
             1 => {
                 assert!(source.poll(now, None).is_none());
+                assert!(source.poll(now + RESPONSE, None).is_none());
+                assert!(!source.pending());
             }
             2 => {
                 assert!(source.poll(now + RESPONSE, Some(false)).is_none());
             }
             _ => {
-                let mut msg = source.poll(now, Some(false)).unwrap();
+                let (mut msg, _) = source.poll(now, Some(false)).unwrap();
                 match case {
                     3 => {
                         viewer.present(Some(decoded(&f)), now);
@@ -222,6 +224,39 @@ fn fresh_capture_decode_timeout_or_pressure_cancels_only_the_refinement() {
         }
         assert!(source.poll(now, Some(false)).is_none());
     }
+}
+
+#[test]
+fn a_busy_control_tick_pauses_the_scan_and_the_pulled_packet_without_extending_expiry() {
+    let now = Instant::now();
+    let tick = Duration::from_millis(4);
+    let mut f = blank(128 * 64, 64);
+    glyph(&mut f, 0, 0);
+    let mut source = Source::default();
+    source.begin(SCREEN, f.clone(), now, now + WINDOW);
+    assert!(source.poll(now, Some(false)).is_none());
+    assert!(source.poll(now + tick, None).is_none());
+    assert!(source.pending());
+    let (Detail::Ready { screen, sample }, expiry) =
+        source.poll(now + tick * 2, Some(true)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(expiry, now + tick * 2 + RESPONSE);
+    source.pull(screen, sample);
+    assert!(source.poll(now + tick * 3, None).is_none());
+    let (Detail::Tiles { size, .. }, deadline) = source.poll(now + tick * 4, Some(true)).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(deadline, expiry);
+    assert!(size <= 2048);
+    assert!(!source.pending());
+
+    source.begin(SCREEN, f, now, now + tick);
+    assert!(source.poll(now, None).is_none());
+    assert!(source.poll(now + tick, None).is_none());
+    assert!(!source.pending());
 }
 
 #[test]

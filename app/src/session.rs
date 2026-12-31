@@ -752,7 +752,10 @@ impl Session<'_> {
                     let now = Instant::now();
                     if let Detail::Pull { screen, sample } = msg {
                         self.detail_source.pull(screen, sample);
-                    } else if let Some(relay) = self.detail_path(now) {
+                    } else if let Some(relay) = self
+                        .detail_path(now)
+                        .filter(|_| !self.transport.wire.congested())
+                    {
                         if let Some(reply) = self.detail_viewer.receive(msg, now, relay) {
                             self.transport.send(Message::Detail(reply))?;
                         }
@@ -1153,15 +1156,16 @@ impl Session<'_> {
         }
     }
 
-    fn detail_path(&self, now: Instant) -> Option<bool> {
-        if self.bus.paused()
+    fn detail_paused(&self) -> bool {
+        self.bus.paused()
             || self.holding_video
             || self.switching.is_some()
             || self.reopening.is_some()
             || self.awaiting_screen.is_some()
-            || !self.transport.wire.file_ready()
-            || self.tools.as_ref().is_some_and(Tools::transferring)
-        {
+    }
+
+    fn detail_path(&self, now: Instant) -> Option<bool> {
+        if self.detail_paused() || self.tools.as_ref().is_some_and(Tools::transferring) {
             return None;
         }
         self.transport.text_relay(now)
@@ -1170,13 +1174,23 @@ impl Session<'_> {
     // Lower priority than video, input, heartbeats and real file chunks.
     fn queue_detail(&mut self, stop: &AtomicBool) -> Result<(), String> {
         let now = Instant::now();
+        if self.decoded != Some(self.dimensions) || self.detail_paused() {
+            self.detail_source.cancel();
+            return Ok(());
+        }
         let path = self
             .detail_path(now)
-            .filter(|_| self.decoded == Some(self.dimensions));
-        if let Some(msg) = self.detail_source.poll(now, path) {
+            .filter(|_| self.transport.wire.file_ready());
+        if let Some((msg, expires)) = self.detail_source.poll(now, path) {
             self.capture.as_ref().ok_or(UNEXPECTED)?.check()?;
-            if !stop.load(Ordering::Acquire) && !self.bus.paused() {
+            let checked = Instant::now();
+            if checked < expires
+                && !stop.load(Ordering::Acquire)
+                && self.detail_path(checked) == path
+            {
                 self.transport.send(Message::Detail(msg))?;
+            } else {
+                self.detail_source.cancel();
             }
         }
         Ok(())
@@ -1188,7 +1202,9 @@ impl Session<'_> {
         };
         let frame = self.first_frame.take().or_else(|| capture.take());
         #[cfg(target_os = "linux")]
-        let frame = if self.transport.wire.text_tiles()
+        let frame = if self.step == Step::Active
+            && self.awaiting_screen.is_none()
+            && self.transport.wire.text_tiles()
             && self
                 .repeats
                 .duplicate(frame.as_ref().and_then(CapturedFrame::as_cpu), now)
