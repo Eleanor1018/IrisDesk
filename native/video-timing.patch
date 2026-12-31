@@ -1,0 +1,154 @@
+--- a/src/api/minirtc_types.h
++++ b/src/api/minirtc_types.h
+@@ -466,6 +466,16 @@
+   uint32_t rtp_packet_count;
+ } MiniRtcOutboundStats;
+
++// Local monotonic timings for completed desktop video frames only.
++typedef struct {
++  uint64_t samples, total_us, max_us;
++} MiniRtcVideoStage;
++
++typedef struct {
++  MiniRtcVideoStage prepare, encode, decode;
++  uint64_t pixel_buffer_frames, scaled_pixel_buffer_frames, materialized_frames;
++} MiniRtcVideoTiming;
++
+ /**
+  * @brief Per-media and aggregate transport statistics.
+  *
+@@ -503,6 +513,7 @@
+   /// Empty before selection, on direct paths, or when only the remote peer relays.
+   /// This is not the relay candidate's peer-side transport or the proxy tunnel.
+   char relay_protocol[8];
++  MiniRtcVideoTiming video_timing;
+ } MiniRtcNetTrafficStats;
+
+ /// Zero counters with unavailable RTT, for initial reports and cache resets.
+--- a/src/transport/ice_transport_controller.h
++++ b/src/transport/ice_transport_controller.h
+@@ -847,6 +847,11 @@
+   std::shared_ptr<PacedSender> paced_sender_ = nullptr;
+   std::string remote_user_id_;
+   bool offer_peer_ = false;
++  // A fresh controller isolates each remote and connection attempt. No
++  // codec, stream or application callbacks run with this mutex held.
++  std::mutex video_timing_mutex_;
++  MiniRtcVideoTiming video_timing_{};
++
+   void* user_data_ = nullptr;
+   std::atomic<bool> is_running_;
+
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -80,6 +80,15 @@
+                                                    : 0.10;
+   return static_cast<int>(
+       AllocateFecBudget(initial, transport_bps, 0.94).media_bitrate_bps);
++}
++
++using VideoClock = std::chrono::steady_clock;
++
++void RecordStage(MiniRtcVideoStage& stage, VideoClock::duration elapsed) {
++  const uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
++  ++stage.samples;
++  stage.total_us += us;
++  stage.max_us = std::max(stage.max_us, us);
+ }
+
+ bool UsesKeyframeSizeBudget(const MediaCodecConfig& config) {
+@@ -1500,9 +1509,12 @@
+         if (force_i_frame) self->FullIntraRequest(channel_name);
+         return;
+       }
++      const auto prepare_start = VideoClock::now();
++      const bool native_input = frame.NativeFrame() != nullptr;
+       bool needs_scaling =
+           target_width > 0 && target_height > 0 &&
+           (target_width < frame.Width() || target_height < frame.Height());
++      const bool resizing_input = needs_scaling;
+       if (needs_scaling && frame.NativeFrame() &&
+           context->codec->SupportsNativeFrameInput(frame.NativeFrame()->type) &&
+           context->codec->TryScaleNativeFrame(frame, target_width, target_height)) {
+@@ -1533,6 +1545,10 @@
+         }
+         frame = std::move(scaled_frame);
+       }
++      const auto prepare_time = VideoClock::now() - prepare_start;
++      const bool pixel_buffer = frame.NativeFrame() &&
++          frame.NativeFrame()->type == MiniRtcNativeVideoFrameCVPixelBuffer;
++      const bool materialized = native_input && !frame.NativeFrame();
+       int64_t queue_delay_ms = encode_queue->CurrentTaskQueueDelayMs();
+       if (force_i_frame) {
+         if (context->codec->ForceIdr() != 0) {
+@@ -1597,11 +1613,14 @@
+       const auto encode_start = sample_timings ? StageClock::now() : StageClock::time_point{};
+ #endif
+       frame.SetDetailRepeat(repeat);
++      const auto submitted = VideoClock::now();
+       [[maybe_unused]] const int encode_result = context->codec->Encode(
+           std::move(frame),
+           [weak_self, weak_context, channel_name, queue_delay_ms,
+-           settings_generation, is_first_callback = true](
++           settings_generation, is_first_callback = true, submitted,
++           prepare_time, pixel_buffer, resizing_input, materialized](
+               const EncodedFrame& encoded_frame) mutable -> int {
++            const auto completed = VideoClock::now();
+             auto self = weak_self.lock();
+             auto context = weak_context.lock();
+             if (!self || !context || !self->is_running_.load()) {
+@@ -1612,6 +1631,17 @@
+               std::shared_lock lock(self->stream_senders_mutex_);
+               if (context->video_settings_generation != settings_generation)
+                 return 0;
++            }
++            // Time through the first successful output, not just Encode()
++            // returning. The callback can be asynchronous or multi-layered.
++            if (is_first_callback) {
++              std::lock_guard guard(self->video_timing_mutex_);
++              auto& timing = self->video_timing_;
++              RecordStage(timing.prepare, prepare_time);
++              RecordStage(timing.encode, completed - submitted);
++              timing.pixel_buffer_frames += pixel_buffer;
++              timing.scaled_pixel_buffer_frames += pixel_buffer && resizing_input;
++              timing.materialized_frames += materialized;
+             }
+             const bool measure_encode_delay = is_first_callback;
+             is_first_callback = false;
+@@ -4055,11 +4085,13 @@
+         reservation->backlog->pending > limit) {
+       codec->RecoverAtKeyFrame();
+     }
++    const auto decode_start = VideoClock::now();
+     int num_frame_returned = codec->Decode(
+         std::move(received_frame),
+         [weak_self, on_receive_video, remote_user_id, channel_name,
+          user_data, weak_context = std::weak_ptr<StreamContext>(stream_context),
+-         reservation](const DecodedFrame* decoded_frame) {
++         reservation, decode_start](const DecodedFrame* decoded_frame) {
++          const auto completed = VideoClock::now();
+           auto stream_context = weak_context.lock();
+           if (!stream_context) return;
+           if (!decoded_frame) {
+@@ -4070,6 +4102,10 @@
+             return;
+           }
+           if (!reservation->AcceptOutput()) return;
++          if (auto owner = weak_self.lock()) {
++            std::lock_guard guard(owner->video_timing_mutex_);
++            RecordStage(owner->video_timing_.decode, completed - decode_start);
++          }
+           // Asynchronous decoders deliver here on their own thread, so keep
+           // the reset atomic rather than tied to the Decode call.
+           stream_context->decode_inputs_without_output.store(0, std::memory_order_relaxed);
+@@ -4707,6 +4743,10 @@
+
+ void IceTransportController::PopulateVideoCodecStats(
+     MiniRtcNetTrafficStats& stats) {
++  {
++    std::lock_guard guard(video_timing_mutex_);
++    stats.video_timing = video_timing_;
++  }
+   // Copy ownership before asking a backend for its name. Some backends query
+   // their worker thread, so never hold a stream lock while doing that work.
+   std::vector<std::shared_ptr<MediaCodec>> encoders, decoders;

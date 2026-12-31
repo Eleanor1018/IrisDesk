@@ -83,11 +83,24 @@ void stats(const char *, size_t, MiniRtcTraversalMode mode,
     return;
   const char *backend =
       s->video_encoder[0] ? s->video_encoder : s->video_decoder;
-  peer(p).emit(3, mode, id, n, backend, strnlen(backend, 128),
-               static_cast<int>(std::clamp(s->rtt_ms, -1.0, 60000.0)),
-               // Older libraries expose only control and cursor. Advertise
-               // the file stream only after the secure-ready callback.
-               media_path(mode, *s) | (s->srtp_active ? 0x10 : 0));
+  const size_t length = strnlen(backend, 128);
+  const int rtt = static_cast<int>(std::clamp(s->rtt_ms, -1.0, 60000.0));
+  // Older libraries expose only control and cursor. Advertise the file
+  // stream only after the secure-ready callback.
+  const int flags = media_path(mode, *s) | (s->srtp_active ? 0x10 : 0);
+#if defined(IRIS_DESKTOP)
+  if (s->srtp_active && (s->video_timing.encode.samples || s->video_timing.decode.samples)) {
+    // One event per stats report, never one per frame. Rust consumes a
+    // fixed prefix of 12 native-endian u64s followed by the backend name.
+    static_assert(sizeof(MiniRtcVideoTiming) == 12 * sizeof(uint64_t));
+    char report[sizeof(MiniRtcVideoTiming) + 128];
+    memcpy(report, &s->video_timing, sizeof(MiniRtcVideoTiming));
+    memcpy(report + sizeof(MiniRtcVideoTiming), backend, length);
+    peer(p).emit(9, mode, id, n, report, sizeof(MiniRtcVideoTiming) + length, rtt, flags);
+    return;
+  }
+#endif
+  peer(p).emit(3, mode, id, n, backend, length, rtt, flags);
 }
 } // namespace
 

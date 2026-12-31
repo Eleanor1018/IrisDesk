@@ -139,11 +139,55 @@ impl ConnectionTiming {
     }
 }
 
+/// Cumulative local measurements. A zero sample count means unavailable.
+/// Consumers can difference two snapshots without assuming a reporting rate.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StageTiming {
+    pub samples: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl StageTiming {
+    pub fn record(&mut self, duration: std::time::Duration) {
+        let us = duration.as_micros().min(u64::MAX as u128) as u64;
+        self.samples = self.samples.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+}
+
+/// Mirrors the fixed-size MiniRtcVideoTiming prefix in native/rtc.cpp.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CodecTiming {
+    pub prepare: StageTiming,
+    pub encode: StageTiming,
+    pub decode: StageTiming,
+    pub pixel_buffer_frames: u64,
+    pub scaled_pixel_buffer_frames: u64,
+    pub materialized_frames: u64,
+}
+
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTiming {
+    pub capture: StageTiming,
+    #[serde(flatten)]
+    pub codec: CodecTiming,
+    pub present: StageTiming,
+}
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     #[serde(flatten)]
     pub timing: ConnectionTiming,
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), serde(skip))]
+    pub video_timing: VideoTiming,
     pub directory: String,
     pub default_server: String,
     pub desk_available: bool,
@@ -333,6 +377,32 @@ mod tests {
         assert!(status.invite.is_empty() && status.invite_expires.is_none());
         assert_eq!(status.invite_remaining_secs, 0);
         assert!(status.phase == Phase::Connecting);
+    }
+
+    #[test]
+    fn video_stage_snapshots_keep_local_counts_and_units() {
+        let mut state = Status::default();
+        let timing = &mut state.video_timing;
+        for us in [0, 12, 7] {
+            timing.capture.record(std::time::Duration::from_micros(us));
+        }
+        timing
+            .codec
+            .encode
+            .record(std::time::Duration::from_millis(4));
+        timing.codec.pixel_buffer_frames = 1;
+        let snapshot = serde_json::to_value(state).unwrap();
+        let video = &snapshot["videoTiming"];
+        assert_eq!(
+            video["capture"],
+            serde_json::json!({"samples":3,"totalUs":19,"maxUs":12})
+        );
+        assert_eq!(video["encode"]["totalUs"], 4000);
+        assert_eq!(video["pixelBufferFrames"], 1);
+        for stage in ["prepare", "decode", "present"] {
+            assert_eq!(video[stage]["samples"], 0);
+        }
+        assert_eq!(snapshot["connectMs"], 0);
     }
 
     #[test]

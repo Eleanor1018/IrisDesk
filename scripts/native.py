@@ -60,6 +60,7 @@ def prepare(desktop=True):
     apply_patches("ice-early-turn.patch")
     apply_patches("smooth-latency.patch")
     apply_patches("direct-probe.patch")
+    apply_patches("video-timing.patch")
     original = subprocess.check_output(["git", "show", "HEAD:xmake.lua"], cwd=TREE)
     recipe = original + (NATIVE / "bridge.lua").read_bytes()
     config = TREE / "xmake.lua"

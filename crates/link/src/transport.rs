@@ -542,6 +542,7 @@ impl Transport {
                     path_detail,
                     rtt,
                     backend,
+                    codec,
                 } if remote == self.remote => {
                     if self.require_relay && !relay {
                         return Err("当前连接未使用指定的 TURN 中继".into());
@@ -560,6 +561,9 @@ impl Transport {
                     s.route = if relay { "TURN" } else { "P2P" }.into();
                     s.path_detail = path_detail;
                     s.rtt = rtt;
+                    if let (true, Some(timing)) = (secure, codec) {
+                        s.video_timing.codec = *timing;
+                    }
                     if !backend.is_empty() {
                         s.hardware = backend
                     }
