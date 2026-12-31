@@ -659,8 +659,7 @@ mod tests {
 
     #[test]
     fn renumbering_invalidates_switches_without_losing_revocations_or_leaking_new_displays() {
-        let mut host = Tools::open(Bus::default(), None);
-        host.state.host = true;
+        let mut host = Tools::open(Bus::default(), None, host_access(false), Arc::default());
         let panel = |id| {
             (
                 id,
@@ -673,7 +672,7 @@ mod tests {
         };
         host.replace_displays(vec![panel(1), panel(2)], 1);
         let old = host.bus.endpoint(&host.state.token).unwrap();
-        let mut viewer = Tools::open(Bus::default(), None);
+        let mut viewer = viewer_tools(Bus::default());
         let grant = host
             .command(Command::AllowSwitch(true), 47)
             .unwrap()
@@ -708,8 +707,7 @@ mod tests {
 
     #[test]
     fn unavailable_screen_suspends_selection_without_a_primary_fallback() {
-        let mut host = Tools::open(Bus::default(), None);
-        host.state.host = true;
+        let mut host = Tools::open(Bus::default(), None, host_access(false), Arc::default());
         let monitor = Monitor {
             width: 1280,
             height: 720,

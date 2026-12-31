@@ -1010,19 +1010,19 @@ impl Session<'_> {
         // Older clients cannot acknowledge an input coordinate change. Portal
         // ownership is never transferable to a new capture or desktop.
         let output = capture.output_id();
-        if self.portal || output == 0 || !self.tools_enabled || self.tools.is_none() || self.awaiting_screen.is_some() {
+        if self.portal
+            || output == 0
+            || !self.tools_enabled
+            || self.tools.is_none()
+            || self.awaiting_screen.is_some()
+        {
             return Err("显示器布局已变化，请重新连接并选择屏幕".into());
         }
         self.pause_input()?;
         self.reopening = Some((output, now));
         self.switching = None;
-        self.refresh = None;
-        self.detail_source = Default::default();
+        self.clear_source();
         self.decoded = None;
-        #[cfg(target_os = "linux")]
-        {
-            self.repeats = Default::default();
-        }
         self.first_frame = None;
         self.capture = None; // DXGI requires releasing the old duplication first.
         let revoke = self
