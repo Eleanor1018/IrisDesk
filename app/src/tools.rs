@@ -131,30 +131,43 @@ fn displays() -> Displays {
 // owns no capture, screen pixels, inputs or session handles. Dropping the
 // sender wakes it on shutdown, including while a static screen stays idle.
 struct DisplayWatch {
-    updates: Receiver<Displays>,
-    _stop: Sender<()>,
+    requests: Sender<Sender<Displays>>,
+    pending: Option<Receiver<Displays>>,
+    due: Instant,
 }
 
 impl DisplayWatch {
     fn start() -> Option<Self> {
-        let (tx, updates) = bounded(1);
-        let (stop, stopped) = bounded(0);
+        let (requests, jobs) = bounded::<Sender<Displays>>(1);
         std::thread::Builder::new()
             .name("iris-displays".into())
             .spawn(move || {
-                while let Err(crossbeam_channel::RecvTimeoutError::Timeout) =
-                    stopped.recv_timeout(Duration::from_secs(1))
-                {
-                    if tx.is_empty() && tx.try_send(displays()).is_err() {
-                        break;
-                    }
+                for reply in jobs {
+                    let _ = reply.try_send(displays());
                 }
             })
             .ok()?;
         Some(Self {
-            updates,
-            _stop: stop,
+            requests,
+            pending: None,
+            due: Instant::now() + Duration::from_secs(2),
         })
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<Displays> {
+        if let Some(pending) = &self.pending {
+            let list = pending.try_recv().ok()?;
+            self.pending = None;
+            return Some(list);
+        }
+        if now >= self.due {
+            self.due = now + Duration::from_secs(2);
+            let (reply, rx) = bounded(1);
+            if self.requests.try_send(reply).is_ok() {
+                self.pending = Some(rx);
+            }
+        }
+        None
     }
 }
 
@@ -278,24 +291,29 @@ impl Tools {
     }
 
     pub fn suspend_displays(&mut self, screen: u64) -> Message {
-        self.watch = None;
+        // Discard the pre-change result, not the worker. A blocked scan
+        // cannot fan out into another thread for every recovery attempt.
+        if let Some(watch) = &mut self.watch {
+            watch.pending = None;
+        }
         self.replace_displays(Vec::new(), 0);
         self.layout(screen)
     }
 
-    pub fn restored_display(&mut self, capture: &Capture) -> Result<u8, String> {
+    pub fn restored_display(&mut self, capture: &Capture) -> Option<u8> {
         let list = displays();
-        let index = list
-            .iter()
-            .position(|d| d.0 == capture.display_id())
-            .ok_or("原显示器已移除，已停止共享")? as u8;
-        self.watch = DisplayWatch::start();
+        let index = list.iter().position(|d| d.0 == capture.display_id())? as u8;
         self.replace_displays(list, index);
-        Ok(index)
+        Some(index)
     }
 
-    pub fn poll_displays(&mut self, capture: &Capture, screen: u64) -> Option<Message> {
-        let list = self.watch.as_ref()?.updates.try_recv().ok()?;
+    pub fn poll_displays(
+        &mut self,
+        capture: &Capture,
+        screen: u64,
+        now: Instant,
+    ) -> Option<Message> {
+        let list = self.watch.as_mut()?.poll(now)?;
         self.reconcile_displays(list, capture.display_id(), screen)
     }
 
@@ -477,6 +495,29 @@ impl Tools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suspended_scan_cannot_update_a_new_layout_or_spawn_another_worker() {
+        let now = Instant::now();
+        let mut host = Tools::open(Bus::default(), None);
+        let (requests, jobs) = bounded(1);
+        host.watch = Some(DisplayWatch {
+            requests,
+            pending: None,
+            due: now,
+        });
+        assert!(host.watch.as_mut().unwrap().poll(now).is_none());
+        let old = jobs.try_recv().unwrap();
+        host.suspend_displays(31);
+        assert!(old.try_send(Vec::new()).is_err());
+        let watch = host.watch.as_mut().unwrap();
+        assert!(watch.poll(now).is_none());
+        assert!(jobs.try_recv().is_err());
+        let later = now + Duration::from_secs(2);
+        assert!(watch.poll(later).is_none());
+        jobs.try_recv().unwrap().try_send(Vec::new()).unwrap();
+        assert_eq!(watch.poll(later), Some(Vec::new()));
+    }
 
     #[test]
     fn renumbering_invalidates_switches_without_losing_revocations_or_leaking_new_displays() {
