@@ -12,6 +12,8 @@ use std::{
 const DB_ERROR: &str = "无法访问本地地址簿";
 const BAD_NAME: &str = "请输入 1 到 40 个字符的备注，不能包含凭据或共享码";
 const BAD_URL: &str = "地址簿只能保存不含凭据或共享码的 WSS 地址";
+// Directory::connect and Directory::watch both reject larger subscriptions.
+const MAX_CONTACTS: usize = 128;
 
 pub struct Devices(Mutex<Connection>);
 
@@ -218,6 +220,18 @@ impl Devices {
         Ok(peers)
     }
 
+    /// Invalid legacy rows are hidden from IPC, but they still mean this is
+    /// an existing configuration. Never auto-enroll over those choices.
+    pub fn has_saved_routes(&self) -> Result<bool, String> {
+        self.connection()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices) OR EXISTS(SELECT 1 FROM peers)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| DB_ERROR.into())
+    }
+
     /// An empty saved value is an explicit opt-out, distinct from first run.
     pub fn directory_configured(&self) -> Result<bool, String> {
         self.connection()?
@@ -263,11 +277,24 @@ impl Devices {
     /// Profile aliases belong to this user, not to the peer's identity. Move
     /// only references to this profile. Never transfer unattended access.
     pub fn rebind_profile(&self, old: &str, new: &str) -> Result<bool, String> {
-        if old.is_empty() || old == new {
+        if !new.is_empty() && (old.is_empty() || old == new) {
             return Ok(false);
         }
         let mut connection = self.connection()?;
         let tx = connection.transaction().map_err(|_| DB_ERROR)?;
+        // An explicit clear before the first successful keyring login must
+        // not look like a clean install. Keep an independent directory intact.
+        if new.is_empty() {
+            tx.execute(
+                "INSERT INTO directory(slot,server) VALUES(1,'') ON CONFLICT(slot) DO NOTHING",
+                [],
+            )
+            .map_err(|_| DB_ERROR)?;
+        }
+        if old.is_empty() {
+            tx.commit().map_err(|_| DB_ERROR)?;
+            return Ok(false);
+        }
         let bound = tx
             .execute(
                 "UPDATE directory SET server=?2 WHERE slot=1 AND server=?1",
@@ -348,7 +375,14 @@ impl Devices {
     }
 
     pub fn ids(&self) -> Result<Vec<String>, String> {
-        Ok(self.peers()?.into_iter().map(|p| p.id).collect())
+        // Older versions could save more than the directory can watch. Keep
+        // those pairings on disk and subscribe to the most recent ones first.
+        Ok(self
+            .peers()?
+            .into_iter()
+            .take(MAX_CONTACTS)
+            .map(|p| p.id)
+            .collect())
     }
     pub fn check_target(&self, id: &str, endpoint: &str) -> Result<(), String> {
         // The saved endpoint is a shortcut. Choosing a different route for
@@ -362,14 +396,25 @@ impl Devices {
         Ok(())
     }
 
+    fn check_capacity(db: &Connection) -> Result<usize, String> {
+        let count = db
+            .query_row("SELECT count(*) FROM peers", [], |row| row.get(0))
+            .map_err(|_| DB_ERROR)?;
+        if count >= MAX_CONTACTS {
+            return Err("设备列表已满".into());
+        }
+        Ok(count)
+    }
+
     pub fn pin(&self, id: &str, name: &str, endpoint: &str) -> Result<(), String> {
         if !valid_peer_id(id) {
             return Err("无法保存此设备".into());
         }
         let address = peer_address(endpoint)?;
         let name = alias(name)?;
-        let count = self
-            .connection()?
+        let db = self.connection()?;
+        Self::check_capacity(&db)?;
+        let count = db
             .execute(
                 "INSERT INTO peers (id, name, endpoint) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
                 params![id, name, address],
@@ -402,14 +447,8 @@ impl Devices {
         }
         if !known {
             let address = public_address(server)?;
-            let count: usize = tx
-                .query_row("SELECT count(*) FROM peers", [], |row| row.get(0))
-                .map_err(|_| DB_ERROR)?;
-            // Keep the directory's 128-contact watch list usable. Every name
-            // is derived locally, including ties with user-chosen nicknames.
-            if count >= 128 {
-                return Err("设备列表已满".into());
-            }
+            let count = Self::check_capacity(&tx)?;
+            // Every name is derived locally, including ties with user-chosen nicknames.
             let base = format!("设备 {}", &id[..8]);
             for n in 0..=count {
                 let name = if n == 0 {
@@ -551,6 +590,37 @@ mod tests {
         assert_eq!(db.desktop_prefs().unwrap(), prefs);
         db.set_desktop_prefs(DesktopPrefs::default()).unwrap();
         assert_eq!(db.desktop_prefs().unwrap(), DesktopPrefs::default());
+    }
+
+    #[test]
+    fn manual_and_automatic_pairing_share_the_directory_limit() {
+        let db = memory();
+        let server = "wss://office.test:443";
+        db.set_directory(server).unwrap();
+        for i in 0..MAX_CONTACTS {
+            db.pin(&format!("{i:064x}"), &format!("Desk {i}"), server)
+                .unwrap();
+        }
+        let extra = "e".repeat(64);
+        assert!(db.pin(&extra, "Extra", server).is_err());
+        assert!(db.record_stream(&extra, server, true).is_err());
+        assert_eq!(db.peers().unwrap().len(), MAX_CONTACTS);
+
+        // A database written by an older build can already exceed the cap.
+        db.connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO peers VALUES (?1,'Extra',?2)",
+                [&extra[..], server],
+            )
+            .unwrap();
+        assert!(!db.record_stream(&extra, server, false).unwrap());
+        let roster = db.ids().unwrap();
+        assert_eq!(roster.len(), MAX_CONTACTS);
+        assert_eq!(roster[0], extra);
+        assert_eq!(db.peers().unwrap().len(), MAX_CONTACTS + 1);
+        db.forget_peer(&extra).unwrap();
+        assert_eq!(db.ids().unwrap().len(), MAX_CONTACTS);
     }
 
     #[test]
@@ -747,5 +817,6 @@ mod tests {
             )
             .unwrap();
         assert!(db.list().unwrap().is_empty());
+        assert!(db.has_saved_routes().unwrap());
     }
 }

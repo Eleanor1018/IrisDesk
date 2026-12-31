@@ -38,10 +38,15 @@ def identities():
         return source.read(64)
 
 
-def report(log):
+def report(log, handover):
     # Don't forward native logging, errors, identifiers, credentials or invitations.
     stages = (b"registered", b"wrong-code", b"approved-control", b"replay-denied",
-              b"reverse-view", b"paired-redial", b"complete")
+              b"reverse-view")
+    if handover:
+        stages += (b"restored", b"paired-redial", b"paired-recovered", b"revoked")
+    else:
+        stages += (b"paired-redial",)
+    stages += (b"complete",)
     passed = 0
     for line in log.splitlines():
         if passed < len(stages) and line == b"DESK " + stages[passed]:
@@ -63,16 +68,16 @@ def exercise(binary, repo, temp, origin, seeds, mode, ca=None):
             [binary, "desk-" + mode], cwd=temp, input=seeds, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240)
     except subprocess.TimeoutExpired as exc:
-        report(exc.stdout or b"")
+        report(exc.stdout or b"", mode == "handover")
         return False
-    return report(child.stdout) and not child.returncode
+    return report(child.stdout, mode == "handover") and not child.returncode
 
 
-async def loopback(repo, temp, target):
+async def loopback(repo, temp, target, handover):
     import io
     import sqlite3
     import ssl
-    from contextlib import closing, ExitStack, redirect_stdout
+    from contextlib import AsyncExitStack, closing, ExitStack, redirect_stdout
     import verify
     if sys.version_info < (3, 11):
         sys.exit("Use Python 3.11+ for the desk gateway")
@@ -87,7 +92,7 @@ async def loopback(repo, temp, target):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(temp / "api.crossdesk.cn_bundle.crt", temp / "api.crossdesk.cn.key")
     upstream = ssl.create_default_context(cafile=str(ca))
-    network = verify.Network(None, None, False, None, False)
+    network = verify.Network(handover, None, False, None, False)
     signal, presence = str(temp / "s.sock"), str(temp / "p.sock")
 
     async def client(binary, repo, temp, ca, wss, network):
@@ -100,24 +105,42 @@ async def loopback(repo, temp, target):
 
         async with await asyncio.start_unix_server(route("signal"), signal), \
                    await asyncio.start_unix_server(route("presence"), presence):
-            passed = await asyncio.to_thread(exercise, binary, repo, temp, origin, os.urandom(64),
-                                             "relay", ca)
-            if not passed:
+            mode = "handover" if handover else "relay"
+            task = asyncio.create_task(asyncio.to_thread(
+                exercise, binary, repo, temp, origin, os.urandom(64), mode, ca))
+            if handover:
+                marker = temp / "cut-turn"
+                while not task.done() and not marker.exists():
+                    await asyncio.sleep(.01)
+                if not task.done():
+                    await network.interrupt()
+            if not await task:
                 raise RuntimeError("Loopback desktop check failed")
+            if handover == "stall" and not network.discarded:
+                raise RuntimeError("No traffic discarded on the old route")
 
     with closing(sqlite3.connect(":memory:")) as db:
         gate = gateway.Gateway(gateway.Registry(db, os.urandom(32)), signal, presence)
-        async with gate.listen(verify.IP, 0, tls) as listener:
+        async with gate.listen(verify.IP, 0, tls) as listener, AsyncExitStack() as stack:
+            if handover:
+                # Include /desk-v1 in the outage without terminating TLS
+                # or changing the gateway's authentication logic.
+                port = verify.local_port(listener)
+                network.connections["gateway"] = set()
+
+                async def front(reader, writer):
+                    await verify.bridge(reader, writer, port, network, "gateway")
+
+                listener = await stack.enter_async_context(await asyncio.start_server(front, verify.IP, 0))
             origin = f"wss://{verify.IP}:{verify.local_port(listener)}"
             await asyncio.to_thread(build, repo, temp, target, None, True, local_desk_origin=origin)
-            with ExitStack() as relay:
-                # The fixture normally prints the listener address at startup.
-                with redirect_stdout(io.StringIO()):
-                    ice = relay.enter_context(fixture.relay(argparse.Namespace(turn=True, check=False)))
-                await verify.run(repo, temp, target, fixture, ice, network, ca=ca, client=client)
-            count, = db.execute("SELECT COUNT(*) FROM devices WHERE paired=1 AND banned=0").fetchone()
-            if count != 2:
-                raise RuntimeError("Missing mutual pairing confirmation")
+            # The fixture normally prints the listener address at startup.
+            with redirect_stdout(io.StringIO()):
+                ice = stack.enter_context(fixture.relay(argparse.Namespace(turn=True, check=False)))
+            await verify.run(repo, temp, target, fixture, ice, network, ca=ca, client=client)
+            counts = db.execute("SELECT COUNT(*), SUM(paired=1 AND banned=0) FROM devices").fetchone()
+            if counts != (2, 2):
+                raise RuntimeError("Expected exactly two mutually paired registrations")
             print("PASS mutual pairing persisted")
 
 
@@ -128,11 +151,15 @@ def main():
     action.add_argument("--build-only", action="store_true", help="offline build, no registration")
     action.add_argument("--live", action="store_true", help="register two test clients and run three sessions")
     parser.add_argument("--mode", choices=("auto", "relay"), help="live route policy (default auto)")
+    parser.add_argument("--handover", choices=("drop", "stall"),
+                        help="interrupt all loopback routes during paired redial")
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--no-build", action="store_true", help="use a matching prebuilt live fixture")
     args = parser.parse_args()
     if args.loopback and args.mode:
         parser.error("--loopback always uses the isolated TURN relay")
+    if args.handover and not args.loopback:
+        parser.error("--handover requires --loopback")
     args.mode = args.mode or "auto"
     if args.no_build and not args.live:
         parser.error("--no-build requires --live")
@@ -150,7 +177,7 @@ def main():
         temp = Path(work)
         target = (args.target_dir or temp / "target").resolve()
         if args.loopback:
-            asyncio.run(loopback(repo, temp, target))
+            asyncio.run(loopback(repo, temp, target, args.handover))
             return
         if not args.no_build:
             build(repo, temp, target, None, args.mode == "relay", live=True)

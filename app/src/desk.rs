@@ -245,7 +245,7 @@ pub fn reconfigure(app: &AppHandle) {
             .profile
             .lock()
             .unwrap()
-            .supports_desk(base, &db)
+            .prepare_desk(base, &db)
             .unwrap_or(false)
     });
     controller.lobby.reset(available);

@@ -148,9 +148,16 @@ impl Profile {
         Ok(saved)
     }
 
+    /// Reconcile an interrupted rotation before the webview decides whether
+    /// to start the device-number worker. Directory login runs asynchronously.
+    pub fn prepare_desk(&self, base: &str, db: &crate::Devices) -> Result<bool, String> {
+        self.directory_for_startup(db)?;
+        self.supports_desk(base, db)
+    }
+
     /// A custom route, an explicit opt-out or a damaged profile always wins.
     /// Recognize the old personal deployment ONLY on the same authority.
-    pub fn supports_desk(&self, base: &str, db: &crate::Devices) -> Result<bool, String> {
+    fn supports_desk(&self, base: &str, db: &crate::Devices) -> Result<bool, String> {
         if !self.load_error.is_empty() || !base.starts_with("wss://") || base[6..].contains('/') {
             return Ok(false);
         }
@@ -159,8 +166,7 @@ impl Profile {
             return Ok(false);
         }
         if self.address.is_empty() {
-            return Ok(db.list()?.is_empty()
-                && db.peers()?.is_empty()
+            return Ok(!db.has_saved_routes()?
                 && matches!(self.file.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound));
         }
         let base = iris_directory::endpoint(base)?;
@@ -377,6 +383,73 @@ mod tests {
         assert_eq!(db.peers().unwrap()[0].endpoint, reopened.name());
         db.set_directory("").unwrap();
         assert!(reopened.directory_for_startup(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn first_pairing_and_interrupted_rotation_recover_in_one_restart() {
+        use crate::model::Access;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.sqlite");
+        let base = "wss://desk.test:8443";
+        let original = format!("{base}/d/{}", "a".repeat(64));
+        let replacement = format!("{base}/d/{}", "b".repeat(64));
+        let peer = "c".repeat(64);
+        {
+            let db = crate::Devices::open(&path).unwrap();
+            let mut p = Profile::open(dir.path());
+            assert!(p.prepare_desk(base, &db).unwrap());
+            p.enroll(base, &original, &db, false).unwrap();
+            assert!(db.record_stream(&peer, p.name(), true).unwrap());
+            db.rename_peer(&peer, "Office").unwrap();
+            db.set_access(&peer, Access::Control).unwrap();
+        }
+        {
+            let db = crate::Devices::open(&path).unwrap();
+            let mut p = Profile::open(dir.path());
+            assert!(p.prepare_desk(base, &db).unwrap());
+            p.enroll(base, &original, &db, false).unwrap();
+            assert_eq!(db.access(&peer).unwrap(), Access::Control);
+            // Simulate exit after persisting the new route but before SQLite.
+            p.save(&replacement).unwrap();
+            assert_ne!(db.directory().unwrap(), p.name());
+        }
+        let db = crate::Devices::open(&path).unwrap();
+        let mut p = Profile::open(dir.path());
+        assert!(p.prepare_desk(base, &db).unwrap());
+        p.enroll(base, &replacement, &db, false).unwrap();
+        assert_eq!(db.directory().unwrap(), p.name());
+        let peers = db.peers().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].id, peer);
+        assert_eq!(peers[0].name, "Office");
+        assert_eq!(peers[0].endpoint, p.name());
+        assert_eq!(peers[0].access, Access::Ask);
+    }
+
+    #[test]
+    fn clearing_a_profile_before_first_login_does_not_restart_enrollment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.sqlite");
+        let base = "wss://desk.test:8443";
+        {
+            let db = crate::Devices::open(&path).unwrap();
+            let mut p = Profile::open(dir.path());
+            p.save("wss://private.test/my-service").unwrap();
+            assert!(!p.prepare_desk(base, &db).unwrap());
+            // A locked keychain can prevent the first directory login.
+            assert!(!db.directory_configured().unwrap());
+            p.replace("", &db).unwrap();
+            assert!(!p.prepare_desk(base, &db).unwrap());
+        }
+        let db = crate::Devices::open(&path).unwrap();
+        let mut p = Profile::open(dir.path());
+        assert!(db.directory_configured().unwrap());
+        assert!(db.directory().unwrap().is_empty());
+        assert!(!p.prepare_desk(base, &db).unwrap());
+        db.set_directory("wss://independent.test").unwrap();
+        p.replace("", &db).unwrap();
+        assert_eq!(db.directory().unwrap(), "wss://independent.test:443");
+        assert!(!p.prepare_desk(base, &db).unwrap());
     }
 
     #[test]

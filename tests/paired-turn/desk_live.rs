@@ -24,6 +24,29 @@ fn device(dir: &Path, seed: [u8; 32], mode: desk::Mode) -> AppHandle {
     app
 }
 
+fn close_device(app: &AppHandle) {
+    desk::configure_desk(app.clone(), desk::Mode::Lan);
+    let controller = app.state::<Controller>();
+    controller.shutdown(true);
+    controller.lobby.reset(false);
+    app.state::<calls::Hub>().clear();
+}
+
+fn reopen(app: AppHandle, dir: &Path, seed: [u8; 32]) -> AppHandle {
+    close_device(&app);
+    drop(app);
+    let app = AppHandle::open_seeded(&dir.join("devices.sqlite"), seed);
+    *app.state::<Controller>().profile.lock().unwrap() = service::Profile::open(dir);
+    let saved = app.snapshot();
+    assert_eq!(saved.peers.len(), 1);
+    assert_eq!(saved.peers[0].access, Access::Ask);
+    assert!(!saved.directory.is_empty() && saved.directory == saved.default_server);
+    desk::reconfigure(&app);
+    restore_directory(app.clone());
+    desk::configure_desk(app.clone(), desk::Mode::Share);
+    app
+}
+
 fn published(s: &Status) -> bool {
     assert!(s.desk_error.is_empty() && s.service_error.is_empty());
     s.desk_connected
@@ -67,6 +90,7 @@ fn reject_code(host: &AppHandle, viewer: &AppHandle, pin: &str, relay: bool) -> 
 
 fn streaming(host: &AppHandle, viewer: &AppHandle, round: usize, relay: bool, control: bool) {
     let (hid, vid) = (host.id(), viewer.id());
+    let expected = if control { probe().to_vec() } else { vec![] };
     wait("verified media and contacts", host, viewer, |h, v| {
         for (s, peer) in [(h, &vid), (v, &hid)] {
             if s.phase != Phase::Streaming
@@ -84,12 +108,13 @@ fn streaming(host: &AppHandle, viewer: &AppHandle, round: usize, relay: bool, co
             let p = &s.peers[0];
             assert!(p.id == *peer && p.access == Access::Ask && p.endpoint == s.directory);
         }
-        PRESENTED.load(SeqCst) == round && RECEIVED.lock().unwrap().len() >= probe().len()
+        PRESENTED.load(SeqCst) == round && RECEIVED.lock().unwrap().len() >= expected.len()
     });
     assert_eq!(STARTS.load(SeqCst), round);
     assert_eq!(CAPTURES.load(SeqCst), 1);
     assert_eq!(INPUTS.load(SeqCst), usize::from(control));
-    assert!(*RECEIVED.lock().unwrap() == probe());
+    // Consume exactly this round's probe. Late events fail the next check.
+    assert_eq!(std::mem::take(&mut *RECEIVED.lock().unwrap()), expected);
     let (h, v) = (host.snapshot(), viewer.snapshot());
     println!("DESK media {} {}", h.route, v.route);
 }
@@ -103,8 +128,29 @@ fn approval(host: &AppHandle, viewer: &AppHandle, control: bool) -> Result<(), S
     confirm(host, viewer, control)
 }
 
-pub fn run(relay: bool) -> Result<(), String> {
+fn recover(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
+    let (h, v) = (host.snapshot(), viewer.snapshot());
+    assert!(h.desk_connected && v.desk_connected);
+    assert!(v.timing.connect_ms > 0 && v.timing.recovery_ms == 0);
+    std::fs::write("cut-turn", b"").unwrap();
+    wait("old control and capture released", host, viewer, |a, b| {
+        assert!(a.desk_pin.is_empty() && b.desk_pin.is_empty());
+        a.reconnecting && b.reconnecting && CAPTURES.load(SeqCst) == 0 && INPUTS.load(SeqCst) == 0
+    });
+    // No new user dial or PIN. The paired policy still requires approval,
+    // and the new round must honor the narrower view-only grant.
+    approval(host, viewer, false)?;
+    streaming(host, viewer, 4, true, false);
+    let resumed = viewer.snapshot();
+    assert!(!resumed.reconnecting && !host.snapshot().reconnecting);
+    assert_eq!(resumed.timing.connect_ms, v.timing.connect_ms);
+    assert!(resumed.timing.recovery_ms > 0);
+    Ok(())
+}
+
+pub fn run(relay: bool, handover: bool) -> Result<(), String> {
     let origin = desk::origin().ok_or("missing build origin")?;
+    assert!(!handover || relay && origin.starts_with("wss://127.0.0.1:"));
     assert!(std::env::var("IRISDESK_DESK_ORIGIN").as_deref() == Ok(origin));
     let mut seeds = [[0u8; 32]; 2];
     for seed in &mut seeds {
@@ -169,6 +215,22 @@ pub fn run(relay: bool) -> Result<(), String> {
     end(&viewer, &host, Role::Host);
     println!("DESK reverse-view");
 
+    let (host, viewer) = if handover {
+        let host = reopen(host, &root.path().join("host"), seeds[0]);
+        let viewer = reopen(viewer, &root.path().join("viewer"), seeds[1]);
+        wait("contacts restored", &host, &viewer, |a, b| {
+            published(a)
+                && published(b)
+                && a.desk_number == h.desk_number
+                && b.desk_number == v.desk_number
+                && a.peers[0].online
+                && b.peers[0].online
+        });
+        println!("DESK restored");
+        (host, viewer)
+    } else {
+        (host, viewer)
+    };
     calls::dial_peer(
         viewer.clone(),
         host.id(),
@@ -178,18 +240,53 @@ pub fn run(relay: bool) -> Result<(), String> {
         false,
         None,
     )?;
-    approval(&host, &viewer, false)?;
-    streaming(&host, &viewer, 3, relay, false);
-    end(&host, &viewer, Role::Viewer);
-    assert!(*RECEIVED.lock().unwrap() == probe());
+    approval(&host, &viewer, handover)?;
+    streaming(&host, &viewer, 3, relay, handover);
     println!("DESK paired-redial");
+    if handover {
+        recover(&host, &viewer)?;
+    }
+    end(&host, &viewer, Role::Viewer);
+    assert!(RECEIVED.lock().unwrap().is_empty());
+    if handover {
+        // A stalled /desk-v1 can time out after media has already resumed.
+        // Wait for both registrations to publish fresh codes on the new route.
+        wait("IDs republished", &host, &viewer, |a, b| {
+            a.desk_connected
+                && b.desk_connected
+                && published(a)
+                && published(b)
+                && a.desk_number == h.desk_number
+                && b.desk_number == v.desk_number
+        });
+        println!("DESK paired-recovered");
+        // Forgetting a contact must withdraw both direct access and visibility.
+        calls::set_access(host.clone(), viewer.id(), Access::Control)?;
+        assert_eq!(
+            host.state::<Devices>().access(&viewer.id())?,
+            Access::Control
+        );
+        forget_peer(viewer.id(), host.state(), host.state(), host.state())?;
+        wait("pairing revoked", &host, &viewer, |a, b| {
+            a.peers.is_empty() && b.peers.len() == 1 && !b.peers[0].online
+        });
+        assert!(host.state::<Devices>().access(&viewer.id()).is_err());
+        assert!(calls::dial_peer(
+            viewer.clone(),
+            host.id(),
+            Quality::Text,
+            true,
+            true,
+            false,
+            None
+        )
+        .is_err());
+        assert_eq!(STARTS.load(SeqCst), 4);
+        println!("DESK revoked");
+    }
 
     for (app, name) in [(&host, "host"), (&viewer, "viewer")] {
-        desk::configure_desk(app.clone(), desk::Mode::Lan);
-        let controller = app.state::<Controller>();
-        controller.shutdown(true);
-        controller.lobby.reset(false);
-        app.state::<calls::Hub>().clear();
+        close_device(app);
         let db = std::fs::read(root.path().join(name).join("devices.sqlite")).unwrap();
         for secret in [
             origin,
