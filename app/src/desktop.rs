@@ -246,6 +246,19 @@ fn update_share(app: &AppHandle, control: Option<bool>) {
             awake: awake::Guard::new(local.prefs.keep_awake),
         });
     }
+    refresh_tray(app);
+}
+
+/// Keep the existing awake guard and the stop-sharing menu item alive.
+pub fn revoke_control(app: &AppHandle) {
+    let state = app.state::<Desktop>();
+    if let Some(share) = &mut state.local.lock().unwrap().sharing {
+        share.control = false;
+    }
+    refresh_tray(app);
+}
+
+fn refresh_tray(app: &AppHandle) {
     // Never wait for the main thread during teardown. It may be joining the
     // media thread already. Read current state when the queued update runs.
     let handle = app.clone();
