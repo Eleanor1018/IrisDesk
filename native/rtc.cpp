@@ -1,5 +1,6 @@
 // A deliberately small C ABI. Neither Rust nor the webview sees MiniRTC
 // structs.
+#include "text_path.hpp"
 #include <algorithm>
 #include <cstring>
 #include <minirtc.h>
@@ -87,7 +88,8 @@ void stats(const char *, size_t, MiniRtcTraversalMode mode,
   const int rtt = static_cast<int>(std::clamp(s->rtt_ms, -1.0, 60000.0));
   // Older libraries expose only control and cursor. Advertise the file
   // stream only after the secure-ready callback.
-  const int flags = media_path(mode, *s) | (s->srtp_active ? 0x10 : 0);
+  const int flags = media_path(mode, *s) | (s->srtp_active ? 0x10 : 0) |
+                    (iris::text_path_ready(*s) ? 0x20 : 0);
 #if defined(IRIS_DESKTOP)
   if (s->srtp_active && (s->video_timing.encode.samples || s->video_timing.decode.samples)) {
     // One event per stats report, never one per frame. Rust consumes a

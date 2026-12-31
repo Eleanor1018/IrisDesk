@@ -194,6 +194,7 @@ pub struct Transport {
     connected: bool,
     secure: bool,
     latency: RttWindow,
+    text_path: Option<(Instant, bool)>,
     interrupted: bool,
     private_invite: Option<String>,
     paired_host: bool,
@@ -292,6 +293,7 @@ impl Transport {
             connected: false,
             secure: false,
             latency: RttWindow::default(),
+            text_path: None,
             interrupted: false,
             private_invite: None,
             paired_host: host && !o.expected_peer.is_empty(),
@@ -351,6 +353,12 @@ impl Transport {
     }
     pub fn ready(&self) -> bool {
         self.connected && self.secure
+    }
+    /// Some(true) uses the smaller relay budget. Never infer good conditions
+    /// from stale stats, a requested route or an older native bridge.
+    pub fn text_relay(&self, now: Instant) -> Option<bool> {
+        let (at, relay) = self.text_path?;
+        (now.saturating_duration_since(at) < Duration::from_secs(2)).then_some(relay)
     }
     pub fn send(&mut self, m: Message) -> Result<(), String> {
         self.wire.enqueue(m)
@@ -549,6 +557,7 @@ impl Transport {
                     relay,
                     secure,
                     file_stream,
+                    text_path,
                     path_detail,
                     rtt,
                     backend,
@@ -563,6 +572,7 @@ impl Transport {
                     if !secure {
                         continue;
                     }
+                    self.text_path = text_path.then(|| (Instant::now(), relay));
                     let mut s = self.status.lock().unwrap();
                     if !self.secure {
                         if file_stream {

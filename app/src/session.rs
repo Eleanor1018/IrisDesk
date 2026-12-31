@@ -6,7 +6,7 @@ use crate::{
     devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, CapturedFrame, Feedback, Frame, View},
-    protocol::{Action, EndReason, Message},
+    protocol::{Action, Detail, EndReason, Message},
     refresh::Refresh,
     tools::{Bus, Command, Tools},
     transport::{Transport, ViewerLogin},
@@ -14,6 +14,7 @@ use crate::{
 };
 use crossbeam_channel::Receiver;
 use iris_input::Input;
+use iris_link::detail;
 use iris_session::{Health, Step, HEARTBEAT};
 use std::{
     sync::{
@@ -66,6 +67,10 @@ struct Session<'a> {
     clipboard_warning: &'static str,
     deadline: Instant,
     refresh: Option<Refresh>,
+    detail_source: detail::Source,
+    detail_viewer: detail::Viewer,
+    #[cfg(target_os = "linux")]
+    repeats: crate::refresh::Repeats,
     frames: u32,
     dimensions: (i32, i32),
     // Last decoder size received (host) or reported (viewer). Never used for input.
@@ -109,7 +114,10 @@ pub fn run(
         clipboard_warning = "本次连接未开启剪贴板同步";
     }
     let local_id = identity.as_ref().map(|key| key.id());
-    let transport = Transport::open(&options, status.clone(), &stop, identity, setup.login)?;
+    let mut transport = Transport::open(&options, status.clone(), &stop, identity, setup.login)?;
+    if options.text() {
+        transport.wire.enable_text_tiles();
+    }
     let now = Instant::now();
     let mut session = Session {
         call,
@@ -143,6 +151,10 @@ pub fn run(
         clipboard_warning,
         deadline: now,
         refresh: None,
+        detail_source: Default::default(),
+        detail_viewer: Default::default(),
+        #[cfg(target_os = "linux")]
+        repeats: Default::default(),
         frames: 0,
         dimensions: (0, 0),
         decoded: None,
@@ -464,7 +476,7 @@ impl Session<'_> {
                         if let Some(capture) = &self.capture {
                             capture.take();
                         }
-                        self.refresh = None;
+                        self.clear_source();
                     } else {
                         self.upload(now, stop)?
                     }
@@ -509,6 +521,9 @@ impl Session<'_> {
                 if self.step == Step::Active {
                     if let Some(tools) = &mut self.tools {
                         tools.queue_file(&mut self.transport, Instant::now())?;
+                    }
+                    if self.detail_source.pending() {
+                        self.queue_detail(stop)?;
                     }
                 }
                 self.transport.flush()?;
@@ -706,6 +721,19 @@ impl Session<'_> {
             // The old reliable queue and the lossy input lane may overlap a
             // monitor change. They must never affect the new monitor.
             Message::Decoded(..) if host && self.step == Step::Active && self.tools_enabled => {}
+            Message::Detail(msg) if self.step == Step::Active => {
+                // Old bulk packets can race a reliable screen switch.
+                if msg.screen() == self.screen && self.awaiting_screen.is_none() {
+                    let now = Instant::now();
+                    if let Detail::Pull { screen, sample } = msg {
+                        self.detail_source.pull(screen, sample);
+                    } else if let Some(relay) = self.detail_path(now) {
+                        if let Some(reply) = self.detail_viewer.receive(msg, now, relay) {
+                            self.transport.send(Message::Detail(reply))?;
+                        }
+                    }
+                }
+            }
             Message::Input(screen, action) if host && self.control => {
                 // Cursor packets can overtake the reliable first-presentation ACK.
                 if self.step != Step::Active
@@ -730,6 +758,7 @@ impl Session<'_> {
                     self.awaiting_screen = Some(Instant::now());
                     self.decoded = Some((0, 0));
                     self.transport.peer.take();
+                    self.detail_viewer = Default::default();
                     self.view.as_ref().ok_or(UNEXPECTED)?.rearm();
                 }
             }
@@ -885,7 +914,7 @@ impl Session<'_> {
                     next.configure_input(input)?;
                 }
                 self.transport.peer.reset_video(&self.transport.remote)?;
-                self.refresh = None;
+                self.clear_source();
                 self.decoded = None;
                 self.screen = rand::random();
                 self.awaiting_screen = Some(now);
@@ -907,11 +936,60 @@ impl Session<'_> {
         self.tools = Some(tools);
         Ok(started_capture)
     }
+    fn clear_source(&mut self) {
+        self.refresh = None;
+        self.detail_source = Default::default();
+        #[cfg(target_os = "linux")]
+        {
+            self.repeats = Default::default();
+        }
+    }
+
+    fn detail_path(&self, now: Instant) -> Option<bool> {
+        if self.bus.paused()
+            || self.holding_video
+            || self.switching.is_some()
+            || self.awaiting_screen.is_some()
+            || !self.transport.wire.file_ready()
+            || self.tools.as_ref().is_some_and(Tools::transferring)
+        {
+            return None;
+        }
+        self.transport.text_relay(now)
+    }
+
+    // Lower priority than video, input, heartbeats and real file chunks.
+    fn queue_detail(&mut self, stop: &AtomicBool) -> Result<(), String> {
+        let now = Instant::now();
+        let path = self
+            .detail_path(now)
+            .filter(|_| self.decoded == Some(self.dimensions));
+        if let Some(msg) = self.detail_source.poll(now, path) {
+            self.capture.as_ref().ok_or(UNEXPECTED)?.check()?;
+            if !stop.load(Ordering::Acquire) && !self.bus.paused() {
+                self.transport.send(Message::Detail(msg))?;
+            }
+        }
+        Ok(())
+    }
+
     fn upload(&mut self, now: Instant, stop: &AtomicBool) -> Result<(), String> {
         let Some(capture) = &self.capture else {
             return Ok(());
         };
-        if let Some(frame) = self.first_frame.take().or_else(|| capture.take()) {
+        let frame = self.first_frame.take().or_else(|| capture.take());
+        #[cfg(target_os = "linux")]
+        let frame = if self.transport.wire.text_tiles()
+            && self
+                .repeats
+                .duplicate(frame.as_ref().and_then(CapturedFrame::as_cpu), now)
+        {
+            None
+        } else {
+            frame
+        };
+        if let Some(frame) = frame {
+            self.detail_source.cancel();
             // Wayland checks a worker-owned atomic, without a portal round trip.
             if self.portal {
                 capture.check()?;
@@ -940,10 +1018,25 @@ impl Session<'_> {
                 .captured_frame(&self.transport.remote, &frame)?;
             self.refresh = Some(Refresh::new(frame, now));
             self.frames += 1;
-        } else if let Some(frame) = Refresh::next(
+            return Ok(());
+        }
+        let awaiting = self.step == Step::Granted || self.awaiting_screen.is_some();
+        if self.step == Step::Active && !awaiting && self.transport.wire.text_tiles() {
+            if let Some((frame, expires)) = Refresh::settled(&mut self.refresh, now, self.decoded) {
+                if self.detail_path(now).is_some() {
+                    capture.check()?;
+                    if !stop.load(Ordering::Acquire) {
+                        self.detail_source
+                            .begin(self.screen, frame, Instant::now(), expires);
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if let Some(frame) = Refresh::next(
             &mut self.refresh,
             now,
-            self.step == Step::Granted || self.awaiting_screen.is_some(),
+            awaiting,
             self.decoded.filter(|_| self.options.text()),
         ) {
             if self.portal {
@@ -967,6 +1060,11 @@ impl Session<'_> {
             self.frames += 1;
             self.dimensions = (f.width, f.height);
         }
+        let next = if self.transport.wire.text_tiles() {
+            self.detail_viewer.present(next, Instant::now())
+        } else {
+            next
+        };
         view.tick(next)?;
         let events = view.events.clone();
         for e in events.try_iter() {
