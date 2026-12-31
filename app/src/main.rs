@@ -237,6 +237,7 @@ fn begin(
             let result: Result<(), String> =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut options = options;
+                    let revoked = Arc::new(tools::Revocations::default());
                     loop {
                         let login = if let Some(call) = paired.as_mut() {
                             let login = call.prepare(&mut options, &status, &stop)?;
@@ -258,6 +259,7 @@ fn begin(
                             session::Setup {
                                 login,
                                 introduction: introduction.take(),
+                                revoked: revoked.clone(),
                             },
                         )?;
                         if let session::Exit::Remote(reason) = exit {

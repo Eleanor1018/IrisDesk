@@ -2,7 +2,8 @@
 //! of the session they started in, never a pointer to a replacement session.
 use crate::{
     native::{audio, Capture},
-    protocol::{Message, Monitor},
+    protocol::{DesktopProfile, Message, Monitor, Permission, Shortcut},
+    shortcuts::{bindings, Binding},
     transfer::{FileStatus, Files},
     transport::Transport,
 };
@@ -26,6 +27,12 @@ const WRONG: &str = "当前会话未授权此操作";
 pub struct Snapshot {
     pub token: String,
     pub host: bool,
+    permissions_only: bool,
+    can_revoke_control: bool,
+    can_revoke_clipboard: bool,
+    shortcuts: &'static [Binding],
+    #[serde(skip)]
+    shortcut_screen: Option<u64>,
     pub file: Option<FileStatus>,
     audio: bool,
     muted: bool,
@@ -35,10 +42,40 @@ pub struct Snapshot {
     warning: String,
 }
 
+impl Snapshot {
+    fn allows_shortcut(&self, screen: u64, id: Shortcut) -> bool {
+        !self.host
+            && self.shortcut_screen == Some(screen)
+            && self.shortcuts.iter().any(|b| b.id == id)
+    }
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
     pub state: Snapshot,
     tx: Sender<Command>,
+    revoked: Arc<Revocations>,
+}
+
+/// Denials alone survive retries of this call. A new call starts empty.
+/// The IPC thread closes the gate even when the command mailbox is full.
+#[derive(Default)]
+pub struct Revocations {
+    control: AtomicBool,
+    clipboard: AtomicBool,
+}
+
+impl Revocations {
+    fn flag(&self, permission: Permission) -> &AtomicBool {
+        match permission {
+            Permission::Control => &self.control,
+            Permission::Clipboard => &self.clipboard,
+        }
+    }
+
+    pub fn contains(&self, permission: Permission) -> bool {
+        self.flag(permission).load(Ordering::Acquire)
+    }
 }
 
 pub enum Command {
@@ -50,12 +87,40 @@ pub enum Command {
     Muted(bool),
     AllowSwitch(bool),
     Display(u8),
+    Shortcut(u64, Shortcut),
 }
 
 impl Endpoint {
+    pub fn shortcut(&self, id: Shortcut) -> Result<(), String> {
+        self.send(Command::Shortcut(
+            self.state.shortcut_screen.ok_or(WRONG)?,
+            id,
+        ))
+    }
+
     pub fn send(&self, cmd: Command) -> Result<(), String> {
+        if self.state.permissions_only {
+            return Err(WRONG.into());
+        }
+        if let Command::Shortcut(screen, id) = cmd {
+            if !self.state.allows_shortcut(screen, id) {
+                return Err(WRONG.into());
+            }
+        }
         self.tx.try_send(cmd).map_err(|_| STALE.into())
     }
+}
+
+pub enum ToolAccess {
+    Host {
+        control: bool,
+        clipboard: bool,
+        permissions_only: bool,
+    },
+    Viewer {
+        profile: Option<DesktopProfile>,
+        screen: u64,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -72,6 +137,25 @@ impl Drop for DialogGuard {
 }
 
 impl Bus {
+    pub fn revoke(&self, token: &str, permission: Permission) -> Result<(), String> {
+        // Check the token and latch the denial under the same lock as Drop.
+        // A stale callback can never change a replacement transport.
+        let current = self.current.lock().unwrap();
+        let ep = current
+            .as_ref()
+            .filter(|e| e.state.token == token)
+            .ok_or(STALE)?;
+        let granted = match permission {
+            Permission::Control => ep.state.can_revoke_control,
+            Permission::Clipboard => ep.state.can_revoke_clipboard,
+        };
+        if !ep.state.host || !granted {
+            return Err(WRONG.into());
+        }
+        ep.revoked.flag(permission).store(true, Ordering::Release);
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Option<Snapshot> {
         self.current
             .lock()
@@ -111,6 +195,7 @@ pub struct Tools {
     bus: Bus,
     rx: Receiver<Command>,
     state: Snapshot,
+    shortcut_profile: Option<DesktopProfile>,
     files: Files,
     audio_id: Option<u64>,
     sender: Option<audio::Sender>,
@@ -135,15 +220,37 @@ impl Drop for Tools {
 }
 
 impl Tools {
-    pub fn open(bus: Bus, capture: Option<&Capture>) -> Self {
+    pub fn open(
+        bus: Bus,
+        capture: Option<&Capture>,
+        access: ToolAccess,
+        revoked: Arc<Revocations>,
+    ) -> Self {
         let (tx, rx) = bounded(8);
         let mut state = Snapshot {
             token: format!("{:032x}", rand::random::<u128>()),
-            host: capture.is_some(),
             ..Default::default()
         };
+        let mut shortcut_profile = None;
+        match access {
+            ToolAccess::Host {
+                control,
+                clipboard,
+                permissions_only,
+            } => {
+                state.host = true;
+                state.can_revoke_control = control;
+                state.can_revoke_clipboard = clipboard;
+                state.permissions_only = permissions_only;
+            }
+            ToolAccess::Viewer { profile, screen } => {
+                shortcut_profile = profile;
+                state.shortcuts = bindings(profile);
+                state.shortcut_screen = Some(screen);
+            }
+        }
         let mut ids = Vec::new();
-        if let Some(source) = capture.filter(|c| c.display_id() != 0) {
+        if let Some(source) = capture.filter(|c| !state.permissions_only && c.display_id() != 0) {
             let list = Capture::displays();
             if let Some(pos) = list.iter().position(|d| d.id == source.display_id()) {
                 state.selected = pos as u8;
@@ -160,11 +267,13 @@ impl Tools {
         *bus.current.lock().unwrap() = Some(Endpoint {
             state: state.clone(),
             tx,
+            revoked,
         });
         Self {
             bus,
             rx,
             state,
+            shortcut_profile,
             files: Files::default(),
             audio_id: None,
             sender: None,
@@ -174,6 +283,44 @@ impl Tools {
             publish_at: Instant::now(),
             next_file: Instant::now(),
             notify_after: Instant::now(),
+        }
+    }
+
+    pub fn revoked(&mut self, permission: Permission) {
+        match permission {
+            Permission::Control => {
+                self.state.can_revoke_control = false;
+                self.state.shortcuts = &[];
+                self.state.shortcut_screen = None;
+                self.shortcut_profile = None;
+            }
+            Permission::Clipboard => self.state.can_revoke_clipboard = false,
+        }
+        self.publish();
+    }
+
+    /// Hide the menu while rearming the viewer. A command already in the
+    /// mailbox keeps the generation of the frame that was on screen.
+    pub fn shortcut_screen(&mut self, screen: Option<u64>) {
+        self.state.shortcut_screen = screen;
+        self.state.shortcuts = if screen.is_some() {
+            bindings(self.shortcut_profile)
+        } else {
+            &[]
+        };
+        self.publish();
+    }
+
+    fn publish(&self) {
+        if let Some(ep) = self
+            .bus
+            .current
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|e| e.state.token == self.state.token)
+        {
+            ep.state = self.state.clone();
         }
     }
 
@@ -212,9 +359,19 @@ impl Tools {
     }
 
     pub fn command(&mut self, cmd: Command, screen: u64) -> Result<Option<Message>, String> {
+        if self.state.permissions_only {
+            return Err(WRONG.into());
+        }
         self.state.warning.clear();
         let mut message = None;
         match cmd {
+            Command::Shortcut(target, id)
+                if target == screen
+                    && !self.bus.paused()
+                    && self.state.allows_shortcut(screen, id) =>
+            {
+                message = Some(Message::Shortcut(screen, id));
+            }
             Command::Send(path) => self.files.start(path)?,
             Command::Accept(id, path) => self.files.accept(id, path)?,
             Command::Cancel(id) => self.files.cancel(id)?,
@@ -251,6 +408,9 @@ impl Tools {
 
     // Return the new display generation only for an actual screen change.
     pub fn receive(&mut self, msg: Message, current: u64) -> Result<Option<u64>, String> {
+        if self.state.permissions_only {
+            return Err(WRONG.into());
+        }
         match msg {
             Message::File(packet) => self.files.receive(packet),
             Message::Switch(screen, index) if self.state.host => {
@@ -351,16 +511,7 @@ impl Tools {
                 notify = true;
                 self.notify_after = now + Duration::from_secs(30);
             }
-            if let Some(ep) = self
-                .bus
-                .current
-                .lock()
-                .unwrap()
-                .as_mut()
-                .filter(|e| e.state.token == self.state.token)
-            {
-                ep.state = self.state.clone();
-            }
+            self.publish();
             self.publish_at = now + Duration::from_millis(75);
         }
         Ok(notify)
@@ -371,10 +522,31 @@ impl Tools {
 mod tests {
     use super::*;
 
+    fn viewer_tools(bus: Bus) -> Tools {
+        Tools::open(
+            bus,
+            None,
+            ToolAccess::Viewer {
+                profile: None,
+                screen: 44,
+            },
+            Arc::default(),
+        )
+    }
+
+    fn host_access(permissions_only: bool) -> ToolAccess {
+        ToolAccess::Host {
+            control: true,
+            clipboard: true,
+            permissions_only,
+        }
+    }
+
+    mod permissions;
+
     #[test]
     fn revoking_switch_access_clears_viewer_layout_and_pending_switches() {
-        let mut host = Tools::open(Bus::default(), None);
-        host.state.host = true;
+        let mut host = Tools::open(Bus::default(), None, host_access(false), Arc::default());
         host.ids = vec![100, 200];
         host.state.displays = vec![
             Monitor {
@@ -388,7 +560,7 @@ mod tests {
                 primary: false,
             },
         ];
-        let mut viewer = Tools::open(Bus::default(), None);
+        let mut viewer = viewer_tools(Bus::default());
         let toggle = |host: &mut Tools, flag| {
             host.command(Command::AllowSwitch(flag), 77)
                 .unwrap()
@@ -413,7 +585,7 @@ mod tests {
     #[test]
     fn prompt_failure_does_not_leave_input_frozen() {
         let bus = Bus::default();
-        let tools = Tools::open(bus.clone(), None);
+        let tools = viewer_tools(bus.clone());
         let ep = bus.endpoint(&tools.state.token).unwrap();
         let rx = tools.messages().clone();
         let reply = std::thread::spawn(move || {
@@ -430,7 +602,7 @@ mod tests {
     #[test]
     fn old_dialog_and_late_audio_do_not_survive_a_new_transport() {
         let bus = Bus::default();
-        let mut tools = Tools::open(bus.clone(), None);
+        let mut tools = viewer_tools(bus.clone());
         let token = bus.snapshot().unwrap().token;
         let old = bus.endpoint(&token).unwrap();
         tools.receive(Message::Sound(Some(22)), 1).unwrap();
@@ -446,7 +618,7 @@ mod tests {
         assert!(tools.command(Command::Audio(true), 1).is_err());
         assert!(tools.command(Command::AllowSwitch(true), 1).is_err());
         drop(tools);
-        let next = Tools::open(bus.clone(), None);
+        let next = viewer_tools(bus.clone());
         assert!(old.send(Command::Cancel(12)).is_err());
         assert!(bus.endpoint(&token).is_err());
         assert!(!next.state.audio);
