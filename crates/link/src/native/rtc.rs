@@ -418,6 +418,55 @@ mod tests {
     }
 
     #[test]
+    fn timed_and_route_only_stats_keep_the_same_flags_and_backend() {
+        let peer = Peer::new("", false, false, true, false).unwrap();
+        let ctx = std::ptr::from_ref(&*peer.ctx).cast_mut().cast();
+        for kind in [9, 3] {
+            let mut data = Vec::new();
+            if kind == 9 {
+                for field in 1u64..=12 {
+                    data.extend_from_slice(&field.to_ne_bytes());
+                }
+            }
+            data.extend_from_slice(b"VideoToolbox");
+            let result = unsafe {
+                notify(
+                    ctx,
+                    kind,
+                    1,
+                    b"id".as_ptr(),
+                    2,
+                    data.as_ptr(),
+                    data.len(),
+                    8,
+                    0x17,
+                )
+            };
+            assert_eq!(result, 0);
+            let Event::Stats {
+                remote,
+                relay,
+                secure,
+                file_stream,
+                path_detail,
+                rtt,
+                backend,
+                codec,
+                ..
+            } = peer.events.try_recv().unwrap()
+            else {
+                panic!("expected network stats")
+            };
+            assert!(secure && relay && file_stream);
+            assert_eq!(remote, "id");
+            assert_eq!(path_detail, "UDP");
+            assert_eq!(rtt, 8);
+            assert_eq!(backend, "VideoToolbox");
+            assert_eq!(codec.map(|c| c.encode.samples), (kind == 9).then_some(4));
+        }
+    }
+
+    #[test]
     fn path_requires_a_matching_selected_pair() {
         for (flags, relay, detail) in [
             (3, false, "IPv4"),

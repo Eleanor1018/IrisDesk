@@ -29,6 +29,8 @@ struct Output {
   }
 
   PackedFrame acquire(int width, int height) {
+    // The limit counts cached free buffers only. Acquire allocates when
+    // empty and never waits for outstanding references to be released.
     if (!pool)
       pool = minirtc::NativeNv12FramePool::Create(2);
     return PackedFrame(pool->Acquire(width, height));

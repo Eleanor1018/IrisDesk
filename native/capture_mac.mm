@@ -117,6 +117,7 @@ namespace iris_capture_mac {
 struct API_AVAILABLE(macos(14.0)) MacCapture {
     iris::capture::Output output{};
     iris::capture::Timing timing;
+    iris::capture::PixelBuffers pixels;
 
     IrisDisplay selected{};
     double expected_rotation = 0.0;
@@ -167,7 +168,7 @@ struct API_AVAILABLE(macos(14.0)) MacCapture {
             status.load(std::memory_order_acquire) != 0) {
             return;
         }
-        if (!iris::capture::deliver(output, pb, width, height)) {
+        if (!pixels.deliver(output, pb, width, height)) {
             fail_session();
             return;
         }
@@ -442,7 +443,7 @@ static void* start_capture(int fps, iris::capture::Output output,
             config.capturesAudio = NO;
             // Allow for a retained refresh, the latest sample and in-flight
             // encoding while ScreenCaptureKit produces the next surface.
-            config.queueDepth = output.native ? 5 : 3;
+            config.queueDepth = output.native ? iris::capture::PixelBuffers::queue_depth : 3;
             config.scalesToFit = NO;
 
             // If physical display has an odd dimension, crop 1 physical pixel instead of scaling.

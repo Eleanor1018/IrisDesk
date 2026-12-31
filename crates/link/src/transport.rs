@@ -582,7 +582,10 @@ impl Transport {
                         s.message = "加密通道已建立，等待对方确认".into();
                     }
                     self.latency.observe(&mut s, relay, path_detail, rtt);
-                    s.video_timing.codec = codec.map(|sample| *sample).unwrap_or_default();
+                    // A selected-pair change can report only the route, without timings.
+                    if let Some(timing) = codec {
+                        s.video_timing.codec = *timing;
+                    }
                     if !backend.is_empty() {
                         s.hardware = backend
                     }
@@ -644,6 +647,24 @@ mod tests {
         assert!(snapshot.route.is_empty() && snapshot.path_detail.is_empty());
         assert_eq!(snapshot.link_stats.samples, 0);
         assert_eq!(snapshot.rtt, -1);
+    }
+
+    #[test]
+    fn new_attempt_clears_all_video_stages_before_login() {
+        let state = Shared::default();
+        {
+            let mut previous = state.lock().unwrap();
+            previous.video_timing.codec.encode.samples = 17;
+            previous.video_timing.capture.samples = 19;
+            previous.video_timing.present.samples = 11;
+        }
+        // Wire::split rejects this locally, before peer creation or network I/O.
+        let viewer = options(false, "no-key".into(), "wss://unused.invalid", false);
+        assert!(Transport::new(&viewer, state.clone(), &AtomicBool::new(false), None).is_err());
+        let current = state.lock().unwrap();
+        assert_eq!(current.video_timing.capture.samples, 0);
+        assert_eq!(current.video_timing.codec.encode.samples, 0);
+        assert_eq!(current.video_timing.present.samples, 0);
     }
 
     #[test]

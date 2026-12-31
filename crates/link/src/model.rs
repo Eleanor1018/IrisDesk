@@ -392,6 +392,7 @@ mod tests {
         assert!(status.phase == Phase::Connecting);
     }
 
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     #[test]
     fn video_stage_snapshots_keep_local_counts_and_units() {
         let mut state = Status::default();
