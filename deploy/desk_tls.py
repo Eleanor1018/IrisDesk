@@ -185,11 +185,17 @@ class Connection(ServerConnection):
         super().__init__(*args, **kwargs)
         self.relay = relay
 
+    @staticmethod
+    def reject(transport):
+        # No WebSocket was initialized. Detach before aborting so asyncio
+        # cannot dispatch connection_lost into an uninitialized receiver.
+        transport.set_protocol(asyncio.Protocol())
+        transport.abort()
+
     def connection_made(self, transport):
         relay = self.relay
         if relay.closing:
-            transport.abort()
-            return
+            return self.reject(transport)
         ssl = transport.get_extra_info("ssl_object")
         if ssl is None or ssl.selected_alpn_protocol() != "stun.turn":
             return super().connection_made(transport)
@@ -197,8 +203,7 @@ class Connection(ServerConnection):
         key = rate_key(transport.get_extra_info("peername")[0])
         if (local not in relay.bindings or len(relay.running) >= 48
                 or relay.active[key] >= 12 or not relay.limit.allow(key)):
-            transport.abort()
-            return
+            return self.reject(transport)
         # Hand off before asyncio delivers application bytes. Keep
         # WebSocket and TURN backpressure and lifetimes independent.
         reader = asyncio.StreamReader()

@@ -130,6 +130,17 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_blocks_new_handshakes_even_before_listener_drains(self):
         await self.gateway.relay.close()
+        await self.check_rejection()
+
+    async def test_relay_limit_rejection_never_starts_websocket_cleanup(self):
+        with patch.object(self.gateway.relay.limit, "allow", return_value=False):
+            await self.check_rejection()
+
+    async def check_rejection(self):
+        loop = asyncio.get_running_loop()
+        errors = []
+        self.addCleanup(loop.set_exception_handler, loop.get_exception_handler())
+        loop.set_exception_handler(lambda _, context: errors.append(context))
         self.trust.set_alpn_protocols(["stun.turn"])
         reader, writer = await asyncio.open_connection("127.0.0.1", self.ports["127.0.0.1"], ssl=self.trust)
         try:
@@ -137,4 +148,6 @@ class Listeners(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await reader.read(1))
         finally:
             writer.close()
+        await asyncio.sleep(0)
         self.assertFalse(self.gateway.relay.running)
+        self.assertEqual(errors, [])
