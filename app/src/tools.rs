@@ -129,6 +129,7 @@ pub enum ToolAccess {
 pub struct Bus {
     current: Arc<Mutex<Option<Endpoint>>>,
     dialog: Arc<AtomicBool>,
+    pub(crate) clipboard_lane: Arc<Mutex<()>>,
 }
 
 pub struct DialogGuard(Arc<AtomicBool>);

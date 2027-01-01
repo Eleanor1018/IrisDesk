@@ -2,7 +2,7 @@
 //! with Tauri commands. Dropping the session releases keys before joining capture.
 use crate::{
     calls::{Call, Hub},
-    clipboard::Clipboard,
+    clipboard_worker::{Event as ClipboardEvent, Worker as ClipboardWorker},
     devices::Devices,
     model::{Access, Approval, Options, Phase, Shared},
     native::{Capture, CapturedFrame, Feedback, Frame, View},
@@ -85,7 +85,8 @@ struct Session<'a> {
     permission: Option<Receiver<bool>>,
     input: Option<Input>,
     capture: Option<Capture>,
-    clipboard: Option<Clipboard>,
+    stop: Arc<AtomicBool>,
+    clipboard: Option<ClipboardWorker>,
     view: Option<View>,
     transport: Transport,
     options: Options,
@@ -173,6 +174,7 @@ pub fn run(
         permission: None,
         input: None,
         capture: None,
+        stop: stop.clone(),
         clipboard: None,
         view: None,
         transport,
@@ -345,7 +347,6 @@ impl Session<'_> {
     ) -> Result<(), String> {
         // Scope the system activity guard to the currently presented stream.
         let mut sharing = None;
-        let mut clipboard_at = Instant::now();
         let mut stats_at = Instant::now();
         let mut health = Health::new(Instant::now());
         let mut check_at = Instant::now();
@@ -528,13 +529,11 @@ impl Session<'_> {
                 if stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                // Send input and heartbeats before potentially blocking on the
-                // platform clipboard or serializing a full file chunk.
+                // Send input and heartbeats before clipboard or file data.
                 self.apply_revocations(&app)?;
                 self.transport.flush()?;
-                if self.step == Step::Active && !self.bus.paused() && now >= clipboard_at {
-                    self.poll_clipboard()?;
-                    clipboard_at = now + Duration::from_millis(450);
+                if self.step == Step::Active && !self.bus.paused() {
+                    self.poll_clipboard(now)?;
                 }
                 if now.duration_since(stats_at) >= HEARTBEAT {
                     let capture = self.capture.as_ref().map(Capture::timing);
@@ -619,20 +618,30 @@ impl Session<'_> {
         self.start_capture()
     }
 
-    fn poll_clipboard(&mut self) -> Result<(), String> {
-        if self.revoked.contains(Permission::Clipboard) {
-            return Ok(());
-        }
+    fn poll_clipboard(&mut self, now: Instant) -> Result<(), String> {
         let Some(clipboard) = &mut self.clipboard else {
             return Ok(());
         };
-        let warning = match clipboard.poll() {
-            Ok(None) => return Ok(()),
-            Ok(Some(message)) => {
-                self.transport.send(message)?;
+        let warning = match clipboard.tick(now) {
+            None | Some(ClipboardEvent::Read(Ok(None))) => return Ok(()),
+            Some(ClipboardEvent::Read(Ok(Some(message)))) => {
+                if !self.revoked.contains(Permission::Clipboard)
+                    && !self.stop.load(Ordering::Acquire)
+                {
+                    self.transport.send(message)?;
+                }
                 ""
             }
-            Err(warning) => warning,
+            Some(ClipboardEvent::Read(Err(warning))) => warning,
+            Some(ClipboardEvent::Applied(success)) => {
+                let warning = if success {
+                    self.clipboard_warning
+                } else {
+                    "本次剪贴板同步失败"
+                };
+                self.status.lock().unwrap().clipboard_warning = warning.into();
+                return Ok(());
+            }
         };
         // A successful outbound copy must not erase an inbound write error.
         let mut status = self.status.lock().unwrap();
@@ -644,9 +653,14 @@ impl Session<'_> {
     }
 
     fn open_clipboard(&mut self) {
-        match Clipboard::new(self.call.is_some()) {
-            Ok(clipboard) => self.clipboard = Some(clipboard),
-            Err(_) => self.clipboard_warning = "无法访问本机剪贴板，本次连接未开启同步",
+        self.clipboard = ClipboardWorker::open(
+            self.call.is_some(),
+            self.bus.clone(),
+            self.stop.clone(),
+            self.revoked.clone(),
+        );
+        if self.clipboard.is_none() {
+            self.clipboard_warning = "无法访问本机剪贴板，本次连接未开启同步";
         }
     }
 
@@ -837,16 +851,8 @@ impl Session<'_> {
                 }
             }
             Message::Clipboard(text) if self.step == Step::Active && self.share_clipboard => {
-                // Local clipboard failures must not interrupt the media/input
-                // channel. Discard the failed write rather than overwriting a
-                // later local copy. Unsolicited messages remain invalid.
                 if let Some(clipboard) = &mut self.clipboard {
-                    let warning = if clipboard.apply(&text).is_ok() {
-                        self.clipboard_warning
-                    } else {
-                        "本次剪贴板同步失败"
-                    };
-                    self.status.lock().unwrap().clipboard_warning = warning.into();
+                    clipboard.apply(text);
                 }
             }
             _ => return Err(UNEXPECTED.into()),

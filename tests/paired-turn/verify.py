@@ -76,7 +76,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, desktop, native, vault};
     shutil.copy(HERE / "desk_live.rs", src)
     shutil.copy(HERE / "detail.rs", src)
     shutil.copy(HERE / "latency.rs", src)
-    for name in ("refresh.rs", "service.rs", "shortcuts.rs", "tools.rs", "transfer.rs"):
+    for name in ("clipboard_worker.rs", "refresh.rs", "service.rs", "shortcuts.rs", "tools.rs", "transfer.rs"):
         shutil.copy(app / name, src)
     wake = (app / "wake.rs").read_text().replace("#[tauri::command]", "")
     # Even a regression in relay authorization cannot send a LAN broadcast.
