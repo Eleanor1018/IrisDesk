@@ -31,6 +31,13 @@ enum DeskTests {
         var draft = ConnectionDraft()
         draft.paste("连接信息 IRIS1-012345678-ABCD234567 谢谢")
         precondition(draft.code == "IRIS1-012345678-ABCD234567" && draft.remote)
+        draft.name = "书房"
+        var retry = draft.retry
+        precondition(retry == ConnectionDraft(id: "012345678", name: "书房"))
+        precondition(retry.code == nil && retry.pin.isEmpty && retry.invite.isEmpty)
+        retry.pin = "ABCD234568"
+        precondition(retry.code == "IRIS1-012345678-ABCD234568")
+        precondition(retry.retry == draft.retry)
         draft.id = "01234567X"
         precondition(draft.code == nil && draft.pin == "ABCD234567")
         draft.id = "012345678"
@@ -41,6 +48,8 @@ enum DeskTests {
         precondition(!draft.remote && !draft.deviceMode && draft.code != nil)
         draft.paste("WAN1-abcdef0123456789")
         precondition(draft.remote && !draft.deviceMode && draft.code != nil)
+        precondition(draft.retry.code == nil && !draft.retry.deviceMode)
+        precondition(draft.retry.invite.isEmpty && draft.retry.pin.isEmpty)
         print("Desk entry and endpoint boundaries passed")
     }
 }

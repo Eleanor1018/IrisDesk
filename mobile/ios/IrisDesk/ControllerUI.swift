@@ -9,6 +9,8 @@ enum IrisPalette {
 @main
 struct IrisDeskApp: App {
     @StateObject private var session = SessionController()
+    @State private var draft = ConnectionDraft()
+    @State private var server = ""
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
@@ -16,7 +18,7 @@ struct IrisDeskApp: App {
             ZStack {
                 switch session.phase {
                 case .idle:
-                    ConnectView(session: session)
+                    ConnectView(session: session, server: $server, draft: $draft)
                 case .connecting:
                     ConnectingView(session: session)
                 case .presenting, .streaming:
@@ -33,6 +35,17 @@ struct IrisDeskApp: App {
             .onAppear {
                 session.foreground(true)
             }
+            .onChange(of: session.phase) { phase in
+                switch phase {
+                case .connecting:
+                    draft = draft.retry
+                case .streaming:
+                    draft = ConnectionDraft()
+                    server = ""
+                case .idle, .presenting:
+                    break
+                }
+            }
             .onChange(of: scenePhase) { newPhase in
                 switch newPhase {
                 case .active:
@@ -40,6 +53,8 @@ struct IrisDeskApp: App {
                 case .inactive:
                     session.suspendInput()
                 case .background:
+                    draft = ConnectionDraft()
+                    server = ""
                     session.foreground(false)
                 @unknown default:
                     break
@@ -51,8 +66,8 @@ struct IrisDeskApp: App {
 
 private struct ConnectView: View {
     @ObservedObject var session: SessionController
-    @State private var server = ""
-    @State private var draft = ConnectionDraft()
+    @Binding var server: String
+    @Binding var draft: ConnectionDraft
     @State private var showSettings = false
     @State private var forgetTarget: SavedComputer?
     @FocusState private var focus: ConnectionForm.Field?
@@ -104,8 +119,6 @@ private struct ConnectView: View {
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .background {
                 focus = nil
-                draft = ConnectionDraft()
-                server = ""
                 showSettings = false
                 forgetTarget = nil
             }
@@ -124,6 +137,8 @@ private struct ConnectView: View {
                 }
             }
         }
+        .onChange(of: draft) { _ in session.clearAttemptError() }
+        .onChange(of: server) { _ in session.clearAttemptError() }
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("IrisDesk")
         .toolbar {
@@ -160,6 +175,12 @@ private struct ConnectView: View {
 
     @ViewBuilder
     private var statusSections: some View {
+        if !session.storageWarning.isEmpty {
+            Section {
+                Label(session.storageWarning, systemImage: "exclamationmark.triangle.fill")
+                    .symbolRenderingMode(.multicolor)
+            }
+        }
         if !session.errorMessage.isEmpty {
             Section {
                 Label(session.errorMessage, systemImage: "exclamationmark.triangle.fill")
@@ -187,7 +208,7 @@ private struct ConnectView: View {
         guard let code = draft.code else { return }
         let alias = draft.remote ? draft.name.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         session.start(invite: code, server: server, name: alias)
-        if session.phase != .idle { draft = ConnectionDraft() }
+        if session.phase != .idle { draft = draft.retry }
     }
 
     private func computerRow(_ computer: SavedComputer) -> some View {

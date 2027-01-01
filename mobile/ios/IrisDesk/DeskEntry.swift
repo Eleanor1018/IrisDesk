@@ -65,7 +65,7 @@ enum DeskOrigin {
 
 /// Transient only. Keep a typed PIN while correcting the ID, but never
 /// submit an earlier target after an ambiguous or unsuccessful paste.
-struct ConnectionDraft {
+struct ConnectionDraft: Equatable {
     var deviceMode = true
     var id = ""
     var pin = ""
@@ -81,6 +81,15 @@ struct ConnectionDraft {
     }
 
     var remote: Bool { deviceMode || code?.hasPrefix("WAN1-") == true }
+
+    // Only non-secret fields may outlive a connection attempt. A host can
+    // consume a PIN before approval or before it has permission to capture.
+    var retry: Self {
+        var next = Self(deviceMode: deviceMode)
+        if deviceMode && DeskEntry.validID(id) { next.id = id }
+        if remote { next.name = name }
+        return next
+    }
 
     mutating func paste(_ text: String) {
         error = ""

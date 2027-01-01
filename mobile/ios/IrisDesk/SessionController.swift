@@ -56,6 +56,7 @@ final class SessionController: ObservableObject {
     @Published private(set) var phase: SessionPhase = .idle
     @Published private(set) var checkCode = ""
     @Published private(set) var errorMessage = ""
+    @Published private(set) var storageWarning = ""
     @Published var trackpad = false
     @Published private(set) var canControl = false
     @Published private(set) var epoch: UInt32 = 1
@@ -90,6 +91,10 @@ final class SessionController: ObservableObject {
     @Published private var acknowledged = false
     var confirmingPairing: Bool { acknowledged && pairing?.origin != nil }
 
+    func clearAttemptError() {
+        if phase == .idle && !errorMessage.isEmpty { errorMessage = "" }
+    }
+
     func foreground(_ value: Bool) {
         guard active != value else { return }
         active = value
@@ -121,12 +126,13 @@ final class SessionController: ObservableObject {
             switch result {
             case .success(let next):
                 self.storageReady = true
+                self.storageWarning = ""
                 self.install(next)
             case .failure(let error):
                 // A failed read must never be treated as an empty keychain.
                 if case .save = operation { self.storageReady = true }
                 self.damagedPairing = error as? DamagedPairing
-                self.errorMessage = error.localizedDescription
+                self.storageWarning = error.localizedDescription
             }
         }
     }
@@ -237,7 +243,7 @@ final class SessionController: ObservableObject {
 
     private func startDesk(code: String, number: String, server: String, alias: String) {
         guard storageReady else {
-            if errorMessage.isEmpty { errorMessage = "配对信息暂不可用，请稍后再试。" }
+            if storageWarning.isEmpty { errorMessage = "配对信息暂不可用，请稍后再试。" }
             return
         }
         let saved = profile.flatMap { DeskOrigin.base($0.server) }
@@ -357,7 +363,7 @@ final class SessionController: ObservableObject {
                                                    defaultName: request.defaultName)
                     store(.save(next))
                 } catch {
-                    errorMessage = error.localizedDescription
+                    storageWarning = error.localizedDescription
                 }
             }
             if phase != .streaming { phase = .streaming }
