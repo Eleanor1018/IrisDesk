@@ -9,6 +9,7 @@ mod wake_command;
 
 mod calls;
 mod clipboard;
+mod clipboard_worker;
 mod desk;
 mod devices;
 mod wake;

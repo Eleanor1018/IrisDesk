@@ -6,6 +6,9 @@ use crate::native::Frame;
 use std::time::{Duration, Instant};
 
 const DETAIL_WINDOW: Duration = Duration::from_secs(24);
+// Match MiniRTC's initial resolution recovery window when a large desktop
+// has made progress but has not yet crossed the 1080p bootstrap size.
+const LARGE_DETAIL_WINDOW: Duration = Duration::from_secs(30);
 const PROGRESS_WINDOW: Duration = Duration::from_secs(8);
 // Above MiniRTC's 1080p bootstrap size a resize can need a complete
 // bandwidth probe, a three-second confirmation window and a fresh IDR.
@@ -58,14 +61,25 @@ impl Refresh {
                     self.best_pixels = pixels;
                     self.progress = now;
                 }
-                let budget = acknowledged + DETAIL_WINDOW;
-                let progress_window = if self.best_pixels > 1920 * 1080 {
-                    LARGE_PROGRESS_WINDOW
+                // Price the source, not the downscaled preview. Otherwise the
+                // large-display grace period is unreachable on a slow ramp.
+                let large = i64::from(self.frame.width) * i64::from(self.frame.height)
+                    > 1920 * 1080
+                    && self.best_pixels > 0;
+                let (window, grace) = if large {
+                    (LARGE_DETAIL_WINDOW, LARGE_PROGRESS_WINDOW)
                 } else {
-                    PROGRESS_WINDOW
+                    (DETAIL_WINDOW, PROGRESS_WINDOW)
                 };
-                let end = budget.max(self.progress + progress_window);
-                (end, if now < budget { 100 } else { 125 })
+                let end = (acknowledged + window).max(self.progress + grace);
+                (
+                    end,
+                    if now < acknowledged + DETAIL_WINDOW {
+                        100
+                    } else {
+                        125
+                    },
+                )
             }
             None => (acknowledged + Duration::from_secs(6), 400),
         }
@@ -327,11 +341,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn high_dpi_waits_for_a_late_probe_without_refreshing_a_stalled_deadline() {
-        let start = Instant::now();
+    fn large_source(start: Instant) -> Refresh {
         let size = (2940, 1912);
-        let mut sample = Some(Refresh::new(
+        Refresh::new(
             Frame {
                 width: size.0,
                 height: size.1,
@@ -339,7 +351,37 @@ mod tests {
             }
             .into(),
             start,
-        ));
+        )
+    }
+
+    #[test]
+    fn relay_preview_below_1080p_can_still_reach_native_and_handoff() {
+        let start = Instant::now();
+        let mut sample = Some(large_source(start));
+        for (ms, size) in [
+            (750, (420, 274)),
+            (2975, (1032, 672)),
+            (5248, (1196, 778)),
+            (14923, (1386, 902)),
+            (26000, (1386, 902)),
+            (29500, (2940, 1912)),
+        ] {
+            assert!(Refresh::next(
+                &mut sample,
+                start + Duration::from_millis(ms),
+                false,
+                Some(size)
+            )
+            .is_some());
+        }
+        let ready = start + Duration::from_millis(31500);
+        assert!(Refresh::settled(&mut sample, ready, Some((2940, 1912))).is_some());
+    }
+
+    #[test]
+    fn high_dpi_waits_for_a_late_probe_without_refreshing_a_stalled_deadline() {
+        let start = Instant::now();
+        let mut sample = Some(large_source(start));
         let mut tick = |seconds, decoded| {
             Refresh::next(
                 &mut sample,

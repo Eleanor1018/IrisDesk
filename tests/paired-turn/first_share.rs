@@ -268,6 +268,33 @@ fn tools_roundtrip(
     println!("desktop tools: shortcut and live input revocation passed");
     Ok(expected)
 }
+
+fn revoke_during_slow_read(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
+    let read = mock::clipboard::delay_next_read();
+    read.recv_timeout(Duration::from_secs(10))
+        .expect("clipboard poll did not start");
+    let bus = &host.state::<Controller>().tools;
+    bus.revoke(
+        &bus.snapshot().unwrap().token,
+        protocol::Permission::Clipboard,
+    )?;
+    let progress = |label: &str| {
+        let before = viewer.snapshot().video_timing.codec.decode.samples;
+        wait(label, host, viewer, |h, v| {
+            h.phase == Phase::Streaming
+                && v.phase == Phase::Streaming
+                && !h.clipboard_granted
+                && !v.clipboard_granted
+                && v.video_timing.codec.decode.samples > before
+        });
+    };
+    progress("clipboard revoked and video advancing during blocked read");
+    read.recv_timeout(Duration::from_secs(10))
+        .expect("clipboard poll did not complete");
+    progress("video advancing after slow clipboard read");
+    Ok(())
+}
+
 fn relay_roundtrip(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
     let target = "11".repeat(32);
     for device in [host, viewer] {
@@ -522,7 +549,9 @@ pub fn run(server: &str, path: &str) -> Result<(), String> {
             && h.fps > 0
             && v.fps > 0
     });
+    revoke_during_slow_read(&host, &viewer)?;
     end(&host, &viewer, Role::Host);
+    assert!(!mock::clipboard::LATE_WRITE.load(SeqCst));
     mock::clipboard::BUSY.store(false, SeqCst);
     for paired in [false, true] {
         if paired {

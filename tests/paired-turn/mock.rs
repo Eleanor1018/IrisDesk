@@ -89,10 +89,22 @@ pub mod vault {
 
 pub mod clipboard {
     use super::*;
+    use crossbeam_channel::{bounded, Receiver, Sender};
     use iris_protocol::Message;
+    use std::time::Duration;
     pub static BUSY: AtomicBool = AtomicBool::new(false);
     pub static PAIRED: AtomicBool = AtomicBool::new(false);
     pub static WRITES: AtomicUsize = AtomicUsize::new(0);
+    pub static LATE_WRITE: AtomicBool = AtomicBool::new(false);
+    const LATE_TEXT: &str = "read before clipboard revocation";
+    static SLOW_READ: Mutex<Option<Sender<()>>> = Mutex::new(None);
+
+    pub fn delay_next_read() -> Receiver<()> {
+        let (tx, rx) = bounded(0);
+        *SLOW_READ.lock().unwrap() = Some(tx);
+        rx
+    }
+
     pub struct Clipboard(Option<String>);
     impl Clipboard {
         pub fn new(paired: bool) -> Result<Self, String> {
@@ -104,7 +116,14 @@ pub mod clipboard {
                 Ok(Self(Some("fixture clipboard".into())))
             }
         }
-        pub fn apply(&mut self, text: &str) -> Result<(), String> {
+        pub fn apply(&mut self, text: &str, allowed: impl FnOnce() -> bool) -> Result<(), String> {
+            if !allowed() {
+                return Err("clipboard permission ended".into());
+            }
+            if text == LATE_TEXT {
+                LATE_WRITE.store(true, SeqCst);
+                return Ok(());
+            }
             if BUSY.load(SeqCst) {
                 assert_eq!(text, "fixture clipboard");
                 return Err("clipboard busy".into());
@@ -115,6 +134,15 @@ pub mod clipboard {
             Ok(())
         }
         pub fn poll(&mut self) -> Result<Option<Message>, &'static str> {
+            let slow = SLOW_READ.lock().unwrap().take();
+            if let Some(gate) = slow {
+                // Rendezvous twice so revocation must complete while this read
+                // is still outstanding, regardless of scheduling or relay RTT.
+                gate.send_timeout((), Duration::from_secs(10)).unwrap();
+                std::thread::sleep(Duration::from_secs(3));
+                gate.send_timeout((), Duration::from_secs(10)).unwrap();
+                return Ok(Message::clipboard(LATE_TEXT.into()));
+            }
             Ok(self.0.take().and_then(Message::clipboard))
         }
     }

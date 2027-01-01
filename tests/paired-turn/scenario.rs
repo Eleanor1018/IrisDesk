@@ -9,6 +9,42 @@ mod detail;
 mod first_share;
 mod latency;
 
+// Only log fixed categories and counters. A Status contains private addresses,
+// invitations, device identities and errors returned by platform services.
+fn diagnostics(host: &Status, viewer: &Status) -> String {
+    fn phase(s: &Status) -> &'static str {
+        match s.phase {
+            Phase::Idle => "idle",
+            Phase::Starting => "starting",
+            Phase::Waiting => "waiting",
+            Phase::Connecting => "connecting",
+            Phase::Approval => "approval",
+            Phase::Streaming => "streaming",
+            Phase::Error => match s.message.as_str() {
+                "对方的会话发生错误，连接已结束" => "error:remote",
+                "未按时确认或收到首帧，已断开" => "error:first-frame",
+                "连接已中断，按键和权限已释放。请重新邀请" => {
+                    "error:interrupted"
+                }
+                "会话消息与当前授权状态不符" => "error:protocol",
+                "会话异常终止，请重新连接" => "error:panic",
+                _ => "error:other",
+            },
+        }
+    }
+    format!(
+        "host={} {}x{} viewer={} {}x{} presented={} repaired={}",
+        phase(host),
+        host.width,
+        host.height,
+        phase(viewer),
+        viewer.width,
+        viewer.height,
+        PRESENTED.load(SeqCst),
+        detail::REPAIRED.load(SeqCst)
+    )
+}
+
 fn wait(
     name: &str,
     host: &AppHandle,
@@ -38,7 +74,8 @@ fn wait_state(
         }
         assert!(
             h.phase != Phase::Error && v.phase != Phase::Error,
-            "session failed while waiting for {name}"
+            "session failed while waiting for {name}: {}",
+            diagnostics(&h, &v)
         );
         if check(&h, &v) {
             println!("PASS {name} ({:?})", start.elapsed());
@@ -46,7 +83,8 @@ fn wait_state(
         }
         assert!(
             start.elapsed() < Duration::from_secs(55),
-            "timeout waiting for {name}"
+            "timeout waiting for {name}: {}",
+            diagnostics(&h, &v)
         );
         std::thread::sleep(Duration::from_millis(10))
     }
@@ -206,7 +244,11 @@ fn main() -> Result<(), String> {
                                 );
                             }
                         }
-                        assert!(h.phase == Phase::Streaming && v.phase == Phase::Streaming);
+                        assert!(
+                            h.phase == Phase::Streaming && v.phase == Phase::Streaming,
+                            "text stream ended: {}",
+                            diagnostics(h, v)
+                        );
                         reported && detail::refined()
                     },
                 );

@@ -1,0 +1,131 @@
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -40,6 +40,7 @@
+ constexpr float kMaxNormalizedQpForUpgrade = 0.60f;
+ constexpr int64_t kInitialResolutionRecoveryMs = 30000;
+ constexpr int64_t kStaticDetailRefreshIntervalMs = 15000;
++constexpr int64_t kKeyframeSampleLifetimeMs = 30000;
+ // Rolling window shared by the encode queue delay and the encode stage timings
+ // below. File scope so the capture-side copy, which is measured before the
+ // frame reaches the encode queue, can use the same window.
+@@ -2706,6 +2707,21 @@
+   // A low source cadence alone cannot be corrected by reducing pixels.
+   if (!recover_cadence && !pacer_overload &&
+       !startup_critical_encode_backlog && !sustained_encode_backlog) {
++    // A low-cadence relay desktop has a dedicated still-IDR path. Do not
++    // run a competing motion trial while it is frozen or waiting for the
++    // next capacity window: its first IDR can dominate the sparse QP samples
++    // and roll back a healthy resize. Release this hold above 15 fps.
++    if (!keyframe_recovery && context->codec && relay_path_state_.load() == 1 &&
++        context->codec->SupportsLargeRelayKeyframes() &&
++        now_ms - context->source_resolution_initialized_ms < kInitialResolutionRecoveryMs &&
++        context->measured_capture_input_frame_rate > 0 &&
++        context->measured_capture_input_frame_rate <= 15 &&
++        (context->freeze_resolution ||
++         (context->last_static_detail_refresh_ms >= 0 &&
++          now_ms - context->last_static_detail_refresh_ms <
++              VideoAdaptationPolicy::UpgradeWindow::kWindowMs))) {
++      return;
++    }
+     // Sparse desktop updates rarely collect 15 new samples before the page
+     // changes again. Allow one measured step on a quiet, loss-free queue.
+     // Keep the ordinary trial, IDR byte check and rollback on resumed motion.
+@@ -3567,7 +3583,7 @@
+       if (UsesKeyframeSizeBudget(media_config_)) {
+         context->last_sent_keyframe = StreamContext::KeyframeResolutionRecovery{
+             static_cast<int>(encoded_frame.EncodedWidth()),
+-            static_cast<int>(encoded_frame.EncodedHeight()), now_ms + 30000,
++            static_cast<int>(encoded_frame.EncodedHeight()), now_ms + kKeyframeSampleLifetimeMs,
+             encoded_frame.Size() * kKeyframeProjectionMargin};
+         if (!limited && context->awaiting_budget_keyframe) {
+           LOG_INFO("Keyframe recovery queued: channel={} ssrc={} rtp_ts={} capture_us={} "
+@@ -5371,11 +5387,23 @@
+           // A still page needs one sharp refresh, even when its capture rate
+           // cannot qualify a moving-video upgrade. A failed IDR still goes
+           // through bounded recovery; let the stream settle before retrying.
+-          const bool refresh_detail = idle_detail && !context->awaiting_budget_keyframe &&
++          // A frozen screen can have no deltas left to measure. During
++          // startup allow one additional step per confirmed capacity window.
++          // Leave motion, congestion, failure backoff and IDR limits intact.
++          const bool relay_still = relay_text && static_alr &&
++              now_ms - context->source_resolution_initialized_ms < kInitialResolutionRecoveryMs &&
++              !static_content_network_critical && !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 &&
++              context->measured_capture_input_frame_rate > 0 &&
++              context->measured_capture_input_frame_rate <= 15 &&
++              context->upgrade_window.ConfirmedBps(now_ms) > 0;
++          const auto refresh_interval = relay_still
++              ? VideoAdaptationPolicy::UpgradeWindow::kWindowMs : kStaticDetailRefreshIntervalMs;
++          const bool refresh_detail = (idle_detail || relay_still) &&
++              !context->awaiting_budget_keyframe &&
+               !context->resolution_upgrade_probe_active &&
+               now_ms >= context->next_resolution_upgrade_probe_ms &&
+               (context->last_static_detail_refresh_ms < 0 ||
+-               now_ms - context->last_static_detail_refresh_ms >= kStaticDetailRefreshIntervalMs);
++               now_ms - context->last_static_detail_refresh_ms >= refresh_interval);
+           if (context->freeze_resolution && refresh_detail &&
+               context->mapped_target_width && context->mapped_target_height) {
+             // Keep enough capacity for motion to resume. A speculative native
+@@ -5410,8 +5438,14 @@
+             const bool native_retry = width == source_width && height == source_height &&
+                 context->keyframe_failed_pixels == int64_t(source_width) * source_height &&
+                 refresh_budget >= context->keyframe_failed_bytes;
+-            if (relay_text && !native_retry && context->keyframe_failed_pixels > 0 &&
+-                context->keyframe_failed_bytes && now_ms - context->keyframe_failure_ms < 30000) {
++            // A newer, successfully queued sample at least as large supersedes
++            // a rejected preview. Never extrapolate that preview over it.
++            const bool superseded = last &&
++                last->expires_ms - kKeyframeSampleLifetimeMs > context->keyframe_failure_ms &&
++                int64_t(last->width) * last->height >= context->keyframe_failed_pixels;
++            if (relay_text && !native_retry && !superseded && context->keyframe_failed_pixels > 0 &&
++                context->keyframe_failed_bytes &&
++                now_ms - context->keyframe_failure_ms < kKeyframeSampleLifetimeMs) {
+               const double bytes = context->keyframe_failed_bytes * kKeyframeProjectionMargin;
+               pixels = static_cast<int>(std::min<double>(pixels,
+                   refresh_budget / bytes * context->keyframe_failed_pixels));
+--- a/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
++++ b/src/media/video/encode/video_toolbox/video_toolbox_encoder.mm
+@@ -281,7 +281,6 @@
+   // Low-latency rate control can spend too much on a resized IDR for
+   // the TURN pacer. Try the standard hardware controller first, retaining
+   // real-time scheduling, the pacer budget and no frame reordering.
+-  relay_hardware_active_.store(false);
+   if (prefer_relay_hardware_) {
+     const auto require_hw = kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder;
+     CFDictionarySetValue(encoder_spec, require_hw, kCFBooleanTrue);
+@@ -293,6 +292,9 @@
+     }
+     CFDictionaryRemoveValue(encoder_spec, require_hw);
+   }
++  // Do not publish a transient fallback while a resize is attempting
++  // hardware again. Both adaptation and telemetry can sample this flag.
++  relay_hardware_active_.store(false);
+   CFDictionarySetValue(
+       encoder_spec, hevc_ ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+                           : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+@@ -855,6 +857,7 @@
+ #endif
+
+   CMTime pts = CMTimeMake(raw_frame.CapturedTimestamp(), 1000000);
++  const bool relay_resize = seq_ == 0 && SupportsLargeRelayKeyframes();
+   const bool periodic_keyframe = seq_++ % keyframe_interval == 0;
+   const bool force_idr_requested = force_idr_.exchange(false);
+   const bool force_keyframe = periodic_keyframe || force_idr_requested;
+@@ -904,8 +907,16 @@
+   }
+
+   // Hardware without per-frame control can still bound just this IDR.
+-  const bool limited = costly && force_keyframe && !frame_qp_option_ &&
+-      low_latency_active_ && SetMinimumFrameQP(session_, RefreshQp()) == noErr;
++  // Bound only the first IDR of each hardware relay session. At startup
++  // (~2.7 Mbps), or for dense full-HD and larger desktops, a default IDR
++  // can exceed the entire TURN admission budget. At intermediate sizes
++  // keep the QP floor below the motion rollback threshold. Deltas refine text
++  // at normal quality, and the pacer still checks the actual encoded size.
++  const bool tight_budget = average_bitrate_ <= 3000000 || int64_t(raw_width) * raw_height >= 1920 * 1080;
++  const int relay_qp = tight_budget ? 42 : 36;
++  const bool limited = force_keyframe && !frame_qp_option_ &&
++      (relay_resize || (costly && low_latency_active_)) &&
++      SetMinimumFrameQP(session_, relay_resize ? relay_qp : RefreshQp()) == noErr;
+   const CMTime duration = raw_frame.IsDetailRepeat() ? CMTimeMake(1, 15) : kCMTimeInvalid;
+   OSStatus status = VTCompressionSessionEncodeFrame(
+       session_, pixel_buffer, pts, duration, frame_options,
