@@ -7,7 +7,9 @@ import QuartzCore
     var onVideoResize: (() -> Void)?
     var videoSize: CGSize = .zero {
         didSet {
-            if oldValue != .zero && oldValue != videoSize { onVideoResize?() }
+            // A codec resize can round each axis by a pixel. Preserve
+            // ongoing drags while the same desktop is sharpening.
+            if VideoGeometry.changedAspect(from: oldValue, to: videoSize) { onVideoResize?() }
         }
     }
 

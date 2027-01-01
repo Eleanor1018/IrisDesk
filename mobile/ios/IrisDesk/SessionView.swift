@@ -59,6 +59,7 @@ struct SessionView: View {
                     session: session,
                     canControl: session.canControl && scenePhase == .active,
                     trackpad: trackpad,
+                    acceptsHardwareKeys: !showInputBar,
                     zoomResetToken: zoomResetToken,
                     inputResetToken: inputResetToken,
                     onZoomScaleChange: { zoomScale = $0 }

@@ -8,7 +8,7 @@ struct PointerInput {
     private(set) var enabled = false
     private(set) var cursor = CGPoint(x: 0.5, y: 0.5)
 
-    private enum Phase { case idle, pending, moving, dragging, scrolling }
+    private enum Phase: Equatable { case idle, pending, moving, dragging, scrolling, absolute(UInt8) }
     private var phase = Phase.idle
     private var lastTap: (point: CGPoint, time: TimeInterval)?
     private var secondTap = false
@@ -32,7 +32,12 @@ struct PointerInput {
     // A second contact, a local transform or an interruption invalidates
     // even a completed tap. It must not arm a drag in the next gesture.
     mutating func cancel() -> [Control] {
-        let up: [Control] = phase == .dragging ? [.button(cursor, 1, false)] : []
+        let up: [Control]
+        switch phase {
+        case .dragging: up = [.button(cursor, 1, false)]
+        case .absolute(let button): up = [.button(cursor, button, false)]
+        default: up = []
+        }
         phase = .idle
         residual = .zero
         lastTap = nil
@@ -125,10 +130,43 @@ struct PointerInput {
         }
     }
 
-    mutating func beginScroll(at point: CGPoint, video: CGRect) -> [Control] {
+    // Pencil and hardware clicks have their own button state. Always point
+    // directly into the stream, independently of the finger preference.
+    var hasPhysicalContact: Bool {
+        if case .absolute = phase { return true }
+        return false
+    }
+
+    mutating func hover(at point: CGPoint, video: CGRect) -> [Control] {
+        guard enabled, phase == .idle,
+              let target = VideoGeometry.point(point, in: video, clamp: false), target != cursor else { return [] }
+        lastTap = nil
+        cursor = target
+        return [.move(cursor)]
+    }
+
+    mutating func contact(at point: CGPoint, video: CGRect, button: UInt8) -> [Control] {
+        guard enabled, (1...3).contains(button),
+              let target = VideoGeometry.point(point, in: video, clamp: false) else { return [] }
+        var result = cancel()
+        phase = .absolute(button)
+        cursor = target
+        result += [.move(target), .button(target, button, true)]
+        return result
+    }
+
+    mutating func contactMoved(to point: CGPoint, video: CGRect) -> [Control] {
+        guard enabled, hasPhysicalContact else { return [] }
+        guard let target = VideoGeometry.point(point, in: video, clamp: true) else { return cancel() }
+        guard target != cursor else { return [] }
+        cursor = target
+        return [.move(target)]
+    }
+
+    mutating func beginScroll(at point: CGPoint, video: CGRect, physical: Bool = false) -> [Control] {
         var result = cancel()
         guard enabled, let anchor = VideoGeometry.point(point, in: video, clamp: false) else { return result }
-        if !trackpad { cursor = anchor }
+        if physical || !trackpad { cursor = anchor }
         phase = .scrolling
         result.append(.move(cursor))
         return result

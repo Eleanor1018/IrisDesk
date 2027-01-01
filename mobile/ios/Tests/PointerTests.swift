@@ -132,6 +132,36 @@ enum PointerTests {
                                           zoom: 2) == CGPoint(x: 280, y: 190))
         precondition(VideoGeometry.offset(centering: .zero, in: resized, viewport: keyboardViewport,
                                           zoom: 2) == .zero)
+        // Pencil and physical mouse buttons always target the display point, even in trackpad mode.
+        var pen = PointerInput(epoch: 12)
+        try expect(pen.hover(at: start, video: video), [])
+        try expect(pen.contact(at: start, video: video, button: 1), [])
+        _ = pen.configure(trackpad: true, canControl: true, epoch: 12)
+        try expect(pen.contact(at: .zero, video: video, button: 1), [])
+        try expect(pen.contact(at: start, video: video, button: 4), [])
+        try expect(pen.hover(at: start, video: video), [.move(origin)])
+        try expect(pen.hover(at: start, video: video), [])
+        try expect(pen.contact(at: start, video: video, button: 1), [.move(origin), .button(origin, 1, true)])
+        try expect(pen.hover(at: next, video: video), [])
+        try expect(pen.contactMoved(to: next, video: video), [.move(absolute)])
+        try expect(pen.contactMoved(to: .zero, video: video), [.move(.zero)])
+        try expect(pen.cancel(), [.button(.zero, 1, false)])
+        try expect(pen.cancel(), [])
+        for button: UInt8 in [2, 3] {
+            try expect(pen.contact(at: start, video: video, button: button),
+                       [.move(origin), .button(origin, button, true)])
+            try expect(pen.beginScroll(at: next, video: video, physical: true),
+                       [.button(origin, button, false), .move(absolute)])
+            try expect(pen.cancel(), [])
+        }
+        _ = pen.contact(at: start, video: video, button: 1)
+        try expect(pen.configure(trackpad: true, canControl: true, epoch: 13), [])
+        try expect(pen.contactMoved(to: next, video: video), [])
+        try expect(pen.contact(at: next, video: video, button: 1), [])
+
+        let retina = CGSize(width: 2940, height: 1912)
+        precondition(!VideoGeometry.changedAspect(from: CGSize(width: 890, height: 580), to: retina))
+        precondition(VideoGeometry.changedAspect(from: retina, to: CGSize(width: 1912, height: 2940)))
         print("Pointer input checks passed")
     }
 }
