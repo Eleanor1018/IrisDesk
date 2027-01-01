@@ -2,15 +2,16 @@ import SwiftUI
 
 struct ConnectionForm: View {
     @Binding var draft: ConnectionDraft
+    @FocusState.Binding var focus: Field?
     let connect: () -> Void
     let settings: () -> Void
     let needsServer: Bool
     let valid: Bool
 
     @Environment(\.dynamicTypeSize) private var typeSize
-    @FocusState private var focus: Field?
+    @State private var editingExistingID = false
 
-    private enum Field: Hashable {
+    enum Field: Hashable {
         case id
         case pin
         case invite
@@ -47,6 +48,9 @@ struct ConnectionForm: View {
                         .autocorrectionDisabled()
                         .monospacedDigit()
                         .focused($focus, equals: .id)
+                        .onChange(of: focus) { field in
+                            if field == .id { editingExistingID = !draft.id.isEmpty }
+                        }
                         .submitLabel(.next)
                         .onSubmit {
                             if DeskEntry.validID(draft.id) {
@@ -110,14 +114,6 @@ struct ConnectionForm: View {
                     .foregroundStyle(.primary)
             }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button("完成") {
-                    focus = nil
-                }
-            }
-        }
 
         Section {
             Button {
@@ -173,9 +169,12 @@ struct ConnectionForm: View {
                     draft.paste(value)
                     return
                 }
+                let adding = value.count > draft.id.count
                 draft.id = value
                 draft.error = ""
-                if DeskEntry.validID(value) && draft.pin.isEmpty {
+                if value.isEmpty {
+                    editingExistingID = false
+                } else if !editingExistingID && adding && DeskEntry.validID(value) && draft.pin.isEmpty {
                     focus = .pin
                 }
             }
@@ -186,6 +185,11 @@ struct ConnectionForm: View {
         Binding(
             get: { draft.pin },
             set: { value in
+                if isConnectionPayload(value) {
+                    focus = nil
+                    draft.paste(value)
+                    return
+                }
                 draft.pin = value
                 draft.error = ""
             }
@@ -197,6 +201,7 @@ struct ConnectionForm: View {
             get: { draft.invite },
             set: { value in
                 if value.localizedCaseInsensitiveContains("IRIS1-") {
+                    focus = nil
                     draft.paste(value)
                     return
                 }
@@ -211,6 +216,7 @@ struct ConnectionForm: View {
             get: { draft.name },
             set: { value in
                 if isConnectionPayload(value) {
+                    focus = nil
                     draft.paste(value)
                     return
                 }

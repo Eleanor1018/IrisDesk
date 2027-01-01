@@ -55,6 +55,7 @@ private struct ConnectView: View {
     @State private var draft = ConnectionDraft()
     @State private var showSettings = false
     @State private var forgetTarget: SavedComputer?
+    @FocusState private var focus: ConnectionForm.Field?
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var columns = NavigationSplitViewVisibility.all
@@ -102,6 +103,7 @@ private struct ConnectView: View {
         }
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .background {
+                focus = nil
                 draft = ConnectionDraft()
                 server = ""
                 showSettings = false
@@ -125,8 +127,14 @@ private struct ConnectView: View {
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("IrisDesk")
         .toolbar {
+            // A Section toolbar is instantiated once for each row by Form.
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") { focus = nil }
+            }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
+                    focus = nil
                     showSettings = true
                 } label: {
                     Label("设置", systemImage: "gearshape")
@@ -170,7 +178,8 @@ private struct ConnectView: View {
     private var connection: some View {
         let needsServer = draft.remote && !session.hasServer &&
             server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return ConnectionForm(draft: $draft, connect: submit, settings: { showSettings = true },
+        return ConnectionForm(draft: $draft, focus: $focus, connect: submit,
+                              settings: { showSettings = true },
                               needsServer: needsServer, valid: draft.code != nil && !needsServer)
     }
 
