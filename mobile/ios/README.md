@@ -1,13 +1,27 @@
 # IrisDesk · iPhone / iPad 主控
 
-面向 arm64、iOS / iPadOS 16 及以上，使用 SwiftUI、VideoToolbox 和 Metal。P7 提供一次性邀请连接、现场授权、画面与触控操作。0.4.0 测试版可将已核验的电脑保存在本机钥匙串。手机暂不同步剪贴板，也不分享本机屏幕。
+0.4.1 是一份同时支持 iPhone 和 iPad 的原生主控应用，适用于 arm64、iOS / iPadOS 16 及以上。使用 SwiftUI、UIKit、VideoToolbox 和 Metal。仅控制获准的电脑，手机不共享屏幕或同步剪贴板。
 
 ## 连接
 
-1. 在电脑上生成邀请。局域网连接时允许本地网络访问并留空服务器。首次公网配对在「设置」填写电脑使用的同一 WSS 信令地址，优先直连，失败时尝试 TURN 中继。
-2. 在手机「共享码连接」粘贴完整共享码。公网配对填入电脑名称，留空仅连接一次，核对两端的六位码。由电脑端确认本次只看或允许控制。桌面系统权限见[项目说明](../../README.md)。
-3. 轻点左键，长按右键，单指拖动。原始比例下双指滑动滚轮，放大后双指平移。通过键盘栏发送已确认的文本或快捷键。桌面跨平台映射使用左 Command 与左 Ctrl 互换。
-4. 点断开或切入后台结束会话。已配对的电脑可从首页直接呼叫，前台媒体中断会尝试恢复。一次性连接中断后需新共享码。
+1. 在电脑端允许共享。输入 9 位设备 ID 和 10 位验证码，或粘贴含 `IRIS1-` 的整段连接信息。也可用 `WAN1-` 或 `iris-lan-v1.` 共享码。局域网需要允许本地网络访问。
+2. 公网使用与电脑相同的 WSS 服务。没有预设服务时在设置中填写。设备 ID 模式使用基础地址，服务签发给本机的专属路径由客户端管理。首次配对时核对两端六位码，在电脑上选择仅观看或允许控制。Mac 上请先授予录屏及辅助功能权限，见[项目说明](../../README.md)。
+3. 设备 ID 模式在首帧成功显示并核验对方身份后记住电脑。传统公网共享码填写名称才配对，局域网只连接一次。应用按服务将本机身份保存在钥匙串中，删除电脑不会撤销对方授予的权限。切入后台会断开。
+4. 之后在已保存的电脑中点按在线设备。电脑可继续要求逐次批准。前台已配对会话支持中断恢复。
+
+iPhone 和 iPad 窄分屏使用系统导航与表单，宽屏 iPad 通过 SwiftUI NavigationSplitView 并排显示电脑列表和连接表单。使用辅助功能字号时连接方式切换为系统菜单。
+
+## 操作
+
+| 输入 | 操作 |
+| --- | --- |
+| 直接触控 | 轻点单击，长按右键，滑动拖动。画面外的黑边不接收点击。 |
+| 触控板模式 | 单指移动指针，轻点单击，长按右键，轻点后再按住滑动可拖动。 |
+| 两指手势 | 原始比例时双指滑动滚轮，捏合缩放，放大后双指移动本地视口。 |
+| Apple Pencil 和外接鼠标 | 按画面位置定位、按下和拖动。支持设备提供的悬停事件，鼠标支持副键、中键及滚轮。 |
+| 键盘 | 轻点画面取得焦点后接收外接键盘，系统保留的组合键由本机处理。软键盘栏发送已确认文本与快捷键，中文组词不提前发送。 |
+
+参考 [Sill](https://github.com/Saffsanity/sill) 的 iPad 控制 Mac 场景和 [Moonlight iOS](https://github.com/moonlight-stream/moonlight-ios/blob/master/Limelight/Input/AbsoluteTouchHandler.m) 的触控定位。iPad 使用 [UIKit 指针事件](https://developer.apple.com/documentation/uikit/integrating-pointer-interactions-into-your-ipad-app)，Mac 复用[桌面输入后端](../../crates/input/src/macos.rs)的 [CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent)。[AppKit 手势识别器](https://developer.apple.com/documentation/appkit/adopting-gesture-recognizers-in-your-app)面向应用内的手势处理。本版不向其他应用注入多点触控，也不传递笔压或倾角。
 
 ## 从仓库根目录构建
 
@@ -26,6 +40,8 @@ xcodebuild -project mobile/ios/IrisDesk.xcodeproj -scheme IrisDesk \
   -derivedDataPath "$PWD/.native/ios/DerivedData" CODE_SIGNING_ALLOWED=NO build
 ```
 
+可选的 Xcode 构建参数 `IRIS_DESK_AUTHORITY=example.org:8443` 仅填写公开主机和端口，不带协议、路径或凭据。构建后该值可从 Info.plist 读取。默认不包含个人服务器地址。
+
 应用位于 `.native/ios/DerivedData/Build/Products/Release-iphoneos/IrisDesk.app`。安装到个人设备需自行配置开发团队和签名。源代码未绑定团队、证书或账号。完全未签名的构建不能验证钥匙串，测试配对时请使用具有有效应用身份的签名构建。
 
 Apple Silicon 模拟器使用独立的 Rust 目标和 MiniRTC 依赖。完成上面的工具环境准备后执行以下命令。
@@ -36,16 +52,15 @@ cargo build --locked --release --target aarch64-apple-ios-sim -p iris-mobile
 python3 mobile/ios/prepare.py --simulator
 xcodebuild -project mobile/ios/IrisDesk.xcodeproj -scheme IrisDesk \
   -configuration Release -destination 'generic/platform=iOS Simulator' \
-  -derivedDataPath "$PWD/.native/ios/DerivedData" CODE_SIGNING_ALLOWED=NO build
+  -derivedDataPath "$PWD/.native/ios/DerivedData" CODE_SIGN_IDENTITY=- build
 ```
 
 ## 验证与边界
 
 ```sh
-mkdir -p .native/ios
-xcrun --sdk macosx swiftc -D IRIS_PAIRING_TESTS mobile/ios/IrisDesk/{Control,Pairing}.swift mobile/ios/Tests/main.swift \
-  -o .native/ios/test-controls
-.native/ios/test-controls
+mobile/ios/Tests/run.sh
+# 另需安装 tests/paired-turn/README.md 所列的回环测试依赖
+python3 -B tests/paired-turn/desk.py --loopback --mobile --target-dir ./target/desk-loop
 ```
 
 上面的本机测试检查坐标边界、按键配对、中文与表情分段、回车和制表键的协议编码，不注入系统事件。按[移动端计划](../../docs/mobile.md)另测真机四角、长按、捏合、旋转、候选词、后台中断、双网切换和各桌面平台的授权。
@@ -54,8 +69,9 @@ xcrun --sdk macosx swiftc -D IRIS_PAIRING_TESTS mobile/ios/IrisDesk/{Control,Pai
 
 当前路径包含 CPU 拷贝，尚未接入 CVPixelBuffer 直接导入。MiniRTC 固定配置在 iOS 上依赖 VideoToolbox 解码 H.264。当前构建仅用于开发验证，发布前需复核[第三方声明、隐私清单与静态库重链接材料](../../docs/dependencies.md)。
 
-## 本轮验证记录
+## 0.4.1 验证记录
 
-- Xcode 27.3 无签名 Release 构建通过，真机和模拟器产物均为 arm64，最低系统版本 16.0。原生应用在 iOS 27.0 的 iPhone 17 模拟器上成功启动。
-- 测试副本从本机管道接收邀请，调用同一会话入口。局域网测试主机只分享 640 × 384 的合成棋盘格，关闭控制与剪贴板。模拟器显示棋盘格，主机收到 `Presented` 和 `Decoded(640,384)`。主机断开后界面返回连接页。已配对的电脑另可从在线列表发起呼叫。
-- 真机及 iPad 显示、不同桌面的输入手感、权限提示和跨网表现仍需联调。
+- Xcode 27.3 的真机和模拟器 Release 构建均为 arm64，最低版本 16.0。iOS 27.0 的 iPhone 17 和 iPad Pro 11 英寸模拟器已检查原生首页、深色模式、增强对比度和辅助功能大字号。
+- 在独立测试副本中，局域网测试主机分享 640 × 384 合成棋盘。两台模拟器均确认首帧和解码尺寸，64 个采样点均符合预期。主机收到了合成的点击、Shift 加右方向键和中文文本。真实桌面未接收输入。
+- 另用[设备码回环](../../tests/paired-turn/README.md)验证仅观看权限、旧码失效、重复呼叫和 TURN 中继。配对时以原连接的 WebSocket Ping/Pong 检查链路存活，当前网关未提供配对写入完成的回执。移动端先发送定位再发送滚轮，两条通道在网络中仍可能乱序。
+- 真机触控、Apple Pencil、外接设备、VoiceOver、钥匙串签名权限、不同桌面的输入手感和真实跨网表现仍需联调。
