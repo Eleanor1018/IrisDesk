@@ -190,7 +190,7 @@ class Network:
     """Only the fixture's existing sockets are cut. The system route never changes."""
     def __init__(self, handover, replacement, slow_turn, stop, fail_allocation,
                  first_share=False, text_size=None, software_host=False, scroll=False, ipv6_wss=False,
-                 interaction_latency=False):
+                 interaction_latency=False, text_delay_ms=0):
         self.wss_host = "::1" if ipv6_wss else IP
         self.interaction_latency = interaction_latency
         self.text_size = text_size
@@ -201,6 +201,7 @@ class Network:
         self.rejected = 0
         self.handover = handover
         self.slow_turn = slow_turn
+        self.turn_delay = 0.290 if slow_turn else text_delay_ms / 1000
         self.stop = stop
         self.replacement = replacement
         self.source = IP
@@ -269,7 +270,7 @@ async def delayed_stream(reader, writer, network):
                 chunk = await reader.read(65536)
             except OSError:
                 chunk = b""
-            await queue.put((loop.time() + 0.290, chunk))
+            await queue.put((loop.time() + network.turn_delay, chunk))
             if not chunk:
                 return
 
@@ -305,7 +306,7 @@ async def bridge(reader, writer, port, network, kind, *, header=b"", tls=None):
             upstream.write(header)
             await upstream.drain()
         streams.add((writer, upstream))
-        downstream = delayed_stream if kind == "TURN" and network.slow_turn else copy_stream
+        downstream = delayed_stream if kind == "TURN" and network.turn_delay else copy_stream
         pipes = [asyncio.create_task(copy_stream(reader, upstream, network)),
                  asyncio.create_task(downstream(other, writer, network))]
         try:
@@ -458,7 +459,8 @@ def run_trial(repo, target, fixture, options):
                           options.slow_turn, options.stop_offline, allocation, options.first_share,
                           options.static_text or options.scroll_text, options.software_host,
                           scroll=bool(options.scroll_text), ipv6_wss=options.ipv6_wss,
-                          interaction_latency=options.interaction_latency)
+                          interaction_latency=options.interaction_latency,
+                          text_delay_ms=options.text_delay_ms)
         with fixture.relay(argparse.Namespace(turn=True, check=False)) as ice:
             asyncio.run(run(repo, temp, target, fixture, ice, network))
         if options.require_tiles:
@@ -521,6 +523,8 @@ def main():
                         help="a second local IPv4 source to bind on new loopback upstream sockets")
     parser.add_argument("--slow-turn", action="store_true",
                         help="force both peers through TURN with 290 ms per downstream leg")
+    parser.add_argument("--text-delay-ms", type=int, default=0,
+                        help="add fixed downstream TURN delay per leg for text tests (0-1000 ms)")
     parser.add_argument("--interaction-latency", action="store_true",
                         help="measure synthetic click to decoded pixels via TURN/TCP, optionally with --slow-turn")
     parser.add_argument("--stop-offline", choices=["host", "viewer"],
@@ -529,6 +533,8 @@ def main():
     if options.runs < 1:
         parser.error("--runs must be positive")
     text_size = options.static_text or options.scroll_text
+    if not 0 <= options.text_delay_ms <= 1000 or (options.text_delay_ms and not text_size):
+        parser.error("--text-delay-ms requires a text test and a delay between 0 and 1000 ms")
     if options.interaction_latency and any((options.mobile, options.first_share, text_size,
                                             options.fail_once, options.handover)):
         parser.error("--interaction-latency requires a dedicated desktop session without interruption")
@@ -542,7 +548,7 @@ def main():
             parser.error("--mobile runs its own drop handover")
         options.handover = "drop"
     if text_size and any((options.first_share, options.handover, options.fail_once, options.slow_turn)):
-        parser.error("text tests use a healthy relay without additional fault injection")
+        parser.error("text tests support only --text-delay-ms for network impairment")
     if options.first_share and any((options.handover, options.fail_once, options.stop_offline,
                                     options.replacement_source)):
         parser.error("--first-share is independent of fault scenarios")
