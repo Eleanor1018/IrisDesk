@@ -1,11 +1,15 @@
 //! Viewer-only introduction via the public device service. A short code
 //! resolves to a signed peer and a fresh WAN invitation, never to a grant.
 use crate::{write_out, IrisMobile, Options, Phase, State};
-use iris_directory::desk::{Desk, Reply};
+use iris_directory::desk::{Desk, Reply, TrackedDial};
 use iris_protocol::{valid_peer_id, DeviceKey};
 use std::{
     ffi::c_char,
-    sync::{atomic::Ordering, mpsc::RecvTimeoutError},
+    sync::{
+        atomic::Ordering,
+        mpsc::{Receiver, RecvTimeoutError, TryRecvError},
+        Arc, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -13,12 +17,58 @@ use zeroize::{Zeroize, Zeroizing};
 const INVALID: &str = "请检查九位设备 ID 和十位验证码";
 const OFFLINE: &str = "暂时无法连接设备服务，请稍后重试";
 const CHANGED: &str = "设备服务或本机凭据已变更，请检查配对信息";
+pub(crate) const REPAIR: &str = "配对确认失败，请使用新的验证码重新配对";
 const POLL: Duration = Duration::from_millis(50);
 
 pub(crate) struct Dial {
     origin: String,
     number: String,
     pin: Zeroizing<String>,
+}
+
+/// A route from login is provisional until the original desk connection
+/// has responded after our first-frame confirmation.
+pub(crate) struct Introduction {
+    _desk: Desk,
+    dial: TrackedDial,
+    route: Zeroizing<String>,
+}
+
+impl Introduction {
+    pub(crate) fn connected(&self) -> bool {
+        self.dial.connected()
+    }
+
+    pub(crate) fn confirm(&self, peer: &str) -> Result<Confirmation, String> {
+        Ok(Confirmation {
+            received: self.dial.confirm(peer).ok_or(REPAIR)?,
+            deadline: Instant::now() + Duration::from_secs(8),
+            route: self.route.clone(),
+        })
+    }
+}
+
+pub(crate) struct Confirmation {
+    received: Receiver<()>,
+    deadline: Instant,
+    route: Zeroizing<String>,
+}
+
+impl Confirmation {
+    /// Poll on the session worker without blocking heartbeats or cancellation.
+    pub(crate) fn publish_if_ready(&self, state: &State) -> Result<bool, String> {
+        match self.received.try_recv() {
+            Ok(()) => {
+                state
+                    .desk_endpoint
+                    .set(self.route.clone())
+                    .map_err(|_| REPAIR)?;
+                Ok(true)
+            }
+            Err(TryRecvError::Empty) if Instant::now() < self.deadline => Ok(false),
+            Err(_) => Err(REPAIR.into()),
+        }
+    }
 }
 
 // Validate the original path before URL normalization can collapse a segment
@@ -32,11 +82,15 @@ pub(crate) fn valid_path(server: &str) -> bool {
 }
 
 fn accepts_route(origin: &str, saved: &str, issued: &str) -> bool {
-    (saved == origin || saved == issued)
-        && issued
+    // The same device key can receive a rotated token on a fresh signed
+    // login. Never carry a credential to or from another authority.
+    let same_origin = |route: &str| {
+        route
             .strip_prefix(origin)
             .and_then(|path| path.strip_prefix("/d/"))
             .is_some_and(valid_peer_id)
+    };
+    (saved == origin || same_origin(saved)) && same_origin(issued)
 }
 
 impl Dial {
@@ -80,7 +134,7 @@ impl Dial {
         options: &mut Options,
         seed: &[u8; 32],
         state: &State,
-    ) -> Result<Desk, String> {
+    ) -> Result<Introduction, String> {
         let until = Instant::now() + Duration::from_secs(60);
         let check = || {
             if state.stop.load(Ordering::Acquire) || Instant::now() >= until {
@@ -89,7 +143,8 @@ impl Dial {
             Ok(())
         };
         check()?;
-        let issued = state.desk_endpoint.clone();
+        let route = Arc::<OnceLock<Zeroizing<String>>>::default();
+        let issued = route.clone();
         let desk = Desk::connect(
             &self.origin,
             DeviceKey::from_seed(seed),
@@ -112,18 +167,22 @@ impl Dial {
             }
             std::thread::sleep(POLL);
         }
-        let endpoint = state.desk_endpoint.get().ok_or(OFFLINE)?;
+        let endpoint = route.get().ok_or(OFFLINE)?;
         if !accepts_route(&self.origin, &options.server, endpoint) {
             return Err(CHANGED.into());
         }
-        let reply = desk.dial(&self.number, &self.pin)?;
+        let dial = desk.dial_tracked(&self.number, &self.pin)?;
         drop(self);
         loop {
             check()?;
-            match reply.recv_timeout(POLL) {
+            match dial.reply.recv_timeout(POLL) {
                 Ok(result) => {
                     bind(options, endpoint, result?)?;
-                    return Ok(desk);
+                    return Ok(Introduction {
+                        _desk: desk,
+                        dial,
+                        route: endpoint.clone(),
+                    });
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Err(OFFLINE.into()),
@@ -173,7 +232,7 @@ pub unsafe extern "C" fn iris_mobile_desk_endpoint(
 mod tests {
     use super::*;
     use crate::{iris_mobile_open, iris_mobile_pair, iris_mobile_status, viewer};
-    use std::{ffi::CStr, sync::Arc};
+    use std::{ffi::CStr, sync::mpsc};
 
     const ORIGIN: &str = "wss://desk.example:443";
     const CODE: &str = "IRIS1-123456789-ABCDEFGHJK";
@@ -215,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn only_accept_own_route_with_exact_origin_and_saved_token() {
+    fn signed_login_can_rotate_a_route_only_on_the_same_origin() {
         let issued = format!("{ORIGIN}/d/{}", "ab".repeat(32));
         for server in ["wss://DESK.example/", &issued] {
             let mut opts = options(server);
@@ -231,8 +290,31 @@ mod tests {
             format!("{ORIGIN}/d/{}", "ab".repeat(31)),
         ] {
             assert!(!accepts_route(ORIGIN, ORIGIN, &bad));
+            assert!(!accepts_route(ORIGIN, &issued, &bad));
+            assert!(!accepts_route(ORIGIN, &bad, &issued));
         }
-        assert!(!accepts_route(ORIGIN, &issued, &issued.replace("ab", "cd")));
+        assert!(accepts_route(ORIGIN, &issued, &issued.replace("ab", "cd")));
+    }
+
+    #[test]
+    fn dropped_or_timed_out_confirmation_never_publishes_a_route() {
+        let state = State::default();
+        for disconnected in [true, false] {
+            let (tx, received) = mpsc::channel();
+            let mut confirmation = Confirmation {
+                received,
+                deadline: Instant::now() + Duration::from_secs(8),
+                route: Zeroizing::new(format!("{ORIGIN}/d/{}", "cd".repeat(32))),
+            };
+            assert!(!confirmation.publish_if_ready(&state).unwrap());
+            if disconnected {
+                drop(tx);
+            } else {
+                confirmation.deadline = Instant::now();
+            }
+            assert_eq!(confirmation.publish_if_ready(&state).unwrap_err(), REPAIR);
+            assert!(state.desk_endpoint.get().is_none());
+        }
     }
 
     #[test]
@@ -279,10 +361,16 @@ mod tests {
             iris_mobile_desk_endpoint(Some(&handle), out.as_mut_ptr(), out.len())
         };
         state.begin(1);
-        state
-            .desk_endpoint
-            .set(Zeroizing::new(route.clone()))
-            .unwrap();
+        let (tx, received) = mpsc::channel();
+        let confirmation = Confirmation {
+            received,
+            deadline: Instant::now() + Duration::from_secs(8),
+            route: Zeroizing::new(route.clone()),
+        };
+        assert!(!confirmation.publish_if_ready(&state).unwrap());
+        assert_eq!(get(&mut out), -1);
+        tx.send(()).unwrap();
+        assert!(confirmation.publish_if_ready(&state).unwrap());
         assert_eq!(get(&mut out), -1);
         state.status.lock().unwrap().set(Phase::Approval, "");
         assert_eq!(get(&mut out), -1);

@@ -63,6 +63,7 @@ pub(super) fn run(
         let mut attempt = Attempt {
             state,
             desk: desk.as_ref(),
+            confirmation: None,
             epoch,
             step: Step::Connecting,
             interrupted: false,
@@ -99,7 +100,8 @@ pub(super) fn run(
 
 struct Attempt<'a> {
     state: &'a State,
-    desk: Option<&'a iris_directory::desk::Desk>,
+    desk: Option<&'a crate::desk::Introduction>,
+    confirmation: Option<crate::desk::Confirmation>,
     epoch: u32,
     step: Step,
     interrupted: bool,
@@ -126,6 +128,11 @@ impl Attempt<'_> {
                 return Err("应用已挂起，请重新连接".into());
             }
             previous = tick;
+            // Losing desk-v1 invalidates the offer even if the media socket
+            // is still waiting for approval or the very first frame.
+            if self.step != Step::Active && self.desk.is_some_and(|desk| !desk.connected()) {
+                return Err(crate::desk::REPAIR.into());
+            }
             pending.extend(
                 link.poll()
                     .inspect_err(|_| self.interrupted = link.interrupted())?,
@@ -157,6 +164,7 @@ impl Attempt<'_> {
                 self.interrupted = self.step == Step::Granted;
                 return Err(match self.step {
                     Step::Requested => "等待电脑确认超时",
+                    Step::Granted if self.confirmation.is_some() => crate::desk::REPAIR,
                     Step::Granted => "已获批准，但未能显示首帧",
                     _ => link.timeout_reason(),
                 }
@@ -226,17 +234,25 @@ impl Attempt<'_> {
             return Ok(());
         }
         if self.step == Step::Granted {
-            link.send(Message::Presented(grant.screen))?;
-            // A verified ID may be persisted as soon as the platform observes
-            // streaming. Flush the first presentation before publishing it.
-            link.flush()?;
-            if let Some(c) = call {
-                c.presented();
+            if self.confirmation.is_none() {
+                link.send(Message::Presented(grant.screen))?;
+                // The platform may persist the peer as soon as it sees
+                // Streaming, so flush the presentation before publishing it.
+                link.flush()?;
+                if let Some(c) = call {
+                    c.presented();
+                }
+                if let Some(desk) = self.desk {
+                    let peer = self.state.status.lock().unwrap().peer_id.clone();
+                    self.confirmation = Some(desk.confirm(&peer)?);
+                }
+            }
+            if let Some(confirmation) = &self.confirmation {
+                if !confirmation.publish_if_ready(self.state)? {
+                    return Ok(());
+                }
             }
             let mut s = self.state.status.lock().unwrap();
-            if let Some(desk) = self.desk {
-                desk.paired(&s.peer_id);
-            }
             s.set(Phase::Streaming, "已连接");
             s.control_granted = grant.control;
             self.step = Step::Active;
@@ -248,11 +264,22 @@ impl Attempt<'_> {
             self.decoded = size;
         }
         if grant.control {
+            let mut motion_pending = false;
             for (epoch, action) in input.try_iter().take(64) {
                 if self.state.stop.load(Ordering::Acquire) {
                     break;
                 }
                 if self.epoch == epoch {
+                    // Wheels carry no coordinates. Flush the latest move before
+                    // the reliable lane gets a chance to overtake it locally.
+                    match action {
+                        Action::Move(..) => motion_pending = true,
+                        Action::Wheel(..) if motion_pending => {
+                            link.flush()?;
+                            motion_pending = false;
+                        }
+                        _ => {}
+                    }
                     link.send(Message::Input(grant.screen, action))?;
                 }
             }

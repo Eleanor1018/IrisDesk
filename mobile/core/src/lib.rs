@@ -31,7 +31,7 @@ struct State {
     display: Mutex<Display>,
     remote_end: Mutex<Option<EndReason>>,
     stop: AtomicBool,
-    desk_endpoint: Arc<OnceLock<Zeroizing<String>>>,
+    desk_endpoint: OnceLock<Zeroizing<String>>,
 }
 
 // Frame handoff and its presentation token change atomically on reconnect.
