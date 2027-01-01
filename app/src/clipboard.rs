@@ -78,6 +78,7 @@ struct Changes {
     limit: usize,
     revision: Option<u64>,
     non_text: bool,
+    raced: bool,
 }
 
 impl Changes {
@@ -97,6 +98,7 @@ impl Changes {
             limit,
             revision,
             non_text: false,
+            raced: false,
         })
     }
 
@@ -108,7 +110,8 @@ impl Changes {
     ) -> Result<Option<Message>, &'static str> {
         // Another copy (or Windows delayed rendering) raced this read.
         // Leave the revision unconsumed and sample it again next poll.
-        if before != after {
+        self.raced = before != after;
+        if self.raced {
             return Ok(None);
         }
         let text = match text {
@@ -158,6 +161,11 @@ impl Changes {
         let current = classify(text, self.limit);
         if !matches!(current, Content::Text(_)) {
             return Err("剪贴板内容不符合纯文本同步规则".into());
+        }
+        // A local copy raced the last read. Give it one stable sample
+        // before a concurrent inbound write can replace it.
+        if self.raced {
+            return Err(UNAVAILABLE.into());
         }
         // The user may have copied an image since the previous poll.
         // Compare with the live revision before deduplicating a remote copy.
@@ -268,6 +276,24 @@ mod tests {
             Some(Message::Clipboard("private".into()))
         );
         assert!(poll(&mut changes, "private", 9).is_none());
+    }
+
+    #[test]
+    fn a_local_copy_during_a_read_wins_over_a_concurrent_remote_write() {
+        let mut changes = with_revision("old", 7);
+        assert!(changes
+            .observe(Some(7), Ok("old".into()), Some(8))
+            .unwrap()
+            .is_none());
+        assert!(changes
+            .receive("remote", Some(8), |_| panic!("would overwrite fresh text"))
+            .is_err());
+        assert_eq!(
+            poll(&mut changes, "new", 8),
+            Some(Message::Clipboard("new".into()))
+        );
+        assert!(changes.receive("remote", Some(8), |_| Ok(Some(9))).is_ok());
+        assert!(poll(&mut changes, "remote", 9).is_none());
     }
 
     #[test]
