@@ -119,11 +119,14 @@ impl Changes {
         };
         self.non_text = false;
         let current = classify(&text, self.limit);
-        // A delayed first read of a pre-existing selection is not a copy.
-        // Preserve a known serial across a temporary counter outage.
-        let unknown_baseline = self.last == Content::Unreadable && self.revision.is_some();
-        if !self.changed(after) && (self.last == current || unknown_baseline) {
-            self.revision = self.revision.or(after);
+        if !self.changed(after) && (self.last == current || self.last == Content::Unreadable) {
+            // Keep a known serial across a temporary counter outage. With
+            // neither initial text nor a serial, the first successful read
+            // establishes the baseline, never an outbound copy.
+            if self.revision.is_none() {
+                self.last = current;
+                self.revision = after;
+            }
             return Ok(None);
         }
         self.last = current;
@@ -281,6 +284,30 @@ mod tests {
             poll(&mut changes, "X", 9),
             Some(Message::Clipboard("X".into()))
         );
+    }
+
+    #[test]
+    fn unknown_baseline_and_counter_require_a_silent_first_successful_read() {
+        for revision in [None, Some(7)] {
+            let mut changes =
+                Changes::baseline(Err(arboard::Error::ContentNotAvailable), MANUAL_LIMIT, None)
+                    .unwrap();
+            assert!(changes
+                .observe(revision, Err(arboard::Error::ClipboardOccupied), revision)
+                .unwrap()
+                .is_none());
+            for _ in 0..2 {
+                assert!(changes
+                    .observe(revision, Ok("private".into()), revision)
+                    .unwrap()
+                    .is_none());
+            }
+            let next = revision.map(|n| n + 1);
+            assert_eq!(
+                changes.observe(next, Ok("fresh".into()), next).unwrap(),
+                Some(Message::Clipboard("fresh".into()))
+            );
+        }
     }
 
     #[test]
