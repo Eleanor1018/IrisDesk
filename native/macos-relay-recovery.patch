@@ -8,7 +8,29 @@
  // Rolling window shared by the encode queue delay and the encode stage timings
  // below. File scope so the capture-side copy, which is measured before the
  // frame reaches the encode queue, can use the same window.
-@@ -3567,7 +3568,7 @@
+@@ -2706,6 +2707,21 @@
+   // A low source cadence alone cannot be corrected by reducing pixels.
+   if (!recover_cadence && !pacer_overload &&
+       !startup_critical_encode_backlog && !sustained_encode_backlog) {
++    // A low-cadence relay desktop has a dedicated still-IDR path. Do not
++    // run a competing motion trial while it is frozen or waiting for the
++    // next capacity window: its first IDR can dominate the sparse QP samples
++    // and roll back an otherwise healthy resize. Resume immediately on motion.
++    if (!keyframe_recovery && relay_path_state_.load() == 1 &&
++        context->codec->SupportsLargeRelayKeyframes() &&
++        now_ms - context->source_resolution_initialized_ms < kInitialResolutionRecoveryMs &&
++        context->measured_capture_input_frame_rate > 0 &&
++        context->measured_capture_input_frame_rate <= 15 &&
++        (context->freeze_resolution ||
++         (context->last_static_detail_refresh_ms >= 0 &&
++          now_ms - context->last_static_detail_refresh_ms <
++              VideoAdaptationPolicy::UpgradeWindow::kWindowMs))) {
++      return;
++    }
+     // Sparse desktop updates rarely collect 15 new samples before the page
+     // changes again. Allow one measured step on a quiet, loss-free queue.
+     // Keep the ordinary trial, IDR byte check and rollback on resumed motion.
+@@ -3567,7 +3583,7 @@
        if (UsesKeyframeSizeBudget(media_config_)) {
          context->last_sent_keyframe = StreamContext::KeyframeResolutionRecovery{
              static_cast<int>(encoded_frame.EncodedWidth()),
@@ -17,7 +39,7 @@
              encoded_frame.Size() * kKeyframeProjectionMargin};
          if (!limited && context->awaiting_budget_keyframe) {
            LOG_INFO("Keyframe recovery queued: channel={} ssrc={} rtp_ts={} capture_us={} "
-@@ -5371,11 +5372,24 @@
+@@ -5371,11 +5387,23 @@
            // A still page needs one sharp refresh, even when its capture rate
            // cannot qualify a moving-video upgrade. A failed IDR still goes
            // through bounded recovery; let the stream settle before retrying.
@@ -27,7 +49,6 @@
 +          // Leave motion, congestion, failure backoff and IDR limits intact.
 +          const bool relay_still = relay_text && static_alr &&
 +              now_ms - context->source_resolution_initialized_ms < kInitialResolutionRecoveryMs &&
-+              context->resolution_upgrade_probe_failure_count == 0 &&
 +              !static_content_network_critical && !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 &&
 +              context->measured_capture_input_frame_rate > 0 &&
 +              context->measured_capture_input_frame_rate <= 15 &&
@@ -44,7 +65,7 @@
            if (context->freeze_resolution && refresh_detail &&
                context->mapped_target_width && context->mapped_target_height) {
              // Keep enough capacity for motion to resume. A speculative native
-@@ -5410,8 +5424,14 @@
+@@ -5410,8 +5438,14 @@
              const bool native_retry = width == source_width && height == source_height &&
                  context->keyframe_failed_pixels == int64_t(source_width) * source_height &&
                  refresh_budget >= context->keyframe_failed_bytes;
