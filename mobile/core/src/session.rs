@@ -37,7 +37,16 @@ pub(super) fn run(
     input: Receiver<(u32, Action)>,
     seed: Option<Seed>,
     mut call: Option<Call>,
+    dial: Option<crate::desk::Dial>,
 ) -> Result<(), String> {
+    let desk = match dial {
+        Some(dial) => Some(dial.resolve(
+            &mut options,
+            seed.as_deref().ok_or("缺少本机设备身份")?,
+            state,
+        )?),
+        None => None,
+    };
     let mut epoch = 1u32;
     loop {
         let key = seed.as_ref().map(|bytes| DeviceKey::from_seed(bytes));
@@ -53,6 +62,7 @@ pub(super) fn run(
         let mut link = Transport::open(&options, state.status.clone(), &state.stop, key, login)?;
         let mut attempt = Attempt {
             state,
+            desk: desk.as_ref(),
             epoch,
             step: Step::Connecting,
             interrupted: false,
@@ -89,6 +99,7 @@ pub(super) fn run(
 
 struct Attempt<'a> {
     state: &'a State,
+    desk: Option<&'a iris_directory::desk::Desk>,
     epoch: u32,
     step: Step,
     interrupted: bool,
@@ -223,6 +234,9 @@ impl Attempt<'_> {
                 c.presented();
             }
             let mut s = self.state.status.lock().unwrap();
+            if let Some(desk) = self.desk {
+                desk.paired(&s.peer_id);
+            }
             s.set(Phase::Streaming, "已连接");
             s.control_granted = grant.control;
             self.step = Step::Active;

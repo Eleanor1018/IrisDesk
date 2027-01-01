@@ -1,6 +1,8 @@
 //! Native mobile controller. One worker owns the transport. The platform
 //! pulls the latest NV12 frame and acknowledges presentation separately.
 #![deny(unsafe_op_in_unsafe_fn)]
+mod desk;
+pub use desk::iris_mobile_desk_endpoint;
 mod directory;
 pub use directory::*;
 mod session;
@@ -18,7 +20,7 @@ use std::{
     ffi::{c_char, c_void, CStr},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::JoinHandle,
 };
@@ -29,6 +31,7 @@ struct State {
     display: Mutex<Display>,
     remote_end: Mutex<Option<EndReason>>,
     stop: AtomicBool,
+    desk_endpoint: Arc<OnceLock<Zeroizing<String>>>,
 }
 
 // Frame handoff and its presentation token change atomically on reconnect.
@@ -97,6 +100,7 @@ fn open(
         options.validate()?;
         None
     };
+    let desk = desk::Dial::take(&mut options)?;
     state.begin(1);
     let client = state.clone();
     let (input, rx) = bounded(256);
@@ -104,7 +108,7 @@ fn open(
         .name("iris-mobile".into())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                session::run(&client, options, rx, seed, call)
+                session::run(&client, options, rx, seed, call, desk)
             }))
             .unwrap_or_else(|_| Err("会话异常结束".into()));
             let mut s = client.status.lock().unwrap_or_else(|e| e.into_inner());

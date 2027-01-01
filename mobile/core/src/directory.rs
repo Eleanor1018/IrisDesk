@@ -178,11 +178,15 @@ pub unsafe extern "C" fn iris_mobile_pair(
     hardware: i32,
     relay: i32,
 ) -> *mut IrisMobile {
-    let (Some(seed), Some(server), Some(invite)) = (
-        seed,
-        unsafe { string(server, 250) }.and_then(|s| iris_directory::endpoint(&s).ok()),
-        unsafe { string(invite, 256) },
-    ) else {
+    let (Some(seed), Some(server), Some(invite)) = (seed, unsafe { string(server, 250) }, unsafe {
+        string(invite, 256)
+    }) else {
+        return null_mut();
+    };
+    if invite.starts_with("IRIS1-") && !crate::desk::valid_path(&server) {
+        return null_mut();
+    }
+    let Ok(server) = iris_directory::endpoint(&server) else {
         return null_mut();
     };
     start(
