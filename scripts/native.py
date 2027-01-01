@@ -22,9 +22,16 @@ def apply_patches(*names):
     patches = [NATIVE / name for name in names]
     reverse = ["git", "apply", "--reverse", "--check"]
     series = b"".join(p.read_bytes() for p in patches)
-    if subprocess.run([*reverse, "-"], cwd=TREE, input=series,
-                      stderr=subprocess.DEVNULL).returncode == 0:
-        return
+    # A reusable tree may also contain an older release's prefix. Check
+    # whole prefixes: a later hunk may have replaced an earlier one.
+    for count in range(len(patches), 0, -1):
+        prefix = b"".join(p.read_bytes() for p in patches[:count])
+        if subprocess.run([*reverse, "-"], cwd=TREE, input=prefix,
+                          stderr=subprocess.DEVNULL).returncode == 0:
+            if count == len(patches):
+                return
+            patches = patches[count:]
+            break
     for patch in patches:
         if subprocess.run([*reverse, patch], cwd=TREE, stderr=subprocess.DEVNULL).returncode:
             run("git", "apply", patch)
@@ -49,9 +56,9 @@ def prepare(desktop=True):
                  "pending-turn.patch", "ice-dual-stack.patch"):
         apply_patches(name)
     if desktop and sys.platform == "darwin":
-        apply_patches("relay-idr.patch", "macos-relay-text.patch")
-        apply_patches("macos-relay-probe.patch")
-        apply_patches("macos-h264-references.patch")
+        apply_patches("relay-idr.patch", "macos-relay-text.patch",
+                      "macos-relay-probe.patch", "macos-h264-references.patch",
+                      "macos-relay-recovery.patch")
     else:
         apply_patches("relay-idr.patch")
     if not desktop:
