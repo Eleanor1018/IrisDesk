@@ -2432,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "irisdesk"
-version = "0.3.20"
+version = "0.3.21"
 dependencies = [
  "arboard",
  "base64 0.22.1",
