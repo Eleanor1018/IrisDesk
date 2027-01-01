@@ -15,8 +15,8 @@
 +    // A low-cadence relay desktop has a dedicated still-IDR path. Do not
 +    // run a competing motion trial while it is frozen or waiting for the
 +    // next capacity window: its first IDR can dominate the sparse QP samples
-+    // and roll back an otherwise healthy resize. Resume immediately on motion.
-+    if (!keyframe_recovery && relay_path_state_.load() == 1 &&
++    // and roll back a healthy resize. Release this hold above 15 fps.
++    if (!keyframe_recovery && context->codec && relay_path_state_.load() == 1 &&
 +        context->codec->SupportsLargeRelayKeyframes() &&
 +        now_ms - context->source_resolution_initialized_ms < kInitialResolutionRecoveryMs &&
 +        context->measured_capture_input_frame_rate > 0 &&
@@ -119,7 +119,7 @@
 +  // Bound only the first IDR of each hardware relay session. At startup
 +  // (~2.7 Mbps), or for dense full-HD and larger desktops, a default IDR
 +  // can exceed the entire TURN admission budget. At intermediate sizes
-+  // keep QP below the motion probe rollback threshold. Deltas refine text
++  // keep the QP floor below the motion rollback threshold. Deltas refine text
 +  // at normal quality, and the pacer still checks the actual encoded size.
 +  const bool tight_budget = average_bitrate_ <= 3000000 || int64_t(raw_width) * raw_height >= 1920 * 1080;
 +  const int relay_qp = tight_budget ? 42 : 36;
