@@ -136,6 +136,16 @@ python3 tests/paired-turn/verify.py --static-text 2940x1912 --require-tiles
 python3 tests/paired-turn/verify.py --static-text --software-host
 ```
 
+需要观察偶发失败时，用同一份测试程序串行跑 20 次。
+
+```sh
+python3 -B tests/paired-turn/verify.py --static-text 2940x1912 --require-tiles --runs 20 --target-dir ./target/paired-turn
+```
+
+`--runs` 默认为 1。多轮只编译一次，每轮重新创建临时目录、证书、设备身份、客户端进程、信令、目录和中继。客户端只在当前进程通过 `SSL_CERT_FILE` 加载本轮测试 CA，不修改系统信任库。会话断言失败或超时后继续下一轮，最终 `SUMMARY` 列出失败的轮次，任何一轮失败都会使脚本非零退出。构建、服务启动等夹具故障会直接终止测试。
+
+按 `RUN` 分隔各轮，查看 `DETAIL` 记录的尺寸变化和首次达到原尺寸时的对比度。等待失败的诊断包含双方状态和尺寸、首帧确认次数 `presented`，以及仅在 `--require-tiles` 模式下记录的精修呈现标志 `repaired`。错误只报告预定义类别，不打印原始会话消息。
+
 两端强制走本机 TURN/TCP。共享端仅采集一次合成笔画图，默认 1920 × 1080，后续使用生产补帧策略。切断中继后还须释放旧输入、重新授权、恢复出画并接收新输入。
 
 - Mac 硬件组必须从共享端统计中读到 `VideoToolbox (H.264 HW)`。这个标识仅在标准码率控制的 H.264 会话要求硬件加速并成功创建后设置。其他编码器回退仍可用于实际连接，但不能通过硬件组验收。
