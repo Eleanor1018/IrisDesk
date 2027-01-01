@@ -5,11 +5,11 @@ use crate::{
     protocol::{Message, Permission},
     tools::{Bus, Revocations},
 };
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex, MutexGuard, TryLockError,
     },
     thread,
     time::{Duration, Instant},
@@ -25,6 +25,8 @@ enum Job {
 pub enum Event {
     Read(Result<Option<Message>, &'static str>),
     Applied(bool),
+    Expired,
+    Unavailable,
 }
 
 #[derive(Clone)]
@@ -52,6 +54,16 @@ pub struct Worker {
     pending: Option<(String, Instant)>,
 }
 
+// The lock guards only occupancy. A panicked worker leaves no shared
+// clipboard state to recover, so a future session may take its empty slot.
+fn claim(slot: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match slot.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 impl Worker {
     pub fn open(
         paired: bool,
@@ -73,7 +85,7 @@ impl Worker {
             .spawn(move || {
                 // A hung system call can retain one thread, never a new thread
                 // per reconnect. Fail closed until that controller's slot is free.
-                let Ok(_slot) = bus.clipboard_lane.try_lock() else {
+                let Some(_slot) = claim(&bus.clipboard_lane) else {
                     return;
                 };
                 if !owner.active() || bus.paused() {
@@ -138,10 +150,14 @@ impl Worker {
             .is_some_and(|(_, received)| now.saturating_duration_since(*received) >= INTERVAL)
         {
             self.pending = None;
-            return Some(Event::Applied(false));
+            return Some(Event::Expired);
         }
         let event = if self.busy {
-            let event = self.replies.try_recv().ok()?;
+            let event = match self.replies.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return Some(Event::Unavailable),
+            };
             self.busy = false;
             if std::mem::take(&mut self.superseded) && matches!(event, Event::Read(_)) {
                 None
@@ -159,7 +175,10 @@ impl Worker {
         } else {
             return event;
         };
-        self.busy = self.jobs.try_send(job).is_ok();
+        if self.jobs.try_send(job).is_err() {
+            return Some(Event::Unavailable);
+        }
+        self.busy = true;
         event
     }
 }
@@ -197,6 +216,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_worker_is_reported_and_does_not_lock_out_later_sessions() {
+        let (mut worker, _requests, results) = blocked();
+        drop(results);
+        assert!(matches!(
+            worker.tick(Instant::now()),
+            Some(Event::Unavailable)
+        ));
+        let slot = Mutex::new(());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = claim(&slot).unwrap();
+            panic!("simulated OS worker failure");
+        });
+        let _new_session = claim(&slot).unwrap();
+        assert!(claim(&slot).is_none());
+    }
+
+    #[test]
     fn an_incoming_copy_supersedes_an_older_read() {
         let (mut worker, requests, results) = blocked();
         worker.apply("incoming".into());
@@ -213,7 +249,7 @@ mod tests {
         worker.apply("old".into());
         worker.apply("new".into());
         let now = Instant::now() + INTERVAL;
-        assert!(matches!(worker.tick(now), Some(Event::Applied(false))));
+        assert!(matches!(worker.tick(now), Some(Event::Expired)));
         results
             .send(Event::Read(Ok(Message::clipboard("late".into()))))
             .unwrap();

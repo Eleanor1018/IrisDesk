@@ -633,6 +633,19 @@ impl Session<'_> {
                 ""
             }
             Some(ClipboardEvent::Read(Err(warning))) => warning,
+            Some(ClipboardEvent::Unavailable) => {
+                // Continue consuming already negotiated clipboard packets
+                // without treating a local worker failure as a protocol error.
+                self.clipboard.take();
+                let mut status = self.status.lock().unwrap();
+                status.clipboard_granted = false;
+                status.clipboard_warning = "剪贴板同步已停止，重新连接后可再试".into();
+                return Ok(());
+            }
+            Some(ClipboardEvent::Expired) => {
+                self.status.lock().unwrap().clipboard_warning = "剪贴板同步超时，请重新复制".into();
+                return Ok(());
+            }
             Some(ClipboardEvent::Applied(success)) => {
                 let warning = if success {
                     self.clipboard_warning
