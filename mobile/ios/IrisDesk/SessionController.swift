@@ -56,6 +56,7 @@ final class SessionController: ObservableObject {
     @Published private(set) var phase: SessionPhase = .idle
     @Published private(set) var checkCode = ""
     @Published private(set) var errorMessage = ""
+    @Published var trackpad = false
     @Published private(set) var canControl = false
     @Published private(set) var epoch: UInt32 = 1
 
@@ -76,7 +77,7 @@ final class SessionController: ObservableObject {
     private var storageReady = false
     private var generation = 0
     private var profile: PairingProfile?
-    private var pairing: (profile: PairingProfile, name: String, origin: String?)?
+    private var pairing: (profile: PairingProfile, name: String, origin: String?, defaultName: String?)?
     private var directory: ComputerDirectory?
     private var presence: Task<Void, Never>?
     private var lastOnline: Set<String>?
@@ -218,7 +219,7 @@ final class SessionController: ObservableObject {
                 opened = identity.seed.withUnsafeBytes {
                     iris_mobile_pair($0.bindMemory(to: UInt8.self).baseAddress, url, code, 1, 0)
                 }
-                if opened != nil { pairing = (identity, alias, nil) }
+                if opened != nil { pairing = (identity, alias, nil, nil) }
             } catch {
                 errorMessage = error.localizedDescription
                 return
@@ -266,7 +267,7 @@ final class SessionController: ObservableObject {
                     iris_mobile_pair($0.bindMemory(to: UInt8.self).baseAddress, identity.server, code, 1, 0)
                 }
                 guard let opened else { return self.fail("请检查设备 ID、验证码和服务器。") }
-                self.pairing = (identity, alias.isEmpty ? "电脑 " + number.suffix(4) : alias, origin)
+                self.pairing = (identity, alias, origin, "电脑 " + number.suffix(4))
                 self.begin(opened)
             } catch {
                 self.fail(error.localizedDescription)
@@ -301,6 +302,7 @@ final class SessionController: ObservableObject {
         pairing = nil
         resetMedia()
         epoch = 1
+        trackpad = false
         phase = .idle
         if active { pollDirectory() }
     }
@@ -350,7 +352,8 @@ final class SessionController: ObservableObject {
                         }
                         identity = try identity.bound(to: String(cString: buffer), origin: origin)
                     }
-                    let next = try identity.adding(verified: status.peerId, name: request.name)
+                    let next = try identity.adding(verified: status.peerId, name: request.name,
+                                                   defaultName: request.defaultName)
                     store(.save(next))
                 } catch {
                     errorMessage = error.localizedDescription

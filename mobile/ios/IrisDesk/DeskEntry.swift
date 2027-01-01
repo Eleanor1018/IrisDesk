@@ -62,3 +62,42 @@ enum DeskOrigin {
         return token.count == 64 && token.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 }
+
+/// Transient only. Keep a typed PIN while correcting the ID, but never
+/// submit an earlier target after an ambiguous or unsuccessful paste.
+struct ConnectionDraft {
+    var deviceMode = true
+    var id = ""
+    var pin = ""
+    var invite = ""
+    var name = ""
+    var error = ""
+
+    var code: String? {
+        guard error.isEmpty else { return nil }
+        if deviceMode { return DeskEntry.code(id: id, pin: pin) }
+        guard case .legacy(let code) = DeskEntry.parse(invite) else { return nil }
+        return code
+    }
+
+    var remote: Bool { deviceMode || code?.hasPrefix("WAN1-") == true }
+
+    mutating func paste(_ text: String) {
+        error = ""
+        id = ""
+        pin = ""
+        invite = ""
+        name = ""
+        switch DeskEntry.parse(text) {
+        case let .device(number, password):
+            deviceMode = true
+            id = number
+            pin = password
+        case let .legacy(token):
+            deviceMode = false
+            invite = token
+        case nil:
+            error = "请粘贴一组完整的连接信息。"
+        }
+    }
+}

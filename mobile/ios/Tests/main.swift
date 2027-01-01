@@ -80,6 +80,21 @@ precondition((try? many.adding(verified: String(repeating: "b", count: 64), name
 let renamed = try many.adding(verified: id, name: "家里")
 precondition(renamed.names.count == 128 && renamed.names[id] == "家里")
 precondition(renamed.removing(id)?.names.count == 127)
+let initialRoute = server + "/d/" + id
+let rotatedRoute = server + "/d/" + String(repeating: "b", count: 64)
+let enrolled = try first.bound(to: initialRoute, origin: server)
+let rotated = try enrolled.bound(to: rotatedRoute, origin: server)
+precondition(rotated.server == rotatedRoute && rotated.names == first.names && rotated.seed == first.seed)
+precondition((try? enrolled.bound(to: server, origin: server)) == nil)
+let other = "wss://other.invalid"
+precondition((try? enrolled.bound(to: other + "/d/" + id, origin: server)) == nil)
+precondition((try? enrolled.bound(to: other + "/d/" + id, origin: other)) == nil)
+let kept = try rotated.adding(verified: id, name: "", defaultName: "电脑 1234")
+precondition(kept.names == first.names)
+let named = try kept.adding(verified: id, name: "书房", defaultName: "电脑 1234")
+precondition(named.names[id] == "书房")
+let fresh = try draft.adding(verified: id, name: "", defaultName: "电脑 1234")
+precondition(fresh.names[id] == "电脑 1234")
 print("Pairing profile checks passed")
 
 func damage(_ bytes: Data) -> DamagedPairing {

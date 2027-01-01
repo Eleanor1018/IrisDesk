@@ -28,6 +28,19 @@ enum DeskTests {
         for invalid in [root + "/custom", route + "/other", route + "0", "ws://host", "wss://a@b"] {
             precondition(DeskOrigin.base(invalid) == nil)
         }
+        var draft = ConnectionDraft()
+        draft.paste("连接信息 IRIS1-012345678-ABCD234567 谢谢")
+        precondition(draft.code == "IRIS1-012345678-ABCD234567" && draft.remote)
+        draft.id = "01234567X"
+        precondition(draft.code == nil && draft.pin == "ABCD234567")
+        draft.id = "012345678"
+        precondition(draft.code != nil)
+        draft.paste("未识别")
+        precondition(draft.code == nil && draft.pin.isEmpty && draft.id.isEmpty)
+        draft.paste("iris-lan-v1.abcdef0123456789")
+        precondition(!draft.remote && !draft.deviceMode && draft.code != nil)
+        draft.paste("WAN1-abcdef0123456789")
+        precondition(draft.remote && !draft.deviceMode && draft.code != nil)
         print("Desk entry and endpoint boundaries passed")
     }
 }

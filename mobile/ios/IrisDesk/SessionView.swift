@@ -28,7 +28,6 @@ struct SessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var inputBridge = InputBarBridge()
     @State private var showInputBar = false
-    @State private var trackpad = false
     @State private var zoomScale: CGFloat = 1.0
     @State private var zoomResetToken = 0
     @State private var inputResetToken = 0
@@ -58,7 +57,7 @@ struct SessionView: View {
                 RemoteVideoSurfaceView(
                     session: session,
                     canControl: session.canControl && scenePhase == .active,
-                    trackpad: trackpad,
+                    trackpad: session.trackpad,
                     acceptsHardwareKeys: !showInputBar,
                     zoomResetToken: zoomResetToken,
                     inputResetToken: inputResetToken,
@@ -121,7 +120,7 @@ struct SessionView: View {
     private func topBarRow(compact: Bool) -> some View {
         HStack(spacing: compact ? 6 : 10) {
             disconnectButton(compact: compact)
-            TouchModeMenu(canControl: session.canControl, trackpad: $trackpad)
+            TouchModeMenu(canControl: session.canControl, trackpad: $session.trackpad)
                 .frame(minHeight: 44)
             Spacer(minLength: compact ? 0 : 4)
             trailingControls(compact: compact)
@@ -135,7 +134,7 @@ struct SessionView: View {
                 Spacer(minLength: 4)
                 trailingControls(compact: true)
             }
-            TouchModeMenu(canControl: session.canControl, trackpad: $trackpad)
+            TouchModeMenu(canControl: session.canControl, trackpad: $session.trackpad)
                 .frame(minHeight: 44)
         }
     }

@@ -10,7 +10,7 @@ check() {
     xcrun --sdk macosx swiftc "$@" -o "$out/$name"
     "$out/$name"
 }
-check pairing -D IRIS_PAIRING_TESTS ../IrisDesk/{Control,Pairing}.swift main.swift
+check pairing -D IRIS_PAIRING_TESTS ../IrisDesk/{Control,Pairing,DeskEntry}.swift main.swift
 check pointer ../IrisDesk/{Control,PointerInput}.swift PointerTests.swift
 check keyboard ../IrisDesk/{Control,HardwareKeyboard}.swift KeyboardTests.swift
 check desk ../IrisDesk/DeskEntry.swift DeskTests.swift

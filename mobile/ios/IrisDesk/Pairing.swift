@@ -47,7 +47,8 @@ struct PairingProfile: Codable {
         id.utf8.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    func adding(verified id: String, name: String) throws -> Self {
+    func adding(verified id: String, name alias: String, defaultName: String? = nil) throws -> Self {
+        let name = alias.isEmpty && defaultName != nil ? names[id] ?? defaultName ?? "" : alias
         guard Self.validKey(id) else { throw PairingError("对方未提供可验证的设备身份，未保存配对。") }
         guard Self.validName(name) else { throw PairingError("请设置有效的电脑名称。") }
         guard names.count < 128 || names[id] != nil else { throw PairingError("最多可保存 128 台电脑。") }
@@ -215,12 +216,11 @@ final class ComputerDirectory {
 }
 #endif
 
-#if os(iOS)
 extension PairingProfile {
-    // Only a service-issued route from this exact origin can replace the
-    // public entry point. A second pairing must keep our existing route.
+    // After the same key has authenticated and video is presented, the
+    // service may rotate our route. Never transfer that key across origins.
     func bound(to route: String, origin: String) throws -> Self {
-        guard DeskOrigin.isRoute(route, for: origin), server == origin || server == route else {
+        guard DeskOrigin.isRoute(route, for: origin), DeskOrigin.base(server) == origin else {
             throw PairingError("服务器返回的设备身份不匹配，未保存配对。")
         }
         var next = Self(server: route, seed: seed)
@@ -229,6 +229,7 @@ extension PairingProfile {
     }
 }
 
+#if os(iOS)
 extension PairingStore {
     // Desk enrollment precedes approval. Reuse the local key after either
     // a cancelled attempt or the last contact being forgotten. A separate
