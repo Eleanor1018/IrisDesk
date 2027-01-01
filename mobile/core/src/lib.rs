@@ -88,6 +88,16 @@ pub struct IrisMobile {
     worker: JoinHandle<()>,
 }
 
+// A desktop can report a generic failure before sending its grant. The
+// protocol does not expose whether capture, permissions or input failed.
+fn remote_failure(pairing: bool, phase: Phase) -> &'static str {
+    if pairing && matches!(phase, Phase::Waiting | Phase::Approval) {
+        "电脑未能开始共享。请在电脑上检查录屏和控制权限，再用新的验证码连接。"
+    } else {
+        "对方的会话发生错误"
+    }
+}
+
 fn open(
     mut options: Options,
     seed: Option<Seed>,
@@ -101,6 +111,7 @@ fn open(
         None
     };
     let desk = desk::Dial::take(&mut options)?;
+    let pairing = desk.is_some();
     state.begin(1);
     let client = state.clone();
     let (input, rx) = bounded(256);
@@ -116,7 +127,10 @@ fn open(
             match reason {
                 Some(EndReason::Declined) => s.set(Phase::Error, "对方拒绝了连接请求"),
                 Some(EndReason::Stopped) => s.set(Phase::Error, "对方已结束会话"),
-                Some(EndReason::Failed) => s.set(Phase::Error, "对方的会话发生错误"),
+                Some(EndReason::Failed) => {
+                    let message = remote_failure(pairing, s.phase);
+                    s.set(Phase::Error, message);
+                }
                 None => match result {
                     Err(e) if !client.stop.load(Ordering::Acquire) => s.set(Phase::Error, &e),
                     _ => s.set(Phase::Idle, ""),
@@ -397,6 +411,15 @@ pub unsafe extern "C" fn iris_mobile_close(handle: *mut IrisMobile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_initial_desktop_pairing_suggests_checking_host_permissions() {
+        for phase in [Phase::Waiting, Phase::Approval] {
+            assert!(remote_failure(true, phase).contains("新的验证码"));
+            assert!(!remote_failure(false, phase).contains("验证码"));
+        }
+        assert!(!remote_failure(true, Phase::Streaming).contains("验证码"));
+    }
+
     #[test]
     fn reject_oversize_text_and_invalid_button() {
         assert!(allowed(&Action::Text("字".repeat(85))));

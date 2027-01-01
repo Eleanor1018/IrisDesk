@@ -14,6 +14,8 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+const RETRY: &str =
+    "请确认电脑在线，核对设备 ID 并输入「共享本机」当前的验证码。用过的验证码不能再用。";
 const INVALID: &str = "请检查九位设备 ID 和十位验证码";
 const OFFLINE: &str = "暂时无法连接设备服务，请稍后重试";
 const CHANGED: &str = "设备服务或本机凭据已变更，请检查配对信息";
@@ -176,8 +178,12 @@ impl Dial {
         loop {
             check()?;
             match dial.reply.recv_timeout(POLL) {
-                Ok(result) => {
-                    bind(options, endpoint, result?)?;
+                // The gateway deliberately does not distinguish an unknown
+                // ID, an offline host and a consumed PIN. Never replay a dial.
+                Ok(Err(_)) if !dial.connected() => return Err(OFFLINE.into()),
+                Ok(Err(_)) => return Err(RETRY.into()),
+                Ok(Ok(reply)) => {
+                    bind(options, endpoint, reply)?;
                     return Ok(Introduction {
                         _desk: desk,
                         dial,

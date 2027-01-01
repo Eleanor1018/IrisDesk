@@ -279,7 +279,10 @@ fn short_code() -> Result<(), String> {
             assert!(s["checkCode"] == "" && s["control"] == false);
             s["phase"] == "error"
         });
-        assert!(phone.snapshot()["message"] == "设备不可用或协助码已失效，请核对后重试");
+        let rejected = phone.snapshot();
+        let hint = rejected["message"].as_str().unwrap();
+        assert!(hint.contains("电脑在线") && hint.contains("当前的验证码"));
+        assert!(!hint.contains(&pin));
         assert!(phone.route().is_none() && host.snapshot().desk_pin == pin);
         assert_eq!(STARTS.load(SeqCst), before);
         assert_eq!(INPUTS.load(SeqCst), 0);
