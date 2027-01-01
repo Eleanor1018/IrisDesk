@@ -160,7 +160,9 @@ impl Attempt<'_> {
                     return Err("连接已中断".into());
                 }
             }
-            if self.step != Step::Active && now > deadline {
+            // A late first frame must still leave the full pairing round trip.
+            let expires = self.confirmation.as_ref().map_or(deadline, |c| c.deadline);
+            if self.step != Step::Active && now > expires {
                 self.interrupted = self.step == Step::Granted;
                 return Err(match self.step {
                     Step::Requested => "等待电脑确认超时",

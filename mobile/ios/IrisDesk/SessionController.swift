@@ -87,7 +87,8 @@ final class SessionController: ObservableObject {
     private weak var surface: VideoSurface?
     private var link: CADisplayLink?
     private var nextPoll: CFTimeInterval = 0
-    private var acknowledged = false
+    @Published private var acknowledged = false
+    var confirmingPairing: Bool { acknowledged && pairing?.origin != nil }
 
     func foreground(_ value: Bool) {
         guard active != value else { return }

@@ -50,7 +50,7 @@ impl Introduction {
 
 pub(crate) struct Confirmation {
     received: Receiver<()>,
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     route: Zeroizing<String>,
 }
 

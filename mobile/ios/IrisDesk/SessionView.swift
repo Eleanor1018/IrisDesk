@@ -68,7 +68,7 @@ struct SessionView: View {
                     if session.phase == .presenting {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small).tint(Color.white)
-                            Text("等待首帧")
+                            Text(session.confirmingPairing ? "正在确认配对" : "等待首帧")
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(Color.white.opacity(0.92))
                         }
