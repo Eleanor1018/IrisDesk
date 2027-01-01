@@ -39,7 +39,7 @@ struct PairingProfile: Codable {
     static func validName(_ name: String) -> Bool {
         !name.isEmpty && name.utf8.count <= 64 &&
         name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
-        !name.contains("WAN1-") && !name.contains("iris-lan-v1.") &&
+        !name.localizedCaseInsensitiveContains("IRIS1-") && !name.contains("WAN1-") && !name.contains("iris-lan-v1.") &&
         name.rangeOfCharacter(from: .controlCharacters) == nil
     }
 
@@ -211,6 +211,62 @@ final class ComputerDirectory {
     func dial(_ id: String) -> OpaquePointer? {
         guard online()?.contains(id) == true else { return nil }
         return iris_mobile_dial(handle, id, 1, 0)
+    }
+}
+#endif
+
+#if os(iOS)
+extension PairingProfile {
+    // Only a service-issued route from this exact origin can replace the
+    // public entry point. A second pairing must keep our existing route.
+    func bound(to route: String, origin: String) throws -> Self {
+        guard DeskOrigin.isRoute(route, for: origin), server == origin || server == route else {
+            throw PairingError("服务器返回的设备身份不匹配，未保存配对。")
+        }
+        var next = Self(server: route, seed: seed)
+        next.names = names
+        return next
+    }
+}
+
+extension PairingStore {
+    // Desk enrollment precedes approval. Reuse the local key after either
+    // a cancelled attempt or the last contact being forgotten. A separate
+    // keychain item per public origin never stores another device's PIN.
+    static func prepareDesk(origin: String, existing: PairingProfile?,
+                            done: @escaping @MainActor (Result<PairingProfile, Error>) -> Void) {
+        queue.async {
+            let result = Result { try deskIdentity(origin: origin, existing: existing) }
+            DispatchQueue.main.async { done(result) }
+        }
+    }
+
+    private static func deskIdentity(origin: String, existing: PairingProfile?) throws -> PairingProfile {
+        if let existing {
+            guard DeskOrigin.base(existing.server) == origin else {
+                throw PairingError("已保存的电脑属于其他服务器，请先移除配对再切换。")
+            }
+            return existing
+        }
+        var key = item
+        key[kSecAttrService as String] = "com.irisdesk.mobile.desk.v1"
+        key[kSecAttrAccount as String] = origin
+        var bytes: CFTypeRef?
+        let read = key.merging([kSecReturnData as String: true]) { _, value in value }
+        let status = SecItemCopyMatching(read as CFDictionary, &bytes)
+        if status == errSecSuccess, let seed = bytes as? Data, seed.count == 32 {
+            return PairingProfile(server: origin, seed: seed)
+        }
+        guard status == errSecItemNotFound else {
+            throw PairingError("无法读取本机身份，请检查应用签名和钥匙串。")
+        }
+        let identity = try PairingProfile.prepare(server: origin, existing: nil)
+        key[kSecValueData as String] = identity.seed
+        key[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        guard SecItemAdd(key as CFDictionary, nil) == errSecSuccess else {
+            throw PairingError("无法保存本机身份，请检查应用签名和钥匙串。")
+        }
+        return identity
     }
 }
 #endif

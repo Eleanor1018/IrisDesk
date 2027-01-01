@@ -63,13 +63,20 @@ final class SessionController: ObservableObject {
     @Published private(set) var directoryMessage = ""
     @Published private var damagedPairing: DamagedPairing?
     var canResetPairing: Bool { active && phase == .idle && damagedPairing != nil }
-    var hasServer: Bool { profile != nil }
+    private static let bundledOrigin: String? = {
+        guard let host = Bundle.main.object(forInfoDictionaryKey: "IrisDeskServiceAuthority") as? String,
+              !host.isEmpty, !host.contains("/"), let base = ComputerDirectory.endpoint("wss://" + host),
+              DeskOrigin.base(base) == base else { return nil }
+        return base
+    }()
+    var hasServer: Bool { profile != nil || Self.bundledOrigin != nil }
+    private var enrollment: UUID?
 
     private var active = false
     private var storageReady = false
     private var generation = 0
     private var profile: PairingProfile?
-    private var pairing: (profile: PairingProfile, name: String)?
+    private var pairing: (profile: PairingProfile, name: String, origin: String?)?
     private var directory: ComputerDirectory?
     private var presence: Task<Void, Never>?
     private var lastOnline: Set<String>?
@@ -179,6 +186,15 @@ final class SessionController: ObservableObject {
         let code = invite.trimmingCharacters(in: .whitespacesAndNewlines)
         let address = server.trimmingCharacters(in: .whitespacesAndNewlines)
         let alias = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if code.hasPrefix("IRIS1-") {
+            guard case .device(let number, let pin) = DeskEntry.parse(code),
+                  DeskEntry.code(id: number, pin: pin) == code else {
+                errorMessage = "请检查设备 ID 和验证码。"
+                return
+            }
+            startDesk(code: code, number: number, server: address, alias: alias)
+            return
+        }
         let wan = code.hasPrefix("WAN1-")
         guard !code.isEmpty, !code.utf8.contains(0) else {
             errorMessage = "请检查共享码。"
@@ -186,7 +202,7 @@ final class SessionController: ObservableObject {
         }
         var url = ""
         if wan {
-            let requested = address.isEmpty ? profile?.server ?? "" : address
+            let requested = address.isEmpty ? profile?.server ?? Self.bundledOrigin ?? "" : address
             guard let endpoint = ComputerDirectory.endpoint(requested) else {
                 errorMessage = "请先在设置中填写有效的服务器地址。"
                 return
@@ -202,7 +218,7 @@ final class SessionController: ObservableObject {
                 opened = identity.seed.withUnsafeBytes {
                     iris_mobile_pair($0.bindMemory(to: UInt8.self).baseAddress, url, code, 1, 0)
                 }
-                if opened != nil { pairing = (identity, alias) }
+                if opened != nil { pairing = (identity, alias, nil) }
             } catch {
                 errorMessage = error.localizedDescription
                 return
@@ -215,6 +231,47 @@ final class SessionController: ObservableObject {
             return
         }
         begin(handle)
+    }
+
+    private func startDesk(code: String, number: String, server: String, alias: String) {
+        guard storageReady else {
+            if errorMessage.isEmpty { errorMessage = "配对信息暂不可用，请稍后再试。" }
+            return
+        }
+        let saved = profile.flatMap { DeskOrigin.base($0.server) }
+        let requested = server.isEmpty ? saved ?? Self.bundledOrigin ?? "" : server
+        guard !requested.dropFirst(6).dropLast(requested.hasSuffix("/") ? 1 : 0).contains("/"),
+              let origin = ComputerDirectory.endpoint(requested), DeskOrigin.base(origin) == origin else {
+            errorMessage = "请在设置中填写服务器的 WSS 基础地址。"
+            return
+        }
+        guard alias.isEmpty || PairingProfile.validName(alias) else {
+            errorMessage = "请检查电脑名称。"
+            return
+        }
+        let attempt = UUID()
+        enrollment = attempt
+        errorMessage = ""
+        phase = .connecting
+        PairingStore.prepareDesk(origin: origin, existing: profile) { [weak self] result in
+            guard let self, self.enrollment == attempt else { return }
+            self.enrollment = nil
+            guard self.active, UIApplication.shared.applicationState == .active else {
+                self.stop()
+                return
+            }
+            do {
+                let identity = try result.get()
+                let opened = identity.seed.withUnsafeBytes {
+                    iris_mobile_pair($0.bindMemory(to: UInt8.self).baseAddress, identity.server, code, 1, 0)
+                }
+                guard let opened else { return self.fail("请检查设备 ID、验证码和服务器。") }
+                self.pairing = (identity, alias.isEmpty ? "电脑 " + number.suffix(4) : alias, origin)
+                self.begin(opened)
+            } catch {
+                self.fail(error.localizedDescription)
+            }
+        }
     }
 
     private func begin(_ handle: OpaquePointer) {
@@ -237,6 +294,7 @@ final class SessionController: ObservableObject {
     }
 
     func stop() {
+        enrollment = nil
         link?.invalidate()
         link = nil
         peer = nil
@@ -284,7 +342,15 @@ final class SessionController: ObservableObject {
             if let request = pairing {
                 pairing = nil
                 do {
-                    let next = try request.profile.adding(verified: status.peerId, name: request.name)
+                    var identity = request.profile
+                    if let origin = request.origin {
+                        var buffer = [CChar](repeating: 0, count: 256)
+                        guard let peer, iris_mobile_desk_endpoint(peer.handle, &buffer, buffer.count) > 0 else {
+                            throw PairingError("未取得本机设备凭据，未保存配对。")
+                        }
+                        identity = try identity.bound(to: String(cString: buffer), origin: origin)
+                    }
+                    let next = try identity.adding(verified: status.peerId, name: request.name)
                     store(.save(next))
                 } catch {
                     errorMessage = error.localizedDescription
