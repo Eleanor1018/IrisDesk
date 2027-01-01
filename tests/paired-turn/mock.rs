@@ -116,7 +116,10 @@ pub mod clipboard {
                 Ok(Self(Some("fixture clipboard".into())))
             }
         }
-        pub fn apply(&mut self, text: &str) -> Result<(), String> {
+        pub fn apply(&mut self, text: &str, allowed: impl FnOnce() -> bool) -> Result<(), String> {
+            if !allowed() {
+                return Err("clipboard permission ended".into());
+            }
             if text == LATE_TEXT {
                 LATE_WRITE.store(true, SeqCst);
                 return Ok(());

@@ -48,6 +48,7 @@ pub struct Worker {
     replies: Receiver<Event>,
     next_poll: Instant,
     busy: bool,
+    superseded: bool,
     pending: Option<(String, Instant)>,
 }
 
@@ -91,11 +92,11 @@ impl Worker {
                     let result = match job {
                         Job::Poll if bus.paused() => Event::Read(Ok(None)),
                         Job::Poll => Event::Read(clipboard.poll()),
-                        Job::Write(text, received) => Event::Applied(
-                            !bus.paused()
-                                && received.elapsed() < INTERVAL
-                                && clipboard.apply(&text).is_ok(),
-                        ),
+                        Job::Write(text, received) => {
+                            let allowed =
+                                || owner.active() && !bus.paused() && received.elapsed() < INTERVAL;
+                            Event::Applied(allowed() && clipboard.apply(&text, allowed).is_ok())
+                        }
                     };
                     if !owner.active() || results.send(result).is_err() {
                         break;
@@ -112,12 +113,16 @@ impl Worker {
             replies,
             next_poll: Instant::now(),
             busy: false,
+            superseded: false,
             pending: None,
         })
     }
 
     // Coalesce copies while the OS is busy. Never queue a backlog of secrets.
     pub fn apply(&mut self, text: String) {
+        // A local read started before this inbound copy must not swap
+        // the two clipboards, even if the queued write eventually expires.
+        self.superseded = self.busy;
         self.pending = Some((text, Instant::now()));
     }
 
@@ -138,7 +143,11 @@ impl Worker {
         let event = if self.busy {
             let event = self.replies.try_recv().ok()?;
             self.busy = false;
-            Some(event)
+            if std::mem::take(&mut self.superseded) && matches!(event, Event::Read(_)) {
+                None
+            } else {
+                Some(event)
+            }
         } else {
             None
         };
@@ -181,9 +190,21 @@ mod tests {
             replies,
             next_poll: Instant::now(),
             busy: true,
+            superseded: false,
             pending: None,
         };
         (worker, requests, results)
+    }
+
+    #[test]
+    fn an_incoming_copy_supersedes_an_older_read() {
+        let (mut worker, requests, results) = blocked();
+        worker.apply("incoming".into());
+        results
+            .send(Event::Read(Ok(Message::clipboard("old".into()))))
+            .unwrap();
+        assert!(worker.tick(Instant::now()).is_none());
+        assert!(matches!(requests.try_recv(), Ok(Job::Write(text, _)) if text == "incoming"));
     }
 
     #[test]
@@ -193,8 +214,10 @@ mod tests {
         worker.apply("new".into());
         let now = Instant::now() + INTERVAL;
         assert!(matches!(worker.tick(now), Some(Event::Applied(false))));
-        results.send(Event::Read(Ok(None))).unwrap();
-        assert!(matches!(worker.tick(now), Some(Event::Read(Ok(None)))));
+        results
+            .send(Event::Read(Ok(Message::clipboard("late".into()))))
+            .unwrap();
+        assert!(worker.tick(now).is_none());
         assert!(matches!(requests.try_recv(), Ok(Job::Poll)));
     }
 

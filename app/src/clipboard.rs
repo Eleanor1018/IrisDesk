@@ -46,13 +46,18 @@ impl Clipboard {
         self.changes.observe(before, text, self.revisions.read())
     }
 
-    pub fn apply(&mut self, text: &str) -> Result<(), String> {
+    pub fn apply(&mut self, text: &str, allowed: impl FnOnce() -> bool) -> Result<(), String> {
         self.changes.receive(text, self.revisions.read(), |value| {
             let writer = self.system.set();
             #[cfg(target_os = "macos")]
             let writer = writer.exclude_from_history();
             #[cfg(windows)]
             let writer = writer.exclude_from_monitoring();
+            // Acquiring Windows clipboard ownership may itself have blocked.
+            // Check the grant at the final boundary before writing any data.
+            if !allowed() {
+                return Err(UNAVAILABLE.into());
+            }
             writer.text(value).map_err(|_| UNAVAILABLE.to_owned())?;
             Ok(self.revisions.after_write())
         })
