@@ -42,7 +42,7 @@ data class DeskState(
     internal fun update(status: JSONObject): DeskState {
         val next = when (status.getString("phase")) {
             "connecting" -> Phase.CONNECTING
-            "waiting" -> Phase.APPROVAL
+            "waiting" -> if (status.optString("checkCode").isBlank()) Phase.CONNECTING else Phase.APPROVAL
             "granted" -> Phase.WAITING
             "streaming" -> Phase.STREAMING
             "ended" -> Phase.IDLE

@@ -32,7 +32,9 @@ int iris_mobile_desk_endpoint(const IrisMobile *, char *out, size_t capacity);
 IrisMobile *iris_mobile_dial(const IrisDirectory *, const char *peer,
                              int hardware, int relay);
 /* Poll into >=2048 bytes. JSON object {phase,checkCode,message,control,route,peerId,rtt,epoch}.
- * phase is connecting, waiting (show 6-digit checkCode), granted, streaming, ended, error.
+ * phase is connecting, waiting, granted, streaming, ended, error.
+ * While waiting, show the six-digit checkCode if present. An empty code
+ * means the host is preparing capture and has not issued a media grant.
  * Returns byte count excluding NUL, or -1. */
 int iris_mobile_status(const IrisMobile *, char *json, size_t capacity);
 /* Poll from render thread at display cadence. Newest frame only, contiguous NV12
