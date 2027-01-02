@@ -265,6 +265,13 @@ struct SessionView: View {
                 .padding(.horizontal, 12)
             }
 
+            if let warning = inputBridge.warning {
+                Text(warning)
+                    .font(.footnote)
+                    .foregroundStyle(.yellow)
+                    .padding(.horizontal, 12)
+            }
+
             HStack(spacing: 8) {
                 CommitTextField(bridge: inputBridge, canControl: session.canControl) { text in
                     session.sendText(text)
@@ -304,6 +311,7 @@ struct SessionView: View {
 @MainActor
 private final class InputBarBridge: ObservableObject {
     @Published private(set) var canSend = false
+    @Published private(set) var warning: String?
     weak var textField: UITextField?
     private var generation = 0
 
@@ -312,11 +320,12 @@ private final class InputBarBridge: ObservableObject {
         // Cancel older callbacks even when composition returns to the
         // current published state before the main actor gets a turn.
         generation &+= 1
-        guard ready != canSend else { return }
+        guard ready != canSend || warning != nil else { return }
         let expected = generation
         Task { @MainActor [weak self] in
             guard let self, self.generation == expected else { return }
-            self.canSend = ready
+            if self.canSend != ready { self.canSend = ready }
+            if self.warning != nil { self.warning = nil }
         }
     }
 
@@ -324,17 +333,23 @@ private final class InputBarBridge: ObservableObject {
         syncState(canControl: false)
     }
 
-    func submit(canControl: Bool, send: (String) -> Void) {
+    func submit(canControl: Bool, send: (String) -> String?) {
         guard canControl, let field = textField, field.markedTextRange == nil,
               let text = field.text, !text.isEmpty else { return }
+        if let message = send(text) {
+            warning = message
+            UIAccessibility.post(notification: .announcement, argument: message)
+            return
+        }
         generation &+= 1
         field.text = ""
         canSend = false
-        send(text)
+        warning = nil
     }
 
     func discard() {
         generation &+= 1
+        if warning != nil { warning = nil }
         if let field = textField {
             field.unmarkText()
             field.text = ""
@@ -347,7 +362,7 @@ private final class InputBarBridge: ObservableObject {
 private struct CommitTextField: UIViewRepresentable {
     let bridge: InputBarBridge
     let canControl: Bool
-    let onSubmit: (String) -> Void
+    let onSubmit: (String) -> String?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(bridge: bridge, canControl: canControl, onSubmit: onSubmit)
@@ -408,9 +423,9 @@ private struct CommitTextField: UIViewRepresentable {
     final class Coordinator: NSObject, UITextFieldDelegate {
         let bridge: InputBarBridge
         var canControl: Bool
-        var onSubmit: (String) -> Void
+        var onSubmit: (String) -> String?
 
-        init(bridge: InputBarBridge, canControl: Bool, onSubmit: @escaping (String) -> Void) {
+        init(bridge: InputBarBridge, canControl: Bool, onSubmit: @escaping (String) -> String?) {
             self.bridge = bridge
             self.canControl = canControl
             self.onSubmit = onSubmit
