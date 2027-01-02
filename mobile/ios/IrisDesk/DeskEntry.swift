@@ -33,6 +33,16 @@ enum DeskEntry: Equatable {
     private static let invitation = try! NSRegularExpression(pattern:
         #"(?<![A-Za-z0-9_])(?:[Ii][Rr][Ii][Ss]1[\s－—-]+([0-9]{3}[\s－—-]?[0-9]{3}[\s－—-]?[0-9]{3})[\s－—-]+([2-9A-HJ-NP-Za-hj-np-z]{5}[\s－—-]?[2-9A-HJ-NP-Za-hj-np-z]{5})(?![A-Za-z0-9_])|(?:WAN1-|iris-lan-v1\.)[A-Za-z0-9+/=._-]{7,}[A-Za-z0-9+/=_-])"#)
 
+    // Remarks are displayed in the clear and may be saved. Reject even
+    // multiple invites or an incomplete token, while allowing plain "iris1".
+    static func containsCredential(_ value: String) -> Bool {
+        value.utf8.count > 16_384 ||
+        value.localizedCaseInsensitiveContains("IRIS1-") ||
+        value.localizedCaseInsensitiveContains("iris-lan-v1.") ||
+        value.localizedCaseInsensitiveContains("WAN1-") ||
+        invitation.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+    }
+
     static func parse(_ raw: String) -> Self? {
         guard raw.utf8.count <= 16_384, !raw.utf8.contains(0) else { return nil }
         let matches = invitation.matches(in: raw, range: NSRange(raw.startIndex..., in: raw))
@@ -94,7 +104,9 @@ struct ConnectionDraft: Equatable {
     var retry: Self {
         var next = Self(deviceMode: deviceMode)
         if deviceMode && DeskEntry.validID(id) { next.id = id }
-        if remote || (!deviceMode && invite.isEmpty) { next.name = name }
+        if (remote || (!deviceMode && invite.isEmpty)) && !DeskEntry.containsCredential(name) {
+            next.name = name
+        }
         return next
     }
 

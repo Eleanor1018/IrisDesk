@@ -10,6 +10,7 @@ struct ConnectionForm: View {
 
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var editingExistingID = false
+    @State private var rejectedName = false
 
     enum Field: Hashable {
         case id
@@ -137,6 +138,7 @@ struct ConnectionForm: View {
 
     private var validationMessage: String? {
         if !draft.error.isEmpty { return draft.error }
+        if rejectedName && draft.remote && focus == .name { return "请勿在备注中粘贴连接信息。" }
         if !draft.deviceMode {
             return draft.invite.isEmpty || draft.code != nil ? nil : "请检查共享码。"
         }
@@ -170,6 +172,7 @@ struct ConnectionForm: View {
                     return
                 }
                 guard value.utf8.count <= 32 else {
+                    draft.id = ""
                     draft.error = "设备 ID 应为 9 位数字。"
                     return
                 }
@@ -219,10 +222,8 @@ struct ConnectionForm: View {
         Binding(
             get: { draft.name },
             set: { value in
-                if DeskEntry.parse(value) != nil {
-                    draft.error = "请勿在备注中粘贴连接信息。"
-                    return
-                }
+                rejectedName = DeskEntry.containsCredential(value)
+                guard !rejectedName else { return }
                 draft.name = value
                 draft.error = ""
             }

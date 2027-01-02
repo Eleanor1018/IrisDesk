@@ -37,6 +37,12 @@ struct PairingProfile: Codable {
     }
 
     static func validName(_ name: String) -> Bool {
+        validStoredName(name) && !DeskEntry.containsCredential(name)
+    }
+
+    // Never label an existing keychain profile as damaged just because the
+    // current form rejects more kinds of accidental pastes.
+    private static func validStoredName(_ name: String) -> Bool {
         !name.isEmpty && name.utf8.count <= 64 &&
         name == name.trimmingCharacters(in: .whitespacesAndNewlines) &&
         !name.localizedCaseInsensitiveContains("IRIS1-") && !name.contains("WAN1-") && !name.contains("iris-lan-v1.") &&
@@ -50,7 +56,7 @@ struct PairingProfile: Codable {
     func adding(verified id: String, name alias: String, defaultName: String? = nil) throws -> Self {
         let name = alias.isEmpty && defaultName != nil ? names[id] ?? defaultName ?? "" : alias
         guard Self.validKey(id) else { throw PairingError("对方未提供可验证的设备身份，未保存配对。") }
-        guard Self.validName(name) else { throw PairingError("请设置有效的电脑名称。") }
+        guard Self.validStoredName(name), alias.isEmpty || Self.validName(alias) else { throw PairingError("请设置有效的电脑名称。") }
         guard names.count < 128 || names[id] != nil else { throw PairingError("最多可保存 128 台电脑。") }
         var next = self
         next.names[id] = name
@@ -65,7 +71,7 @@ struct PairingProfile: Codable {
 
     var valid: Bool {
         seed.count == 32 && !server.isEmpty && (1...128).contains(names.count) &&
-        names.allSatisfy { Self.validKey($0.key) && Self.validName($0.value) }
+        names.allSatisfy { Self.validKey($0.key) && Self.validStoredName($0.value) }
     }
 
     func computers(online: Set<String>) -> [SavedComputer] {

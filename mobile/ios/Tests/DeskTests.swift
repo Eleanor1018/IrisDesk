@@ -15,6 +15,12 @@ enum DeskTests {
         }
         let code = "IRIS1-012345678-ABCD234567"
         precondition(DeskEntry.parse(code + " " + code) == nil)
+        precondition(!DeskEntry.containsCredential("iris1"))
+        for value in [code, code + " " + code, "iris1 012 345 678 ABCD234567",
+                      "IRIS1-", "WAN1-example", "iris-lan-v1.example"] {
+            precondition(DeskEntry.containsCredential(value))
+            precondition(ConnectionDraft(name: value).background.name.isEmpty)
+        }
         precondition(DeskEntry.parse(code + "\0") == nil)
         precondition(DeskEntry.parse("x" + code) == nil)
         for old in ["iris-lan-v1.abcabc123", "WAN1-123456789-ABCDEFGH.abc123"] {
