@@ -4,6 +4,9 @@ use iris_mobile::*;
 use serde_json::Value;
 use std::ffi::{c_void, CString};
 
+#[path = "mobile_restart.rs"]
+mod restart;
+
 struct Phone(*mut IrisMobile);
 impl Drop for Phone {
     fn drop(&mut self) {
@@ -87,6 +90,9 @@ fn until(label: &str, mut predicate: impl FnMut() -> bool) {
 }
 
 pub fn run() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some("mobile-restart") {
+        return restart::viewer();
+    }
     if std::env::args().nth(1).as_deref() == Some("desk-mobile") {
         return short_code();
     }
@@ -336,6 +342,9 @@ fn short_code() -> Result<(), String> {
     reject(&invite);
     println!("DESK replay-denied");
 
+    // The phone must get a fresh approval after an unclean process exit.
+    restart::interrupt(&host, &seeds[1], &endpoint, &mobile_id)?;
+
     let peer = CString::new(host.id()).unwrap();
     let directory =
         unsafe { iris_mobile_directory(Some(&seeds[1]), endpoint.as_ptr(), peer.as_ptr()) };
@@ -346,6 +355,7 @@ fn short_code() -> Result<(), String> {
         println!("DESK mobile-online");
         let phone = Phone(unsafe { iris_mobile_dial(dir, peer.as_ptr(), 1, 1) });
         approve_mobile(&host, &phone, &mobile_id, true)?;
+        println!("DESK mobile-restarted");
         use iris_protocol::Action;
         // Motion and discrete actions have separate lanes. Observe the
         // motion before expecting the ordered click, scroll and key batch.
