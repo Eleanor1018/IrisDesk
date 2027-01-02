@@ -336,12 +336,15 @@ private final class InputBarBridge: ObservableObject {
     func submit(canControl: Bool, send: (String) -> String?) {
         guard canControl, let field = textField, field.markedTextRange == nil,
               let text = field.text, !text.isEmpty else { return }
+        // Return can submit before the pending editing callback has
+        // enabled the button. A rejection must survive that callback.
+        generation &+= 1
         if let message = send(text) {
+            if !canSend { canSend = true }
             warning = message
             UIAccessibility.post(notification: .announcement, argument: message)
             return
         }
-        generation &+= 1
         field.text = ""
         canSend = false
         warning = nil
