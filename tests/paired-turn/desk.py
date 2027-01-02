@@ -61,12 +61,14 @@ def report(log, mode):
     return passed == len(stages)
 
 
-def exercise(binary, repo, temp, origin, seeds, mode, ca=None):
+def exercise(binary, repo, temp, origin, seeds, mode, ca=None, slow_approval=False):
     variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     env = {variable: str(repo / "native/out"), "IRISDESK_DESK_ORIGIN": origin,
            "HOME": str(temp), "TMPDIR": str(temp), "RUST_BACKTRACE": "0", "PATH": os.defpath}
     if ca is not None:
         env["SSL_CERT_FILE"] = str(ca)
+        if slow_approval:
+            env["IRIS_SLOW_APPROVAL"] = "1"
     try:
         child = subprocess.run(
             [binary, "desk-" + mode], cwd=temp, input=seeds, env=env,
@@ -77,7 +79,7 @@ def exercise(binary, repo, temp, origin, seeds, mode, ca=None):
     return report(child.stdout, mode) and not child.returncode
 
 
-async def loopback(repo, temp, target, handover, mobile=False):
+async def loopback(repo, temp, target, handover, mobile=False, slow_approval=False):
     import io
     import sqlite3
     import ssl
@@ -111,7 +113,7 @@ async def loopback(repo, temp, target, handover, mobile=False):
                    await asyncio.start_unix_server(route("presence"), presence):
             mode = "mobile" if mobile else ("handover" if handover else "relay")
             task = asyncio.create_task(asyncio.to_thread(
-                exercise, binary, repo, temp, origin, os.urandom(64), mode, ca))
+                exercise, binary, repo, temp, origin, os.urandom(64), mode, ca, slow_approval))
             if handover:
                 marker = temp / "cut-turn"
                 while not task.done() and not marker.exists():
@@ -141,7 +143,8 @@ async def loopback(repo, temp, target, handover, mobile=False):
                                     local_desk_origin=origin, mobile=mobile)
             # The fixture normally prints the listener address at startup.
             with redirect_stdout(io.StringIO()):
-                ice = stack.enter_context(fixture.relay(argparse.Namespace(turn=True, check=False)))
+                options = argparse.Namespace(turn=True, check=False, slow_approval=slow_approval)
+                ice = stack.enter_context(fixture.relay(options))
             await verify.run(repo, temp, target, fixture, ice, network, ca=ca, client=client)
             counts = db.execute("SELECT COUNT(*), SUM(paired=1 AND banned=0) FROM devices").fetchone()
             if counts != (2, 2):
@@ -155,6 +158,8 @@ def main():
     action.add_argument("--loopback", action="store_true", help="local TLS gateway, TURN and fresh keys")
     action.add_argument("--build-only", action="store_true", help="offline build, no registration")
     action.add_argument("--live", action="store_true", help="register two test clients and run three sessions")
+    parser.add_argument("--slow-approval", action="store_true",
+                        help="wait 105s for approval and 78s for screen permission on macOS loopback")
     parser.add_argument("--mobile", action="store_true",
                         help="call the simulated desktop via the mobile C ABI (loopback only)")
     parser.add_argument("--mode", choices=("auto", "relay"), help="live route policy (default auto)")
@@ -163,6 +168,8 @@ def main():
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--no-build", action="store_true", help="use a matching prebuilt live fixture")
     args = parser.parse_args()
+    if args.slow_approval and (not args.mobile or sys.platform != "darwin"):
+        parser.error("--slow-approval requires --loopback --mobile on macOS")
     if args.mobile and (not args.loopback or args.handover):
         parser.error("--mobile requires --loopback without --handover")
     if args.loopback and args.mode:
@@ -186,7 +193,7 @@ def main():
         temp = Path(work)
         target = (args.target_dir or temp / "target").resolve()
         if args.loopback:
-            asyncio.run(loopback(repo, temp, target, args.handover, args.mobile))
+            asyncio.run(loopback(repo, temp, target, args.handover, args.mobile, args.slow_approval))
             return
         if not args.no_build:
             build(repo, temp, target, None, args.mode == "relay", live=True)

@@ -253,6 +253,12 @@ fn approve_mobile(
         *native::PERMISSION.lock().unwrap() = Some(rx);
         tx
     };
+    #[cfg(target_os = "macos")]
+    let slow = !control && std::env::var_os("IRIS_SLOW_APPROVAL").is_some();
+    #[cfg(target_os = "macos")]
+    if slow {
+        std::thread::sleep(Duration::from_secs(105));
+    }
     approve(host.snapshot().approval_id, control, false, host.state())?;
     #[cfg(target_os = "macos")]
     {
@@ -262,6 +268,14 @@ fn approve_mobile(
         });
         assert!(!phone.present(1));
         assert_eq!(phone.text(1), -1);
+        if slow {
+            // Cross both the former 120s client and 180s gateway limits
+            // without altering the production clocks or approval policy.
+            std::thread::sleep(Duration::from_secs(78));
+            assert_eq!(phone.status()["phase"], "waiting");
+            assert!(!phone.present(1));
+            assert_eq!(phone.text(1), -1);
+        }
         permission.send(true).unwrap();
     }
     until("first decoded frame", || {
