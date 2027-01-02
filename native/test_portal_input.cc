@@ -153,6 +153,50 @@ void paced_text() {
   assert(out.events.size() == 1204);
 }
 
+void text_progress() {
+  struct SlowPortal {
+    std::chrono::steady_clock::time_point at{};
+    int typed = 0, releases = 0;
+    bool dispatch(PortalEvent event) {
+      if (event.kind == IRIS_EVENT_TEXT)
+        ++typed;
+      else {
+        assert(event.kind == IRIS_EVENT_RELEASE_ALL);
+        ++releases;
+      }
+      at += 600ms;
+      return true;
+    }
+  } sink;
+  auto now = [&] { return sink.at; };
+  const PortalEvent character{IRIS_EVENT_TEXT, 'a', 0, 0, 0};
+  PortalQueue queue;
+  for (int i = 0; i < 4; ++i)
+    assert(queue.push(character, now()));
+  // At a slow but steady 600 ms per scalar, draining takes over 2 s.
+  while (queue.pending())
+    assert(queue.drain(sink, now));
+  assert(sink.typed == 4 && sink.releases == 0 && !queue.blocked());
+  assert(queue.push(character, now()) && queue.push(character, now()));
+  assert(queue.drain(sink, now));
+  sink.at += 500ms; // 1100 ms without progress.
+  assert(queue.drain(sink, now));
+  assert(sink.typed == 5 && sink.releases == 1 && queue.blocked());
+
+  PortalQueue mixed;
+  assert(mixed.push(character, now()) && mixed.push(character, now()));
+  assert(mixed.push(press, now()));
+  while (mixed.pending())
+    assert(mixed.drain(sink, now));
+  // A click behind the text must never inherit the extended deadline.
+  assert(sink.typed == 7 && sink.releases == 2 && mixed.blocked());
+
+  PortalQueue tabs;
+  for (int i = 0; i < 600; ++i)
+    assert(tabs.push({IRIS_EVENT_KEY, 15, i % 2, 0, 0}, now()));
+  assert(tabs.blocked() && tabs.drain(sink, now) && sink.releases == 3);
+}
+
 void backlog() {
   PortalQueue queue;
   Recorder out;
@@ -164,10 +208,11 @@ void backlog() {
   assert(queue.drain(out) && out.events.size() == 1);
   for (int i = 0; i < 512; ++i)
     assert(queue.push(ctrl));
-  assert(!queue.push(press));
-  assert(queue.push(blur) && queue.drain(out) && out.events.size() == 1);
-  assert(queue.push(press, std::chrono::steady_clock::now() - 2s));
-  assert(!queue.drain(out) && out.events.size() == 1);
+  assert(queue.push(press) && queue.blocked());
+  assert(queue.drain(out) && out.events.size() == 1);
+  PortalQueue stale;
+  assert(stale.push(press, std::chrono::steady_clock::now() - 2s));
+  assert(stale.drain(out) && stale.blocked() && out.events.size() == 1);
 }
 } // namespace
 
@@ -178,4 +223,5 @@ int main() {
   consent_barrier();
   backlog();
   paced_text();
+  text_progress();
 }
