@@ -1,7 +1,7 @@
 use crate::{Action, Options, Ordering, Phase, Seed, State};
 use crossbeam_channel::Receiver;
 use iris_link::transport::Transport;
-use iris_protocol::{DeviceKey, Message};
+use iris_protocol::{DeviceKey, Message, Permission};
 use iris_session::{call::Call, Grant, Health, Step};
 use std::time::{Duration, Instant};
 
@@ -121,6 +121,7 @@ impl Attempt<'_> {
         let mut pending = Vec::new();
         let mut health = Health::new(Instant::now());
         let mut deadline = Instant::now() + Duration::from_secs(50);
+        let mut preparing = false;
         let mut previous = continuous_time()?;
         while !state.stop.load(Ordering::Acquire) {
             let tick = continuous_time()?;
@@ -165,7 +166,8 @@ impl Attempt<'_> {
             if self.step != Step::Active && now > expires {
                 self.interrupted = self.step == Step::Granted;
                 return Err(match self.step {
-                    Step::Requested => "等待电脑确认超时",
+                    Step::Requested if preparing => "电脑已批准，但屏幕准备超时",
+                    Step::Requested => "等待电脑确认或准备屏幕超时",
                     Step::Granted if self.confirmation.is_some() => crate::desk::REPAIR,
                     Step::Granted => "已获批准，但未能显示首帧",
                     _ => link.timeout_reason(),
@@ -174,12 +176,22 @@ impl Attempt<'_> {
             }
             if link.ready() {
                 if self.step == Step::Connecting {
-                    let (check, msg) = self.step.request(cfg!(target_os = "ios"), false, false)?;
+                    let (check, mut msg) =
+                        self.step.request(cfg!(target_os = "ios"), false, false)?;
+                    if let Message::Request {
+                        session_updates, ..
+                    } = &mut msg
+                    {
+                        *session_updates = true;
+                    }
                     link.send(msg)?;
                     let mut s = state.status.lock().unwrap();
                     s.set(Phase::Waiting, "等待电脑确认");
                     s.show_check(check)?;
-                    deadline = now + Duration::from_secs(120);
+                    // Legacy hosts send only Grant after capture is ready.
+                    // Allow their entire approval + OS prompt + startup budget.
+                    // The host still expires unapproved requests at 120 s.
+                    deadline = now + Duration::from_secs(120 + 100 + 20 + 5);
                     health.received(now);
                 }
                 if !health.alive(self.step, now, call.as_deref()) {
@@ -191,8 +203,31 @@ impl Attempt<'_> {
                         return Ok(());
                     }
                     health.received(now);
-                    if msg == Message::Alive {
-                        continue;
+                    match msg {
+                        Message::Alive => continue,
+                        Message::PreparingScreen if self.step == Step::Requested && !preparing => {
+                            // A single bounded extension. Keep waiting for a
+                            // verified Grant before accepting any frame.
+                            preparing = true;
+                            deadline = now + Duration::from_secs(100 + 20 + 5);
+                            state
+                                .status
+                                .lock()
+                                .unwrap()
+                                .set(Phase::Waiting, "电脑已批准，正在准备屏幕");
+                            continue;
+                        }
+                        Message::Revoke(Permission::Control)
+                            if matches!(self.step, Step::Granted | Step::Active) =>
+                        {
+                            let grant = self.grant.as_mut().ok_or("尚未获得授权")?;
+                            grant.control = false;
+                            state.status.lock().unwrap().control_granted = false;
+                            link.wire.discard(Permission::Control);
+                            while input.try_recv().is_ok() {}
+                            continue;
+                        }
+                        _ => {}
                     }
                     let peer = link.wire.verified_peer().unwrap_or_default();
                     self.grant = Some(self.step.grant(msg, expected, peer, false, false)?);

@@ -84,6 +84,10 @@ pub enum Message {
         desktop_tools: bool,
         #[serde(default)]
         live_tools: bool,
+        // A viewer can receive preparation and revocation events without
+        // advertising any desktop tools (audio, files or display switching).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        session_updates: bool,
         #[serde(default)]
         file_stream: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -112,6 +116,8 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proof: Option<Proof>,
     },
+    // Progress only. Never a grant of media, identity or control.
+    PreparingScreen,
     Presented(u64),
     Decoded(u64, i32, i32),
     Input(u64, Action),
@@ -161,6 +167,7 @@ impl Message {
             nonce: None,
             desktop_tools: false,
             live_tools: false,
+            session_updates: false,
             file_stream: false,
             text_tiles: false,
             proof: None,
@@ -748,6 +755,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn session_progress_is_opt_in_and_independent_of_desktop_tools() {
+        let old = Message::request(true, false, 1);
+        let bytes = serde_json::to_string(&old).unwrap();
+        assert!(!bytes.contains("session_updates"));
+        assert_eq!(serde_json::from_str::<Message>(&bytes).unwrap(), old);
+        let mut request = old;
+        if let Message::Request {
+            session_updates, ..
+        } = &mut request
+        {
+            *session_updates = true;
+        }
+        let mut viewer = Wire::new(false, [4; 32]);
+        let mut host = Wire::new(true, [4; 32]);
+        viewer.enqueue(request).unwrap();
+        viewer
+            .flush(|bytes, lane| {
+                assert!(matches!(
+                    host.read(bytes, lane)?,
+                    Some(Message::Request {
+                        session_updates: true,
+                        desktop_tools: false,
+                        file_stream: false,
+                        ..
+                    })
+                ));
+                Ok(true)
+            })
+            .unwrap();
+        host.enqueue(Message::PreparingScreen).unwrap();
+        host.flush(|bytes, lane| {
+            assert_eq!(lane, Lane::Control);
+            assert_eq!(viewer.read(bytes, lane)?, Some(Message::PreparingScreen));
+            Ok(true)
+        })
+        .unwrap();
     }
 
     #[test]

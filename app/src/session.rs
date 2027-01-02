@@ -70,6 +70,7 @@ struct Session<'a> {
     portal: bool,
     network_lost: bool,
     report_end: bool,
+    session_updates: bool,
     bus: Bus,
     tools_enabled: bool,
     live_tools: Option<DesktopProfile>,
@@ -159,6 +160,7 @@ pub fn run(
         portal: options.host() && portal,
         network_lost: false,
         report_end: false,
+        session_updates: false,
         bus: app.state::<Controller>().tools.clone(),
         tools_enabled: false,
         live_tools: None,
@@ -596,6 +598,10 @@ impl Session<'_> {
             return Err(UNEXPECTED.into());
         }
         self.step = Step::Starting;
+        if self.session_updates {
+            self.transport.send(Message::PreparingScreen)?;
+            self.transport.flush()?;
+        }
         self.phase(
             Phase::Connecting,
             if self.portal && approval.control {
@@ -714,11 +720,13 @@ impl Session<'_> {
                 clipboard,
                 check,
                 report_end,
+                session_updates,
                 desktop_tools,
                 live_tools,
                 ..
             } if host && self.step == Step::Connecting => {
                 self.report_end = report_end;
+                self.session_updates = session_updates;
                 self.tools_enabled = desktop_tools;
                 self.live_tools =
                     (desktop_tools && live_tools).then_some(DesktopProfile::RevokeOnly);
@@ -972,7 +980,7 @@ impl Session<'_> {
             self.status.lock().unwrap().tools_available = false;
         }
         self.transport.wire.discard(permission);
-        if host && self.live_tools.is_some() {
+        if host && (self.live_tools.is_some() || self.session_updates) {
             self.transport.send(Message::Revoke(permission))?;
         }
         Ok(())
