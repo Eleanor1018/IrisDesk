@@ -211,6 +211,7 @@ class LocalGateway(unittest.IsolatedAsyncioTestCase):
         await write(ws, **login(key, challenge["nonce"]))
         ready = await read(ws)
         self.assertEqual(ready["type"], "ready")
+        self.assertIs(ready["pair_receipt"], True)
         self.assertRegex(ready["number"], "^[1-9][0-9]{8}$")
         self.assertRegex(ready["token"], "^[0-9a-f]{64}$")
         ws.number, ws.token, ws.key = ready["number"], ready["token"], public(key)
@@ -428,6 +429,36 @@ class LocalGateway(unittest.IsolatedAsyncioTestCase):
         await self.presence(await self.open(path + "/iris/presence"), host)
         self.assertEqual(self.paired_count(), 0)
 
+    async def test_delayed_pair_receipt_is_bound_to_both_confirmations(self):
+        host, viewer = await self.device(), await self.device()
+        await self.dial(host, viewer)
+        await self.offer(host, viewer)
+        pending = self.gateway.broker.pairings[self.gateway.broker.online[viewer.number]]
+        pending.started -= 200
+        # A slow OS dialog can exceed the old 180 second window. Fresh
+        # temporary signal connections must still close at the 90s boundary.
+        await self.rejected("/d/" + viewer.token)
+        await write(viewer, type="paired", peer=host.key, request="2" * 32)
+        await self.publish(viewer, "")
+        self.assertIsNone(pending.confirmed)
+        await write(viewer, type="paired", peer=host.key, request=REQUEST)
+        await self.publish(viewer, "")
+        self.assertEqual(self.paired_count(), 0)
+        await self.confirm(host, viewer)
+        self.assertEqual(await read(viewer), {"type": "pair_confirmed", "request": REQUEST})
+        self.assertEqual(self.paired_count(), 2)
+
+    async def test_expired_pairing_never_receives_a_receipt(self):
+        host, viewer = await self.device(), await self.device()
+        await self.dial(host, viewer)
+        await self.offer(host, viewer)
+        await self.confirm(host, viewer)
+        pending = self.gateway.broker.pairings[self.gateway.broker.online[viewer.number]]
+        pending.started -= desk.PAIR_TTL + 1
+        await write(viewer, type="paired", peer=host.key, request=REQUEST)
+        await self.publish(viewer, "")
+        self.assertEqual(self.paired_count(), 0)
+
     async def test_both_sessions_confirm_before_persistent_grant(self):
         host, viewer, other = await self.device(), await self.device(), await self.device()
         await self.dial(host, viewer)
@@ -487,18 +518,18 @@ class LocalGateway(unittest.IsolatedAsyncioTestCase):
             proxy = await self.open(path)
             clock.monotonic.return_value = 100
             await self.rejected(path)
-            clock.monotonic.return_value = 189
+            clock.monotonic.return_value = 10 + desk.PAIR_TTL - 1
             await asyncio.sleep(0.06)
             await proxy.send("still pending")
             self.assertEqual(await asyncio.wait_for(proxy.recv(), 3), "still pending")
             await self.confirm(host, viewer)
-            clock.monotonic.return_value = 190
+            clock.monotonic.return_value = 10 + desk.PAIR_TTL
             await self.confirm(viewer, host)
             await asyncio.wait_for(proxy.wait_closed(), 3)
             self.assertEqual(self.paired_count(), 0)
             await self.dial(host, viewer, "2" * 32)
             await self.offer(host, viewer, "2" * 32)
-            clock.monotonic.return_value = 369
+            clock.monotonic.return_value = 10 + 2 * desk.PAIR_TTL - 1
             await self.confirm(host, viewer)
             await self.confirm(viewer, host)
             self.assertEqual(self.paired_count(), 2)

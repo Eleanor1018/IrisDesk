@@ -47,7 +47,10 @@ NUMBER = re.compile("[1-9][0-9]{8}")
 DESK_LIMIT, PRESENCE_LIMIT, SIGNAL_LIMIT = 52, 32, 12
 PER_SOURCE, SIGNAL_PER_SOURCE, PER_DEVICE = 16, 6, 2
 PUBLISH_TTL, RESOLVE_TTL, OFFER_TTL = 300, 10, 45
-SIGNAL_TTL, PAIR_TTL = 90, 180
+# A dial may spend 45s on the offer, 50s connecting, 120s on approval,
+# 100s on OS permission and 2 x 20s on capture/presentation. Only the
+# already-open sockets and pending confirmation need this full budget.
+SIGNAL_TTL, PAIR_TTL = 90, 360
 RECHECK = 2
 
 
@@ -217,6 +220,7 @@ class Pairing:
     started: float
     offered: bool = False
     confirmed: Session | None = None
+    receipt: bool = False
 
 
 async def send(socket, **message):
@@ -287,16 +291,22 @@ class Broker:
             return pending
         return None
 
-    def confirm(self, session, peer, now):
+    def confirm(self, session, peer, now, request=None):
         pending = self.pairings.get(session)
         if not pending or not pending.offered or now >= pending.started + PAIR_TTL:
             return
         other = pending.viewer if session is pending.host else pending.host
         if other.device.key != peer or not self.current(other):
             return
+        if request is not None:
+            if pending.viewer is not session or request != pending.request:
+                return
+            pending.receipt = True
         if pending.confirmed is other:
             self.registry.pair(session.device, other.device)
             self.cancel_pairing(session)
+            if pending.receipt:
+                return pending
         else:
             pending.confirmed = session
 
@@ -358,9 +368,18 @@ class Broker:
             raise ValueError
         now, kind = time.monotonic(), message.get("type")
         if kind == "paired":
-            if message.keys() != {"type", "peer"} or not is_hex(message["peer"]):
+            if (message.keys() not in ({"type", "peer"}, {"type", "peer", "request"})
+                    or not is_hex(message["peer"])
+                    or ("request" in message and not is_hex(message["request"], 32))):
                 raise ValueError
-            self.confirm(session, message["peer"], now)
+            complete = self.confirm(session, message["peer"], now, message.get("request"))
+            if complete:
+                # Notify only the viewer that requested a receipt, after both
+                # authenticated endpoints confirmed and the commit succeeded.
+                try:
+                    await send(complete.viewer.socket, type="pair_confirmed", request=complete.request)
+                except (TimeoutError, ConnectionClosed):
+                    pass
             return
         if kind == "publish":
             digest = message.get("digest")
@@ -408,7 +427,8 @@ class Broker:
                 await previous.socket.close(1008)
             if not self.current(session):
                 return
-            await send(socket, type="ready", number=device.number, token=self.registry.token(device))
+            await send(socket, type="ready", number=device.number, token=self.registry.token(device),
+                       pair_receipt=True)
             messages = Limit(10, 40, 40)
             async for raw in socket:
                 if not messages.allow(source):
