@@ -35,10 +35,25 @@ impl Queue {
         if matches!(action, Action::Release) {
             self.0.retain(|i| matches!(i, Item::Single(_)));
         }
-        if matches!(action, Action::Move(..))
-            && matches!(self.0.back(), Some(Item::Single(Action::Move(..))))
-        {
-            self.0.pop_back();
+        // A long paste or transport backpressure can span many display
+        // frames. Bound gesture history and keep slots for key/button releases.
+        if matches!(action, Action::Move(..) | Action::Wheel(..)) {
+            if self.0.len() >= MAX_PENDING - 16 {
+                return true;
+            }
+            match (&action, self.0.back_mut()) {
+                (Action::Move(..), Some(Item::Single(last @ Action::Move(..)))) => {
+                    *last = action;
+                    return true;
+                }
+                (Action::Wheel(x, y), Some(Item::Single(Action::Wheel(dx, dy)))) => {
+                    // The host bounds a single wheel action to 32 steps.
+                    *dx = dx.saturating_add(*x).clamp(-32, 32);
+                    *dy = dy.saturating_add(*y).clamp(-32, 32);
+                    return true;
+                }
+                _ => {}
+            }
         }
         if self.0.len() == MAX_PENDING {
             return false;
@@ -298,6 +313,49 @@ mod tests {
         assert!(h.state.input.lock().unwrap().take().is_empty());
         assert!(!h.state.stop.load(Ordering::Acquire));
         assert_eq!(send(&h, "你好"), 0);
+    }
+
+    #[test]
+    fn scrolling_during_a_maximum_paste_leaves_room_for_releases() {
+        let h = streaming();
+        let input = |json: &std::ffi::CStr| {
+            assert_eq!(
+                unsafe { crate::iris_mobile_input_at(Some(&h), 1, json.as_ptr()) },
+                0
+            );
+        };
+        assert_eq!(send(&h, &"a".repeat(MAX_BYTES)), 0);
+        for _ in 0..1024 {
+            input(c"{\"Wheel\":[1,-1]}");
+        }
+        {
+            let q = h.state.input.lock().unwrap();
+            assert_eq!(q.0.len(), 2);
+            assert!(matches!(
+                q.0.back(),
+                Some(Item::Single(Action::Wheel(32, -32)))
+            ));
+        }
+        // Even alternating gestures that cannot coalesce must not consume
+        // every slot while the sender is stalled.
+        for _ in 0..1024 {
+            input(c"{\"Move\":[20,30]}");
+            input(c"{\"Wheel\":[1,1]}");
+        }
+        input(c"{\"Key\":[43,true]}");
+        input(c"{\"Key\":[43,false]}");
+        input(c"\"Release\"");
+        assert!(!h.state.stop.load(Ordering::Acquire));
+        let mut q = h.state.input.lock().unwrap();
+        let mut actions = Vec::new();
+        while !q.0.is_empty() {
+            actions.extend(q.take());
+        }
+        assert!(actions.ends_with(&[
+            Action::Key(43, true),
+            Action::Key(43, false),
+            Action::Release
+        ]));
     }
 
     #[test]
