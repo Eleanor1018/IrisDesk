@@ -45,7 +45,6 @@ struct SessionView: View {
                                 inputBridge.discard()
                             }
                             inputResetToken &+= 1
-                            session.suspendInput()
                         }
                         lastWindowSize = newSize
                     }

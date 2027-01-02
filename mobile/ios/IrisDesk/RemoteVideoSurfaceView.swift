@@ -139,14 +139,14 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
         coordinator.onZoomScaleChange = onZoomScaleChange
         coordinator.configure(trackpad: trackpad, canControl: canControl, keys: acceptsHardwareKeys)
         if zoomResetToken != coordinator.lastZoomResetToken {
-            coordinator.cancelActiveInput(notifySession: true)
+            coordinator.cancelActiveInput()
             coordinator.lastZoomResetToken = zoomResetToken
             uiView.resetZoom(animated: true)
             coordinator.reportZoomScale(1.0)
         }
         if inputResetToken != coordinator.lastInputResetToken {
             coordinator.lastInputResetToken = inputResetToken
-            coordinator.cancelActiveInput(notifySession: false)
+            coordinator.cancelActiveInput()
         }
     }
 
@@ -193,15 +193,15 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
                 self.dispatch(self.pointer.finishTap() + actions)
             }
             scrollView.onViewportResize = { [weak self] in
-                self?.cancelActiveInput(notifySession: true)
+                self?.cancelActiveInput()
                 if let self { self.reportZoomScale(self.scrollView?.zoomScale ?? 1) }
             }
             scrollView.onDetach = { [weak self] in
-                self?.cancelActiveInput(notifySession: true)
+                self?.cancelActiveInput(suspending: true)
             }
 
             surface.onVideoResize = { [weak self] in
-                self?.cancelActiveInput(notifySession: true)
+                self?.cancelActiveInput()
             }
             cursor.isHidden = true
             // A sibling of the zoomed layer stays at screen scale and can
@@ -238,7 +238,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
 
         @objc private func lostFocus(_ note: Notification) {
             if let window = note.object as? UIWindow, window === surface?.window {
-                cancelActiveInput(notifySession: true)
+                cancelActiveInput(suspending: true)
             }
         }
 
@@ -254,7 +254,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
                 _ = scrollView.resignFirstResponder()
             }
             if trackpad != pointer.trackpad || canControl != pointer.enabled {
-                cancelActiveInput(notifySession: pointer.enabled)
+                cancelActiveInput(suspending: pointer.enabled && !canControl)
                 dispatch(pointer.configure(trackpad: trackpad, canControl: canControl, epoch: session.epoch))
             }
             updateCursor()
@@ -266,12 +266,15 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             updateCursor()
         }
 
-        func cancelActiveInput(notifySession: Bool) {
+        // Layout changes invalidate gestures, not committed text. Always
+        // release individual held keys/buttons. Reserve the queue-clearing
+        // Release barrier for loss of focus, control or the surface.
+        func cancelActiveInput(suspending: Bool = false) {
             scrollView?.hardware.cancel()
             tapTimer?.cancel()
             tapTimer = nil
             var events = pointer.cancel()
-            if notifySession { events.append(.release) }
+            if suspending { events.append(.release) }
             dispatch(events)
             // Also invalidate gestures that have not yet crossed a threshold.
             for gesture in [single, wheel, physical, scrolling, hover] as [UIGestureRecognizer] {
@@ -282,7 +285,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
 
         func tearDown() {
             NotificationCenter.default.removeObserver(self)
-            cancelActiveInput(notifySession: true)
+            cancelActiveInput(suspending: true)
             surface?.onVideoResize = nil
             scrollView?.onViewportResize = nil
             scrollView?.onDetach = nil
@@ -436,7 +439,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { surface }
 
         func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
-            cancelActiveInput(notifySession: false)
+            cancelActiveInput()
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
