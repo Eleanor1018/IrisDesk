@@ -56,6 +56,10 @@ int iris_mobile_surface_at(const IrisMobile *, uint32_t epoch, int redraw,
                            IrisMobileFrame, void *);
 int iris_mobile_presented_at(const IrisMobile *, uint32_t epoch);
 int iris_mobile_input_at(const IrisMobile *, uint32_t epoch, const char *action_json);
+/* Queue one complete, length-delimited UTF-8 commit, including tabs and newlines.
+ * -1 unauthorized, -2 stale epoch, -3 busy, -4 too long, -5 unsupported text.
+ * No part is queued on error. Release, revocation and reconnect cancel pending text. */
+int iris_mobile_text_at(const IrisMobile *, uint32_t epoch, const uint8_t *text, size_t size);
 /* Stop may race polling. Close once off main thread after all users have stopped. */
 void iris_mobile_stop(const IrisMobile *);
 void iris_mobile_close(IrisMobile *);

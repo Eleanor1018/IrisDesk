@@ -40,32 +40,6 @@ enum Control {
         let stroke: [Control] = [.key(code, true), .key(code, false)]
         return command ? [.key(227, true)] + stroke + [.key(227, false)] : stroke
     }
-
-    static func committedText(_ value: String) -> [Control] {
-        var actions: [Control] = []
-        var text = ""
-        func flush() {
-            guard !text.isEmpty else { return }
-            actions.append(.text(text))
-            text = ""
-        }
-        // The receiver accepts at most 255 UTF-8 bytes and rejects controls.
-        // Unicode scalars keep the bound valid even for long composed sequences.
-        for scalar in value.replacingOccurrences(of: "\r\n", with: "\n").unicodeScalars {
-            switch scalar {
-            case "\r", "\n", "\t":
-                flush()
-                actions += shortcut(scalar == "\t" ? 43 : 40, command: false)
-            case _ where scalar.properties.generalCategory == .control:
-                continue
-            default:
-                if text.utf8.count + scalar.utf8.count > 255 { flush() }
-                text.unicodeScalars.append(scalar)
-            }
-        }
-        flush()
-        return actions
-    }
 }
 
 // The layer and touch recognizers share one aspect-fitted desktop rectangle.

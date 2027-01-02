@@ -1,5 +1,4 @@
 use crate::{Action, Options, Ordering, Phase, Seed, State};
-use crossbeam_channel::Receiver;
 use iris_link::transport::Transport;
 use iris_protocol::{DeviceKey, Message, Permission};
 use iris_session::{call::Call, Grant, Health, Step};
@@ -34,7 +33,6 @@ fn continuous_time() -> Result<Duration, String> {
 pub(super) fn run(
     state: &State,
     mut options: Options,
-    input: Receiver<(u32, Action)>,
     seed: Option<Seed>,
     mut call: Option<Call>,
     dial: Option<crate::desk::Dial>,
@@ -64,13 +62,12 @@ pub(super) fn run(
             state,
             desk: desk.as_ref(),
             confirmation: None,
-            epoch,
             step: Step::Connecting,
             interrupted: false,
             grant: None,
             decoded: None,
         };
-        let result = attempt.drive(&mut link, call.as_mut(), &input, &options.expected_peer);
+        let result = attempt.drive(&mut link, call.as_mut(), &options.expected_peer);
         if result.is_err() && attempt.interrupted && !state.stop.load(Ordering::Acquire) {
             if let Some(c) = &mut call {
                 if c.retry_open()
@@ -85,7 +82,6 @@ pub(super) fn run(
                     // Stop old input, callbacks and GPU acknowledgements before
                     // opening another transport. Only the call survives.
                     drop(link);
-                    while input.try_recv().is_ok() {}
                     c.advance()?;
                     continue;
                 }
@@ -102,7 +98,6 @@ struct Attempt<'a> {
     state: &'a State,
     desk: Option<&'a crate::desk::Introduction>,
     confirmation: Option<crate::desk::Confirmation>,
-    epoch: u32,
     step: Step,
     interrupted: bool,
     grant: Option<Grant>,
@@ -114,7 +109,6 @@ impl Attempt<'_> {
         &mut self,
         link: &mut Transport,
         mut call: Option<&mut Call>,
-        input: &Receiver<(u32, Action)>,
         expected: &str,
     ) -> Result<(), String> {
         let state = self.state;
@@ -224,7 +218,7 @@ impl Attempt<'_> {
                             grant.control = false;
                             state.status.lock().unwrap().control_granted = false;
                             link.wire.discard(Permission::Control);
-                            while input.try_recv().is_ok() {}
+                            state.input.lock().unwrap().clear();
                             continue;
                         }
                         _ => {}
@@ -238,7 +232,7 @@ impl Attempt<'_> {
                     deadline = now + Duration::from_secs(20);
                 }
                 if self.grant.is_some() {
-                    self.present(link, call.as_deref_mut(), input)?;
+                    self.present(link, call.as_deref_mut())?;
                 }
                 if health.heartbeat_due(self.step, now) {
                     link.send(Message::Alive)?;
@@ -252,12 +246,7 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    fn present(
-        &mut self,
-        link: &mut Transport,
-        call: Option<&mut Call>,
-        input: &Receiver<(u32, Action)>,
-    ) -> Result<(), String> {
+    fn present(&mut self, link: &mut Transport, call: Option<&mut Call>) -> Result<(), String> {
         let grant = self.grant.as_ref().ok_or("尚未获得授权")?;
         let next = link.peer.take();
         let (presented, size) = {
@@ -300,25 +289,24 @@ impl Attempt<'_> {
             }
             self.decoded = size;
         }
-        if grant.control {
+        if grant.control && !link.wire.congested() {
             let mut motion_pending = false;
-            for (epoch, action) in input.try_iter().take(64) {
+            let actions = self.state.input.lock().unwrap().take();
+            for action in actions {
                 if self.state.stop.load(Ordering::Acquire) {
                     break;
                 }
-                if self.epoch == epoch {
-                    // Wheels carry no coordinates. Flush the latest move before
-                    // the reliable lane gets a chance to overtake it locally.
-                    match action {
-                        Action::Move(..) => motion_pending = true,
-                        Action::Wheel(..) if motion_pending => {
-                            link.flush()?;
-                            motion_pending = false;
-                        }
-                        _ => {}
+                // Wheels carry no coordinates. Flush the latest move before
+                // the reliable lane gets a chance to overtake it locally.
+                match action {
+                    Action::Move(..) => motion_pending = true,
+                    Action::Wheel(..) if motion_pending => {
+                        link.flush()?;
+                        motion_pending = false;
                     }
-                    link.send(Message::Input(grant.screen, action))?;
+                    _ => {}
                 }
+                link.send(Message::Input(grant.screen, action))?;
             }
         }
         Ok(())

@@ -358,7 +358,6 @@ mod tests {
         let state = Arc::new(State::default());
         let handle = IrisMobile {
             state: state.clone(),
-            input: crossbeam_channel::bounded(1).0,
             worker: std::thread::spawn(|| {}),
         };
         let route = format!("{ORIGIN}/d/{}", "ab".repeat(32));
