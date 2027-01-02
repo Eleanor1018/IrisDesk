@@ -61,6 +61,31 @@ impl Phone {
         assert_eq!(std::mem::take(&mut *RECEIVED.lock().unwrap()), expected);
     }
 
+    fn check_paste(&self) {
+        use iris_protocol::Action;
+        let send =
+            |text: &str| unsafe { iris_mobile_text_at(self.get(), 1, text.as_ptr(), text.len()) };
+        // A rejected commit must not send its prefix or kill the session.
+        assert_eq!(send(&format!("prefix a{}", "\u{301}".repeat(20))), -5);
+        assert_eq!(send(&vec!["A"; 130].join("\t")), 0);
+        until("mobile paste delivered all 388 actions", || {
+            RECEIVED.lock().unwrap().len() >= 388
+        });
+        let actions = std::mem::take(&mut *RECEIVED.lock().unwrap());
+        assert_eq!(actions.len(), 388);
+        for (i, action) in actions.iter().enumerate() {
+            assert_eq!(
+                *action,
+                match i % 3 {
+                    0 => Action::Text("A".into()),
+                    1 => Action::Key(43, true),
+                    _ => Action::Key(43, false),
+                }
+            );
+        }
+        assert_eq!(self.status()["phase"], "streaming");
+    }
+
     fn present(&self, epoch: u32) -> bool {
         unsafe extern "C" fn render(_: *mut c_void, pixels: *const u8, w: i32, h: i32) {
             assert!(w > 0 && h > 0 && !pixels.is_null());
@@ -366,6 +391,7 @@ fn short_code() -> Result<(), String> {
             Action::Wheel(0, -1),
         ]);
         phone.check_input(&probe());
+        phone.check_paste();
         println!("DESK mobile-control");
         let bus = &host.state::<Controller>().tools;
         bus.revoke(
