@@ -343,10 +343,19 @@ impl Capture {
         })
     }
 
+    // The portal worker stops admitting events before reporting overload.
+    // Video remains healthy, and the session uses its normal release barrier.
+    #[cfg(target_os = "linux")]
+    pub fn portal_input_blocked(&self) -> bool {
+        self.portal_control == Some(true)
+            && unsafe { iris_capture_status(self.handle.as_ptr()) } == 2
+    }
+
     pub fn layout_changed(&self) -> Result<bool, String> {
         match unsafe { iris_capture_status(self.handle.as_ptr()) } {
             0 => Ok(false),
             1 if self.portal_control.is_none() => Ok(true),
+            2 if self.portal_control == Some(true) => Ok(false),
             _ => Err(match self.portal_control {
                 Some(true) => "系统未授予或已停止屏幕与键鼠共享",
                 Some(false) => "已取消共享或系统已停止屏幕采集",

@@ -73,6 +73,10 @@ impl Revocations {
         }
     }
 
+    pub fn deny(&self, permission: Permission) {
+        self.flag(permission).store(true, Ordering::Release);
+    }
+
     pub fn contains(&self, permission: Permission) -> bool {
         self.flag(permission).load(Ordering::Acquire)
     }
@@ -155,7 +159,7 @@ impl Bus {
         if !ep.state.host || !granted {
             return Err(WRONG.into());
         }
-        ep.revoked.flag(permission).store(true, Ordering::Release);
+        ep.revoked.deny(permission);
         Ok(())
     }
 

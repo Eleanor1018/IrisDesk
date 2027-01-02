@@ -381,6 +381,10 @@ pub mod native {
             false
         }
         #[cfg(target_os = "linux")]
+        pub fn portal_input_blocked(&self) -> bool {
+            false
+        }
+        #[cfg(target_os = "linux")]
         pub fn pause_portal_input(&self) -> Result<(), String> {
             unreachable!()
         }

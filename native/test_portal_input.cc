@@ -121,6 +121,38 @@ void consent_barrier() {
   assert(failed.wait_for(0ms) == std::future_status::ready && !failed.get());
 }
 
+void paced_text() {
+  PortalQueue queue;
+  Recorder out;
+  const PortalEvent character{IRIS_EVENT_TEXT, 'a', 0, 0, 0};
+  for (int i = 0; i < 600; ++i)
+    assert(queue.push(character));
+  // The text budget must never crowd out a real key-up.
+  assert(queue.push(ctrl));
+  assert(queue.push({IRIS_EVENT_KEY, 29, 0, 0, 0}));
+  while (queue.pending())
+    assert(queue.drain(out));
+  assert(!queue.blocked());
+  assert(out.events.size() == 1202);
+  assert(out.events.back() == Recorder::Event(IRIS_EVENT_KEY, 29, 0));
+
+  assert(queue.push(ctrl) && queue.drain(out));
+  assert(queue.push(character, std::chrono::steady_clock::now() - 1100ms));
+  assert(queue.push(press));
+  assert(queue.drain(out) && queue.blocked());
+  assert(out.events.size() == 1204 && out.events.back() == Recorder::Event(IRIS_EVENT_KEY, 29, 0));
+  assert(queue.push(press) && !queue.pending()); // Input is now gated.
+  auto paused = queue.discard_and_release();
+  assert(queue.drain(out) && paused.get()); // Consent barrier still works.
+  assert(out.events.size() == 1204);
+
+  PortalQueue saturated;
+  for (int i = 0; i <= 16 * 1024; ++i)
+    assert(saturated.push(character));
+  assert(saturated.blocked() && saturated.drain(out));
+  assert(out.events.size() == 1204);
+}
+
 void backlog() {
   PortalQueue queue;
   Recorder out;
@@ -145,4 +177,5 @@ int main() {
   text();
   consent_barrier();
   backlog();
+  paced_text();
 }

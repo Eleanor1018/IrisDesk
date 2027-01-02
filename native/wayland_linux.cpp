@@ -1,4 +1,5 @@
 #if defined(__linux__) && !defined(__ANDROID__)
+#include "capture.h"
 #include "pixels_linux.hpp"
 #include "portal_linux.hpp"
 
@@ -152,8 +153,10 @@ public:
                                         flags, &params, 1) >= 0;
   }
 
-  bool iterate() {
-    int result = pw_loop_iterate(loop_, 10);
+  bool iterate(bool pending_input) {
+    // Keep pumping frames and desktop checks during a paste, but do not
+    // sleep an extra 10 ms between every 5 ms slice of queued portal work.
+    int result = pw_loop_iterate(loop_, pending_input ? 0 : 10);
     return !failed_ && (result >= 0 || result == -EINTR);
   }
 };
@@ -183,7 +186,7 @@ class Wayland final : public Capture {
     auto check = next;
     const auto period = std::chrono::nanoseconds(1000000000 / fps);
     auto &pixels = stream.pixels;
-    while (!stopping_ && portal.active() && stream.iterate()) {
+    while (!stopping_ && portal.active() && stream.iterate(control && pending_.pending())) {
       auto now = Clock::now();
       const bool publish = pixels.pending && now >= next;
       if (publish || now >= check) {
@@ -221,7 +224,11 @@ public:
     worker_.join();
   }
 
-  int status() const override { return state_ < 0 ? -1 : 0; }
+  int status() const override {
+    if (state_ < 0)
+      return -1;
+    return pending_.blocked() ? IRIS_CAPTURE_INPUT_BLOCKED : 0;
+  }
 
   bool input(const PortalEvent &event) override {
     if (state_ != 1 || stopping_)

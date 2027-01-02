@@ -930,6 +930,18 @@ impl Session<'_> {
     }
     fn apply_revocations(&mut self, app: &tauri::AppHandle) -> Result<(), String> {
         if self.options.host() && self.step == Step::Active {
+            #[cfg(target_os = "linux")]
+            if self.control
+                && self.portal
+                && self
+                    .capture
+                    .as_ref()
+                    .is_some_and(Capture::portal_input_blocked)
+            {
+                self.revoked.deny(Permission::Control);
+                self.revoke(Permission::Control, app)?;
+                self.status.lock().unwrap().message = "系统输入处理超时，已切换为仅观看".into();
+            }
             if self.control && self.revoked.contains(Permission::Control) {
                 self.revoke(Permission::Control, app)?;
             }
