@@ -109,11 +109,17 @@ impl Input {
     }
 
     /// Committed IME text only. Navigation, tab and enter travel as key events.
-    pub fn text(&mut self, text: &str) -> Result<()> {
+    /// A valid but unrepresentable commit returns false without touching the
+    /// keyboard. Errors from the device or release barrier remain terminal.
+    pub fn text(&mut self, text: &str) -> Result<bool> {
         if text.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         validate_commit(text)?;
+        #[cfg(target_os = "macos")]
+        if !macos::can_commit(text) {
+            return Ok(false);
+        }
         // Do not turn a text commit into a shortcut, even across mode changes.
         if self
             .held
@@ -125,7 +131,8 @@ impl Input {
                 return Err("无法释放修饰键".into());
             }
         }
-        self.send(Event::Text(text))
+        self.send(Event::Text(text))?;
+        Ok(true)
     }
 
     /// Bind the normalized pointer to a captured display's desktop rectangle.

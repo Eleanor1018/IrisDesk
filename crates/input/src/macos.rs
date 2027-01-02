@@ -49,6 +49,12 @@ struct Click {
     count: i64,
 }
 
+// Quartz truncates strings over 20 UTF-16 units. Preflight the entire
+// commit before releasing modifiers or posting its first key pair.
+pub(super) fn can_commit(text: &str) -> bool {
+    text.graphemes(true).all(|g| g.encode_utf16().count() <= 20)
+}
+
 impl Quartz {
     fn click_count(&mut self, button: u8, down: bool) -> i64 {
         let last = self.last_click.as_ref().filter(|c| c.button == button);
@@ -72,13 +78,7 @@ impl Quartz {
     }
 
     fn commit(&self, text: &str) -> Result<()> {
-        // Use one balanced key pair per grapheme. Quartz truncates strings
-        // over 20 UTF-16 units, so reject oversized clusters before posting.
-        let clusters = text.graphemes(true);
-        if clusters.clone().any(|g| g.encode_utf16().count() > 20) {
-            return Err("输入法单个字符过长".into());
-        }
-        for cluster in clusters {
+        for cluster in text.graphemes(true) {
             let create = |down| {
                 CGEvent::new_keyboard_event(self.source.clone(), KeyCode::SPACE, down)
                     .map_err(|_| "无法创建输入法事件")

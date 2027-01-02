@@ -1,11 +1,40 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 @MainActor
 final class SurfaceScrollView: UIScrollView {
     let surface: VideoSurface
     var onViewportResize: (() -> Void)?
     var onDetach: (() -> Void)?
+    let hardware = HardwareKeyboard()
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func resignFirstResponder() -> Bool {
+        hardware.cancel()
+        return super.resignFirstResponder()
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let local = hardware.handle(presses, phase: .began)
+        if !local.isEmpty { super.pressesBegan(local, with: event) }
+    }
+
+    override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let local = hardware.handle(presses, phase: .changed)
+        if !local.isEmpty { super.pressesChanged(local, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let local = hardware.handle(presses, phase: .ended)
+        if !local.isEmpty { super.pressesEnded(local, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let local = hardware.handle(presses, phase: .cancelled)
+        if !local.isEmpty { super.pressesCancelled(local, with: event) }
+    }
+
     private var lastBoundsSize: CGSize = .zero
 
     init(surface: VideoSurface) {
@@ -20,6 +49,10 @@ final class SurfaceScrollView: UIScrollView {
         showsHorizontalScrollIndicator = false
         showsVerticalScrollIndicator = false
         contentInsetAdjustmentBehavior = .never
+        let fingers = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        panGestureRecognizer.allowedTouchTypes = fingers
+        panGestureRecognizer.allowedScrollTypesMask = []
+        pinchGestureRecognizer?.allowedTouchTypes = fingers
         panGestureRecognizer.minimumNumberOfTouches = 2
         panGestureRecognizer.maximumNumberOfTouches = 2
         accessibilityLabel = "远程桌面画面"
@@ -35,15 +68,29 @@ final class SurfaceScrollView: UIScrollView {
         super.layoutSubviews()
         let size = bounds.size
         guard size.width > 0, size.height > 0, size != lastBoundsSize else { return }
-        let hadPrevious = lastBoundsSize != .zero
+        let oldSize = lastBoundsSize
         lastBoundsSize = size
-        if zoomScale != 1.0 { zoomScale = 1.0 }
-        contentOffset = .zero
-        surface.transform = .identity
-        surface.frame = CGRect(origin: .zero, size: size)
-        contentSize = size
-        panGestureRecognizer.isEnabled = false
-        if hadPrevious { onViewportResize?() }
+        let center = CGPoint(x: (contentOffset.x + oldSize.width / 2) / zoomScale,
+                             y: (contentOffset.y + oldSize.height / 2) / zoomScale)
+        if oldSize.width == size.width, zoomScale > 1.01,
+           let anchor = VideoGeometry.point(center, in: surface.contentRect, clamp: true) {
+            // The zoomed view has a transform, so set bounds and center, never frame.
+            let scaled = CGSize(width: size.width * zoomScale, height: size.height * zoomScale)
+            surface.bounds.size = size
+            surface.center = CGPoint(x: scaled.width / 2, y: scaled.height / 2)
+            contentSize = scaled
+            contentOffset = VideoGeometry.offset(centering: anchor, in: surface.contentRect,
+                                                 viewport: size, zoom: zoomScale)
+            surface.updateResolution()
+        } else {
+            if zoomScale != 1.0 { zoomScale = 1.0 }
+            contentOffset = .zero
+            surface.transform = .identity
+            surface.frame = CGRect(origin: .zero, size: size)
+            contentSize = size
+            panGestureRecognizer.isEnabled = false
+        }
+        if oldSize != .zero { onViewportResize?() }
     }
 
     func resetZoom(animated: Bool) {
@@ -66,26 +113,17 @@ final class SurfaceScrollView: UIScrollView {
     }
 }
 
-extension VideoSurface {
-    func updateResolution() {
-        guard let scroll = superview as? SurfaceScrollView, !scroll.isZooming else { return }
-        let scale = metalLayer.contentsScale
-        let canvas = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
-        guard canvas.width > 0, canvas.height > 0 else { return }
-        let size = VideoGeometry.drawableSize(canvas: canvas, video: videoSize, zoom: scroll.zoomScale)
-        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
-    }
-}
-
 struct RemoteVideoSurfaceView: UIViewRepresentable {
     let session: SessionController
     let canControl: Bool
+    let trackpad: Bool
+    let acceptsHardwareKeys: Bool
     let zoomResetToken: Int
     let inputResetToken: Int
     let onZoomScaleChange: (CGFloat) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(session: session, canControl: canControl, onZoomScaleChange: onZoomScaleChange)
+        Coordinator(session: session, onZoomScaleChange: onZoomScaleChange)
     }
 
     func makeUIView(context: Context) -> SurfaceScrollView {
@@ -98,17 +136,17 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
 
     func updateUIView(_ uiView: SurfaceScrollView, context: Context) {
         let coordinator = context.coordinator
-        coordinator.session = session
         coordinator.onZoomScaleChange = onZoomScaleChange
-        coordinator.updateCanControl(canControl)
+        coordinator.configure(trackpad: trackpad, canControl: canControl, keys: acceptsHardwareKeys)
         if zoomResetToken != coordinator.lastZoomResetToken {
+            coordinator.cancelActiveInput()
             coordinator.lastZoomResetToken = zoomResetToken
             uiView.resetZoom(animated: true)
             coordinator.reportZoomScale(1.0)
         }
         if inputResetToken != coordinator.lastInputResetToken {
             coordinator.lastInputResetToken = inputResetToken
-            coordinator.cancelActiveInput(notifySession: false)
+            coordinator.cancelActiveInput()
         }
     }
 
@@ -118,101 +156,156 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate, UIScrollViewDelegate {
-        var session: SessionController
-        var canControl: Bool
+        private let session: SessionController
+        private var pointer: PointerInput
+        private let cursor = TrackpadCursorView(frame: .zero)
         var onZoomScaleChange: (CGFloat) -> Void
         var lastZoomResetToken = 0
         var lastInputResetToken = 0
 
         private weak var scrollView: SurfaceScrollView?
         private weak var surface: VideoSurface?
-        private var tapGesture: UITapGestureRecognizer?
-        private var longPressGesture: UILongPressGestureRecognizer?
-        private var dragGesture: UIPanGestureRecognizer?
-        private var scrollGesture: UIPanGestureRecognizer?
-        private var isDragging = false
-        private var lastDragPoint = CGPoint(x: 0.5, y: 0.5)
-        private var scrollAccumX: CGFloat = 0
-        private var scrollAccumY: CGFloat = 0
+        private let single = SingleContact()
+        private let physical = SingleContact()
+        private let hover = UIHoverGestureRecognizer()
+        private let scrolling = UIPanGestureRecognizer()
+        private var keyboardEnabled = false
+        private let wheel = WheelGesture()
+        private var tapTimer: Task<Void, Never>?
         private var lastReportedZoom: CGFloat = 1.0
 
-        init(session: SessionController, canControl: Bool, onZoomScaleChange: @escaping (CGFloat) -> Void) {
+        init(session: SessionController, onZoomScaleChange: @escaping (CGFloat) -> Void) {
             self.session = session
-            self.canControl = canControl
             self.onZoomScaleChange = onZoomScaleChange
+            pointer = PointerInput(epoch: session.epoch)
         }
 
         func bind(scrollView: SurfaceScrollView, surface: VideoSurface) {
             self.scrollView = scrollView
             self.surface = surface
             scrollView.delegate = self
+            scrollView.hardware.isActive = { [weak self] in
+                guard let self else { return false }
+                return self.interactive && self.keyboardEnabled && self.scrollView?.isFirstResponder == true
+            }
+            scrollView.hardware.send = { [weak self] actions in
+                guard let self else { return }
+                self.dispatch(self.pointer.finishTap() + actions)
+            }
             scrollView.onViewportResize = { [weak self] in
-                self?.cancelActiveInput(notifySession: true)
-                self?.reportZoomScale(1.0)
+                self?.cancelActiveInput()
+                if let self { self.reportZoomScale(self.scrollView?.zoomScale ?? 1) }
             }
             scrollView.onDetach = { [weak self] in
-                self?.cancelActiveInput(notifySession: true)
+                self?.cancelActiveInput(suspending: true)
             }
 
-            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
-            tap.numberOfTapsRequired = 1
-            tap.numberOfTouchesRequired = 1
-            tap.delegate = self
-
-            let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-            longPress.numberOfTouchesRequired = 1
-            longPress.minimumPressDuration = 0.45
-            longPress.allowableMovement = 12
-            longPress.delegate = self
-
-            let drag = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
-            drag.minimumNumberOfTouches = 1
-            drag.maximumNumberOfTouches = 1
-            drag.delegate = self
-
-            let scroll = UIPanGestureRecognizer(target: self, action: #selector(handleScroll(_:)))
-            scroll.minimumNumberOfTouches = 2
-            scroll.maximumNumberOfTouches = 2
-            scroll.delegate = self
-
-            tapGesture = tap
-            longPressGesture = longPress
-            dragGesture = drag
-            scrollGesture = scroll
-
-            scrollView.addGestureRecognizer(tap)
-            scrollView.addGestureRecognizer(longPress)
-            scrollView.addGestureRecognizer(drag)
-            scrollView.addGestureRecognizer(scroll)
-        }
-
-        func updateCanControl(_ value: Bool) {
-            guard canControl != value else { return }
-            canControl = value
-            cancelActiveInput(notifySession: false)
-        }
-
-        func cancelActiveInput(notifySession: Bool) {
-            if isDragging {
-                isDragging = false
-                session.button(lastDragPoint, button: 1, down: false)
+            surface.onVideoResize = { [weak self] in
+                self?.cancelActiveInput()
             }
-            scrollAccumX = 0
-            scrollAccumY = 0
-            for gesture in [tapGesture, longPressGesture, dragGesture, scrollGesture].compactMap({ $0 }) {
-                // A pending long press or tap is still .possible. It must
-                // not carry across rotation, a system prompt or a new grant.
+            cursor.isHidden = true
+            // A sibling of the zoomed layer stays at screen scale and can
+            // flip its arrow at the visible edges of a panned viewport.
+            scrollView.addSubview(cursor)
+            single.onMultipleContacts = { [weak self] in
+                guard let self, !self.pointer.hasPhysicalContact else { return }
+                self.tapTimer?.cancel()
+                self.dispatch(self.pointer.cancel())
+            }
+            single.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            wheel.allowedTouchTypes = single.allowedTouchTypes
+            physical.allowedTouchTypes = [UITouch.TouchType.pencil, .indirectPointer].map { NSNumber(value: $0.rawValue) }
+            physical.addTarget(self, action: #selector(handlePhysical))
+            physical.delegate = self
+            hover.allowedTouchTypes = physical.allowedTouchTypes
+            hover.addTarget(self, action: #selector(handleHover))
+            // Only wheel or trackpad motion, never finger panning or pinch.
+            scrolling.allowedTouchTypes = []
+            scrolling.allowedScrollTypesMask = .all
+            scrolling.addTarget(self, action: #selector(handleHardwareScroll))
+            scrollView.addGestureRecognizer(physical)
+            scrollView.addGestureRecognizer(hover)
+            scrollView.addGestureRecognizer(scrolling)
+            single.addTarget(self, action: #selector(handleContact))
+            single.delegate = self
+            wheel.addTarget(self, action: #selector(handleScroll))
+            wheel.delegate = self
+            scrollView.addGestureRecognizer(single)
+            scrollView.addGestureRecognizer(wheel)
+            NotificationCenter.default.addObserver(self, selector: #selector(lostFocus(_:)),
+                                                   name: UIWindow.didResignKeyNotification, object: nil)
+        }
+
+        @objc private func lostFocus(_ note: Notification) {
+            if let window = note.object as? UIWindow, window === surface?.window {
+                cancelActiveInput(suspending: true)
+            }
+        }
+
+        private var interactive: Bool {
+            pointer.enabled && session.canControl && session.epoch == pointer.epoch &&
+                surface?.window?.isKeyWindow == true &&
+                UIApplication.shared.applicationState == .active
+        }
+
+        func configure(trackpad: Bool, canControl: Bool, keys: Bool) {
+            keyboardEnabled = keys && canControl
+            if !keyboardEnabled, let scrollView, scrollView.isFirstResponder {
+                _ = scrollView.resignFirstResponder()
+            }
+            if trackpad != pointer.trackpad || canControl != pointer.enabled {
+                cancelActiveInput(suspending: pointer.enabled && !canControl)
+                dispatch(pointer.configure(trackpad: trackpad, canControl: canControl, epoch: session.epoch))
+            }
+            updateCursor()
+        }
+
+        private func dispatch(_ events: [Control]) {
+            guard let surface else { return }
+            session.sendPointer(events, from: surface, epoch: pointer.epoch)
+            updateCursor()
+        }
+
+        // Layout changes invalidate gestures, not committed text. Always
+        // release individual held keys/buttons. Reserve the queue-clearing
+        // Release barrier for loss of focus, control or the surface.
+        func cancelActiveInput(suspending: Bool = false) {
+            scrollView?.hardware.cancel()
+            tapTimer?.cancel()
+            tapTimer = nil
+            var events = pointer.cancel()
+            if suspending { events.append(.release) }
+            dispatch(events)
+            // Also invalidate gestures that have not yet crossed a threshold.
+            for gesture in [single, wheel, physical, scrolling, hover] as [UIGestureRecognizer] {
                 gesture.isEnabled = false
                 gesture.isEnabled = true
             }
-            if notifySession { session.suspendInput() }
         }
 
         func tearDown() {
-            cancelActiveInput(notifySession: true)
+            NotificationCenter.default.removeObserver(self)
+            cancelActiveInput(suspending: true)
+            surface?.onVideoResize = nil
             scrollView?.onViewportResize = nil
             scrollView?.onDetach = nil
+            scrollView?.hardware.send = nil
+            scrollView?.hardware.isActive = nil
             scrollView?.delegate = nil
+        }
+
+        private func updateCursor() {
+            guard pointer.trackpad, pointer.enabled, let surface, let scrollView,
+                  let point = pointer.visibleCursor(in: surface.contentRect,
+                                                    viewport: scrollView.convert(scrollView.bounds, to: surface))
+            else {
+                cursor.isHidden = true
+                return
+            }
+            let rect = surface.contentRect
+            let local = CGPoint(x: rect.minX + point.x * rect.width, y: rect.minY + point.y * rect.height)
+            cursor.update(at: surface.convert(local, to: scrollView), zoom: 1)
+            cursor.isHidden = false
         }
 
         func reportZoomScale(_ scale: CGFloat) {
@@ -225,123 +318,136 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             }
         }
 
-        private func normalizedPoint(at location: CGPoint, clamp: Bool) -> CGPoint? {
-            guard let surface else { return nil }
-            return VideoGeometry.point(location, in: surface.contentRect, clamp: clamp)
+        private func focusVideo() {
+            guard keyboardEnabled, interactive, let scrollView, !scrollView.isFirstResponder else { return }
+            scrollView.becomeFirstResponder()
         }
 
-        private func panOrigin(for pan: UIPanGestureRecognizer) -> CGPoint? {
-            guard let surface else { return nil }
-            let current = pan.location(in: surface)
-            let delta = pan.translation(in: surface)
-            return CGPoint(x: current.x - delta.x, y: current.y - delta.y)
+        @objc private func handleHover() {
+            guard interactive, let surface, let scrollView, !scrollView.isZooming,
+                  hover.state == .began || hover.state == .changed else { return }
+            dispatch(pointer.hover(at: hover.location(in: surface), video: surface.contentRect))
         }
 
-        @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
-            guard recognizer.state == .ended, canControl, let surface,
-                  let pt = normalizedPoint(at: recognizer.location(in: surface), clamp: false) else { return }
-            session.move(pt)
-            session.button(pt, button: 1, down: true)
-            session.button(pt, button: 1, down: false)
-        }
-
-        @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-            guard recognizer.state == .began, canControl, let surface,
-                  let pt = normalizedPoint(at: recognizer.location(in: surface), clamp: false) else { return }
-            session.move(pt)
-            session.button(pt, button: 2, down: true)
-            session.button(pt, button: 2, down: false)
-        }
-
-        @objc private func handleDrag(_ recognizer: UIPanGestureRecognizer) {
-            guard let surface else { return }
-            switch recognizer.state {
-            case .began:
-                guard canControl, let origin = panOrigin(for: recognizer),
-                      let startPt = normalizedPoint(at: origin, clamp: false) else { return }
-                isDragging = true
-                lastDragPoint = startPt
-                session.move(startPt)
-                session.button(startPt, button: 1, down: true)
-                if let pt = normalizedPoint(at: recognizer.location(in: surface), clamp: true), pt != startPt {
-                    lastDragPoint = pt
-                    session.move(pt)
-                }
-            case .changed:
-                guard isDragging else { return }
-                guard canControl else {
-                    cancelActiveInput(notifySession: false)
-                    return
-                }
-                if let pt = normalizedPoint(at: recognizer.location(in: surface), clamp: true) {
-                    lastDragPoint = pt
-                    session.move(pt)
-                }
-            case .ended:
-                guard isDragging else { return }
-                isDragging = false
-                let endPt = normalizedPoint(at: recognizer.location(in: surface), clamp: true) ?? lastDragPoint
-                lastDragPoint = endPt
-                session.button(endPt, button: 1, down: false)
-            case .cancelled, .failed:
-                guard isDragging else { return }
-                isDragging = false
-                session.button(lastDragPoint, button: 1, down: false)
-            default:
-                break
-            }
-        }
-
-        @objc private func handleScroll(_ recognizer: UIPanGestureRecognizer) {
-            switch recognizer.state {
-            case .began:
-                scrollAccumX = 0
-                scrollAccumY = 0
-                if canControl, let origin = panOrigin(for: recognizer),
-                   let point = normalizedPoint(at: origin, clamp: false) {
-                    session.move(point)
-                }
-                emitScroll(from: recognizer)
-            case .changed:
-                emitScroll(from: recognizer)
-            case .ended, .cancelled, .failed:
-                scrollAccumX = 0
-                scrollAccumY = 0
-            default:
-                break
-            }
-        }
-
-        private func emitScroll(from recognizer: UIPanGestureRecognizer) {
-            guard canControl, let scrollView, scrollView.zoomScale <= 1.01, !scrollView.isZooming else {
-                scrollAccumX = 0
-                scrollAccumY = 0
+        @objc private func handlePhysical() {
+            guard let surface, let scrollView else { return }
+            let video = surface.contentRect
+            let location = scrollView.convert(physical.point, to: surface)
+            guard interactive, !scrollView.isZooming else {
+                if pointer.hasPhysicalContact { dispatch(pointer.cancel()) }
                 return
             }
-            let delta = recognizer.translation(in: scrollView)
-            recognizer.setTranslation(.zero, in: scrollView)
-            guard delta.x.isFinite, delta.y.isFinite else { return }
-            scrollAccumX -= delta.x
-            scrollAccumY -= delta.y
-            let step: CGFloat = 14
-            let sx = Int32(min(max((scrollAccumX / step).rounded(.towardZero), -120), 120))
-            let sy = Int32(min(max((scrollAccumY / step).rounded(.towardZero), -120), 120))
-            if sx != 0 || sy != 0 {
-                scrollAccumX -= CGFloat(sx) * step
-                scrollAccumY -= CGFloat(sy) * step
-                if sy != 0 && sx == 0 && abs(scrollAccumX) < step * 0.5 { scrollAccumX = 0 }
-                if sx != 0 && sy == 0 && abs(scrollAccumY) < step * 0.5 { scrollAccumY = 0 }
-                session.scroll(x: sx, y: sy)
+            switch physical.state {
+            case .began:
+                focusVideo()
+                tapTimer?.cancel()
+                dispatch(pointer.contact(at: location, video: video, button: physical.button,
+                                         pencilTime: physical.isPencil ? physical.time : nil,
+                                         zoom: scrollView.zoomScale))
+            case .changed, .ended:
+                dispatch(pointer.contactMoved(to: location, video: video))
+                if physical.state == .ended { dispatch(pointer.contactEnded(time: physical.time)) }
+            case .cancelled, .failed:
+                if pointer.hasPhysicalContact { dispatch(pointer.cancel()) }
+            default: break
+            }
+        }
+
+        @objc private func handleHardwareScroll() {
+            guard interactive, let surface, let scrollView, !scrollView.isZooming,
+                  !pointer.hasPhysicalContact else { return }
+            switch scrolling.state {
+            case .began, .changed, .ended:
+                if scrolling.state == .began {
+                    tapTimer?.cancel()
+                    dispatch(pointer.beginScroll(at: scrolling.location(in: surface),
+                                                 video: surface.contentRect, physical: true))
+                }
+                dispatch(pointer.scroll(by: scrolling.translation(in: scrollView)))
+                scrolling.setTranslation(.zero, in: scrollView)
+                if scrolling.state == .ended { dispatch(pointer.cancel()) }
+            case .failed, .cancelled: dispatch(pointer.cancel())
+            default: break
+            }
+        }
+
+        @objc private func handleContact() {
+            guard !pointer.hasPhysicalContact else { return }
+            guard let surface, let scrollView else { return }
+            let point = scrollView.convert(single.point, to: surface)
+            guard interactive, !scrollView.isZooming else {
+                tapTimer?.cancel()
+                dispatch(pointer.cancel())
+                return
+            }
+            switch single.state {
+            case .began:
+                let start = pointer.begin(at: point, time: single.time, video: surface.contentRect,
+                                          viewport: scrollView.convert(scrollView.bounds, to: surface),
+                                          zoom: scrollView.zoomScale)
+                if !start.actions.isEmpty { dispatch(start.actions) }
+                guard start.accepted else { return }
+                tapTimer?.cancel()
+                focusVideo()
+                tapTimer = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(nanoseconds: 450_000_000) } catch { return }
+                    guard !Task.isCancelled, let self, self.interactive else { return }
+                    self.dispatch(self.pointer.hold())
+                }
+            case .changed:
+                dispatch(pointer.move(to: point))
+            case .ended:
+                tapTimer?.cancel()
+                dispatch(pointer.end(at: point, time: single.time))
+                if pointer.awaitingRelease {
+                    tapTimer = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(for: .seconds(PointerInput.tapWindow)) } catch { return }
+                        guard !Task.isCancelled, let self else { return }
+                        self.dispatch(self.pointer.finishTap())
+                    }
+                }
+            case .cancelled, .failed:
+                tapTimer?.cancel()
+                dispatch(pointer.cancel())
+            default:
+                break
+            }
+        }
+
+        @objc private func handleScroll() {
+            guard !pointer.hasPhysicalContact else { return }
+            guard let surface, let scrollView else { return }
+            guard interactive, scrollView.zoomScale <= 1.01, !scrollView.isZooming else {
+                dispatch(pointer.cancel())
+                return
+            }
+            switch wheel.state {
+            case .began, .changed:
+                if wheel.state == .began {
+                    tapTimer?.cancel()
+                    let point = scrollView.convert(wheel.origin, to: surface)
+                    dispatch(pointer.beginScroll(at: point, video: surface.contentRect))
+                }
+                dispatch(pointer.scroll(by: wheel.delta))
+            case .ended, .cancelled, .failed:
+                dispatch(pointer.cancel())
+            default:
+                break
             }
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { surface }
 
         func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
-            cancelActiveInput(notifySession: false)
+            cancelActiveInput()
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            updateCursor()
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            updateCursor()
             scrollView.panGestureRecognizer.isEnabled = scrollView.zoomScale > 1.01
             reportZoomScale(scrollView.zoomScale)
         }
@@ -352,25 +458,128 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             reportZoomScale(scale)
         }
 
-        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard canControl, let surface else { return false }
-            if let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === scrollGesture {
-                guard let scrollView, scrollView.zoomScale <= 1.01, !scrollView.isZooming,
-                      let origin = panOrigin(for: pan) else { return false }
-                return normalizedPoint(at: origin, clamp: false) != nil
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard interactive, let surface, let scrollView, !scrollView.isZooming else { return false }
+            if gestureRecognizer === physical {
+                return VideoGeometry.point(touch.location(in: surface), in: surface.contentRect, clamp: false) != nil
             }
-            if let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === dragGesture {
-                guard let origin = panOrigin(for: pan) else { return false }
-                return normalizedPoint(at: origin, clamp: false) != nil
+            guard !pointer.hasPhysicalContact else { return false }
+            if gestureRecognizer === wheel {
+                return scrollView.zoomScale <= 1.01 &&
+                    VideoGeometry.point(touch.location(in: surface), in: surface.contentRect, clamp: false) != nil
             }
-            return normalizedPoint(at: gestureRecognizer.location(in: surface), clamp: false) != nil
+            return true
         }
 
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            false
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            // The first finger must not prevent a later pinch or two-finger pan.
+            gestureRecognizer === single || other === single ||
+                gestureRecognizer === hover || other === hover
         }
+    }
+}
+
+// Report the original contact immediately, before any pan threshold. UIKit's
+// scroll view still owns pinch and zoomed panning. A second finger retires
+// the single contact, so lifting one finger can never turn into a click.
+@MainActor
+private final class SingleContact: UIGestureRecognizer {
+    var onMultipleContacts: (() -> Void)?
+    private(set) var point = CGPoint.zero
+    private(set) var time: TimeInterval = 0
+    private(set) var button: UInt8 = 1
+    private(set) var isPencil = false
+
+    private func sample(_ touch: UITouch, state: UIGestureRecognizer.State) {
+        point = touch.location(in: view)
+        time = touch.timestamp
+        self.state = state
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard state == .possible, touches.count == 1, let touch = touches.first else {
+            if state == .possible { onMultipleContacts?() }
+            state = state == .possible ? .failed : .cancelled
+            return
+        }
+        button = 1
+        isPencil = touch.type == .pencil
+        if touch.type == .indirectPointer {
+            if event.buttonMask.contains(.secondary) { button = 2 }
+            else if event.buttonMask.contains(UIEvent.ButtonMask(rawValue: 4)) { button = 3 }
+        }
+        sample(touch, state: .began)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let touch = touches.first { sample(touch, state: .changed) }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        if let touch = touches.first { sample(touch, state: .ended) }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = .cancelled
+    }
+}
+
+// Do not let a centroid pan claim an asymmetric pinch. The recognizer stays
+// possible until both fingers establish the intent or UIKit takes the pinch.
+@MainActor
+private final class WheelGesture: UIGestureRecognizer {
+    private var contacts: [UITouch] = []
+    private var first = CGPoint.zero
+    private var second = CGPoint.zero
+    private var previous = CGPoint.zero
+    private(set) var origin = CGPoint.zero
+    private(set) var delta = CGPoint.zero
+
+    override func reset() {
+        super.reset()
+        contacts.removeAll()
+        delta = .zero
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        contacts.append(contentsOf: touches)
+        if contacts.count > 2 {
+            state = state == .possible ? .failed : .cancelled
+            return
+        }
+        guard contacts.count == 2 else { return }
+        first = contacts[0].location(in: view)
+        second = contacts[1].location(in: view)
+        origin = midpoint(first, second)
+        previous = origin
+    }
+
+    private func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+        CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard contacts.count == 2 else { return }
+        let a = contacts[0].location(in: view), b = contacts[1].location(in: view)
+        if state == .possible {
+            switch TwoFingerIntent.classify(from: first, second, to: a, b) {
+            case .waiting: return
+            case .local: state = .failed; return
+            case .wheel: break
+            }
+        }
+        let next = midpoint(a, b)
+        delta = CGPoint(x: next.x - previous.x, y: next.y - previous.y)
+        previous = next
+        state = state == .possible ? .began : .changed
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = state == .possible ? .failed : .ended
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        state = state == .possible ? .failed : .cancelled
     }
 }

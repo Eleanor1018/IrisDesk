@@ -184,8 +184,9 @@ impl Input {
         RECEIVED.lock().unwrap().push(action);
         Ok(())
     }
-    pub fn text(&mut self, t: &str) -> Result<(), String> {
-        self.record(Action::Text(t.into()))
+    pub fn text(&mut self, t: &str) -> Result<bool, String> {
+        self.record(Action::Text(t.into()))?;
+        Ok(true)
     }
     pub fn key(&mut self, k: u16, d: bool) -> Result<(), String> {
         self.record(Action::Key(k, d))
@@ -289,6 +290,8 @@ pub mod native {
         pub height: u32,
         pub primary: bool,
     }
+    #[cfg(target_os = "macos")]
+    pub static PERMISSION: Mutex<Option<Receiver<bool>>> = Mutex::new(None);
     pub static HOLD_SECOND_CAPTURE: AtomicBool = AtomicBool::new(false);
     pub static SECOND: AtomicBool = AtomicBool::new(false);
     pub static THIRD_ATTACHED: AtomicBool = AtomicBool::new(false);
@@ -371,10 +374,15 @@ pub mod native {
             assert_eq!(CAPTURES.fetch_add(1, SeqCst), 1);
             Ok(Self(Instant::now(), Cell::new(None), id))
         }
+        #[cfg(target_os = "macos")]
         pub fn request_permission() -> Result<Option<Receiver<bool>>, String> {
-            Ok(None)
+            Ok(PERMISSION.lock().unwrap().take())
         }
         pub fn portal_required() -> bool {
+            false
+        }
+        #[cfg(target_os = "linux")]
+        pub fn portal_input_blocked(&self) -> bool {
             false
         }
         #[cfg(target_os = "linux")]

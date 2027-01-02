@@ -1,7 +1,6 @@
 use crate::{Action, Options, Ordering, Phase, Seed, State};
-use crossbeam_channel::Receiver;
 use iris_link::transport::Transport;
-use iris_protocol::{DeviceKey, Message};
+use iris_protocol::{DeviceKey, Message, Permission};
 use iris_session::{call::Call, Grant, Health, Step};
 use std::time::{Duration, Instant};
 
@@ -34,10 +33,18 @@ fn continuous_time() -> Result<Duration, String> {
 pub(super) fn run(
     state: &State,
     mut options: Options,
-    input: Receiver<(u32, Action)>,
     seed: Option<Seed>,
     mut call: Option<Call>,
+    dial: Option<crate::desk::Dial>,
 ) -> Result<(), String> {
+    let desk = match dial {
+        Some(dial) => Some(dial.resolve(
+            &mut options,
+            seed.as_deref().ok_or("缺少本机设备身份")?,
+            state,
+        )?),
+        None => None,
+    };
     let mut epoch = 1u32;
     loop {
         let key = seed.as_ref().map(|bytes| DeviceKey::from_seed(bytes));
@@ -53,13 +60,14 @@ pub(super) fn run(
         let mut link = Transport::open(&options, state.status.clone(), &state.stop, key, login)?;
         let mut attempt = Attempt {
             state,
-            epoch,
+            desk: desk.as_ref(),
+            confirmation: None,
             step: Step::Connecting,
             interrupted: false,
             grant: None,
             decoded: None,
         };
-        let result = attempt.drive(&mut link, call.as_mut(), &input, &options.expected_peer);
+        let result = attempt.drive(&mut link, call.as_mut(), &options.expected_peer);
         if result.is_err() && attempt.interrupted && !state.stop.load(Ordering::Acquire) {
             if let Some(c) = &mut call {
                 if c.retry_open()
@@ -74,7 +82,6 @@ pub(super) fn run(
                     // Stop old input, callbacks and GPU acknowledgements before
                     // opening another transport. Only the call survives.
                     drop(link);
-                    while input.try_recv().is_ok() {}
                     c.advance()?;
                     continue;
                 }
@@ -89,7 +96,8 @@ pub(super) fn run(
 
 struct Attempt<'a> {
     state: &'a State,
-    epoch: u32,
+    desk: Option<&'a crate::desk::Introduction>,
+    confirmation: Option<crate::desk::Confirmation>,
     step: Step,
     interrupted: bool,
     grant: Option<Grant>,
@@ -101,13 +109,13 @@ impl Attempt<'_> {
         &mut self,
         link: &mut Transport,
         mut call: Option<&mut Call>,
-        input: &Receiver<(u32, Action)>,
         expected: &str,
     ) -> Result<(), String> {
         let state = self.state;
         let mut pending = Vec::new();
         let mut health = Health::new(Instant::now());
         let mut deadline = Instant::now() + Duration::from_secs(50);
+        let mut preparing = false;
         let mut previous = continuous_time()?;
         while !state.stop.load(Ordering::Acquire) {
             let tick = continuous_time()?;
@@ -115,6 +123,11 @@ impl Attempt<'_> {
                 return Err("应用已挂起，请重新连接".into());
             }
             previous = tick;
+            // Losing desk-v1 invalidates the offer even if the media socket
+            // is still waiting for approval or the very first frame.
+            if self.step != Step::Active && self.desk.is_some_and(|desk| !desk.connected()) {
+                return Err(crate::desk::REPAIR.into());
+            }
             pending.extend(
                 link.poll()
                     .inspect_err(|_| self.interrupted = link.interrupted())?,
@@ -142,10 +155,14 @@ impl Attempt<'_> {
                     return Err("连接已中断".into());
                 }
             }
-            if self.step != Step::Active && now > deadline {
+            // A late first frame must still leave the full pairing round trip.
+            let expires = self.confirmation.as_ref().map_or(deadline, |c| c.deadline);
+            if self.step != Step::Active && now > expires {
                 self.interrupted = self.step == Step::Granted;
                 return Err(match self.step {
-                    Step::Requested => "等待电脑确认超时",
+                    Step::Requested if preparing => "电脑已批准，但屏幕准备超时",
+                    Step::Requested => "等待电脑确认或准备屏幕超时",
+                    Step::Granted if self.confirmation.is_some() => crate::desk::REPAIR,
                     Step::Granted => "已获批准，但未能显示首帧",
                     _ => link.timeout_reason(),
                 }
@@ -153,12 +170,22 @@ impl Attempt<'_> {
             }
             if link.ready() {
                 if self.step == Step::Connecting {
-                    let (check, msg) = self.step.request(cfg!(target_os = "ios"), false, false)?;
+                    let (check, mut msg) =
+                        self.step.request(cfg!(target_os = "ios"), false, false)?;
+                    if let Message::Request {
+                        session_updates, ..
+                    } = &mut msg
+                    {
+                        *session_updates = true;
+                    }
                     link.send(msg)?;
                     let mut s = state.status.lock().unwrap();
                     s.set(Phase::Waiting, "等待电脑确认");
                     s.show_check(check)?;
-                    deadline = now + Duration::from_secs(120);
+                    // Legacy hosts send only Grant after capture is ready.
+                    // Allow their entire approval + OS prompt + startup budget.
+                    // The host still expires unapproved requests at 120 s.
+                    deadline = now + Duration::from_secs(120 + 100 + 20 + 5);
                     health.received(now);
                 }
                 if !health.alive(self.step, now, call.as_deref()) {
@@ -170,8 +197,31 @@ impl Attempt<'_> {
                         return Ok(());
                     }
                     health.received(now);
-                    if msg == Message::Alive {
-                        continue;
+                    match msg {
+                        Message::Alive => continue,
+                        Message::PreparingScreen if self.step == Step::Requested && !preparing => {
+                            // A single bounded extension. Keep waiting for a
+                            // verified Grant before accepting any frame.
+                            preparing = true;
+                            deadline = now + Duration::from_secs(100 + 20 + 5);
+                            state
+                                .status
+                                .lock()
+                                .unwrap()
+                                .set(Phase::Waiting, "电脑已批准，正在准备屏幕");
+                            continue;
+                        }
+                        Message::Revoke(Permission::Control)
+                            if matches!(self.step, Step::Granted | Step::Active) =>
+                        {
+                            let grant = self.grant.as_mut().ok_or("尚未获得授权")?;
+                            grant.control = false;
+                            state.status.lock().unwrap().control_granted = false;
+                            link.wire.discard(Permission::Control);
+                            state.input.lock().unwrap().clear();
+                            continue;
+                        }
+                        _ => {}
                     }
                     let peer = link.wire.verified_peer().unwrap_or_default();
                     self.grant = Some(self.step.grant(msg, expected, peer, false, false)?);
@@ -182,7 +232,7 @@ impl Attempt<'_> {
                     deadline = now + Duration::from_secs(20);
                 }
                 if self.grant.is_some() {
-                    self.present(link, call.as_deref_mut(), input)?;
+                    self.present(link, call.as_deref_mut())?;
                 }
                 if health.heartbeat_due(self.step, now) {
                     link.send(Message::Alive)?;
@@ -196,12 +246,7 @@ impl Attempt<'_> {
         Ok(())
     }
 
-    fn present(
-        &mut self,
-        link: &mut Transport,
-        call: Option<&mut Call>,
-        input: &Receiver<(u32, Action)>,
-    ) -> Result<(), String> {
+    fn present(&mut self, link: &mut Transport, call: Option<&mut Call>) -> Result<(), String> {
         let grant = self.grant.as_ref().ok_or("尚未获得授权")?;
         let next = link.peer.take();
         let (presented, size) = {
@@ -215,12 +260,23 @@ impl Attempt<'_> {
             return Ok(());
         }
         if self.step == Step::Granted {
-            link.send(Message::Presented(grant.screen))?;
-            // A verified ID may be persisted as soon as the platform observes
-            // streaming. Flush the first presentation before publishing it.
-            link.flush()?;
-            if let Some(c) = call {
-                c.presented();
+            if self.confirmation.is_none() {
+                link.send(Message::Presented(grant.screen))?;
+                // The platform may persist the peer as soon as it sees
+                // Streaming, so flush the presentation before publishing it.
+                link.flush()?;
+                if let Some(c) = call {
+                    c.presented();
+                }
+                if let Some(desk) = self.desk {
+                    let peer = self.state.status.lock().unwrap().peer_id.clone();
+                    self.confirmation = Some(desk.confirm(&peer)?);
+                }
+            }
+            if let Some(confirmation) = &self.confirmation {
+                if !confirmation.publish_if_ready(self.state)? {
+                    return Ok(());
+                }
             }
             let mut s = self.state.status.lock().unwrap();
             s.set(Phase::Streaming, "已连接");
@@ -233,14 +289,24 @@ impl Attempt<'_> {
             }
             self.decoded = size;
         }
-        if grant.control {
-            for (epoch, action) in input.try_iter().take(64) {
+        if grant.control && !link.wire.congested() {
+            let mut motion_pending = false;
+            let actions = self.state.input.lock().unwrap().take();
+            for action in actions {
                 if self.state.stop.load(Ordering::Acquire) {
                     break;
                 }
-                if self.epoch == epoch {
-                    link.send(Message::Input(grant.screen, action))?;
+                // Wheels carry no coordinates. Flush the latest move before
+                // the reliable lane gets a chance to overtake it locally.
+                match action {
+                    Action::Move(..) => motion_pending = true,
+                    Action::Wheel(..) if motion_pending => {
+                        link.flush()?;
+                        motion_pending = false;
+                    }
+                    _ => {}
                 }
+                link.send(Message::Input(grant.screen, action))?;
             }
         }
         Ok(())

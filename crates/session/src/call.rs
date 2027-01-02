@@ -9,7 +9,7 @@ use iris_link::{
 use iris_protocol::EndReason;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    mpsc, Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 
@@ -58,9 +58,17 @@ impl Route {
     }
 }
 
+// A restarted viewer may encounter its own abandoned transport. A Busy
+// never cancels a host session. It only permits one fresh dial, subject to
+// all the same replay, identity, occupancy and approval checks.
+struct Redial {
+    inbox_id: Arc<Mutex<String>>,
+    ended_stale: mpsc::Receiver<()>,
+}
+
 pub struct Inbox {
     pub peer: String,
-    id: String,
+    id: Arc<Mutex<String>>,
     tx: Sender<Letter>,
     sender: iris_directory::Sender,
     generation: Arc<()>,
@@ -79,9 +87,12 @@ impl Inbox {
         stop: &AtomicBool,
         remote_end: &Mutex<Option<EndReason>>,
     ) -> Option<Letter> {
+        // Serialize replacement with terminal delivery so an End for the
+        // retired ID cannot leak across to the next call.
+        let id = self.id.lock().unwrap();
         if !Arc::ptr_eq(source, &self.generation)
             || self.peer != peer
-            || self.id != letter.call
+            || *id != letter.call
             || matches!(letter.note, Note::Wake(_) | Note::WakeResult(_))
         {
             return Some(letter);
@@ -104,7 +115,7 @@ impl Inbox {
             &self.peer,
             Letter {
                 hints: Hints::default(),
-                call: self.id.clone(),
+                call: self.id.lock().unwrap().clone(),
                 round: 0,
                 note: Note::End,
             },
@@ -124,6 +135,8 @@ struct Recovery {
 
 const RECOVERY_LIMIT: &str = "多次重连未成功，请检查网络后重新连接";
 const FIRST_DIAL_WINDOW: Duration = Duration::from_secs(35);
+const BUSY_RECHECK: Duration = crate::GRACE.saturating_add(Duration::from_secs(3));
+const HOST_TEARDOWN: Duration = Duration::from_millis(500);
 
 impl Recovery {
     fn dialing(now: Instant) -> Self {
@@ -189,6 +202,7 @@ pub struct Call {
     pub end_reason: Option<EndReason>,
     route: Route,
     id: String,
+    redial: Option<Redial>,
     recovery: Recovery,
     rx: Receiver<Letter>,
     pending_dial: Option<Letter>,
@@ -203,7 +217,7 @@ impl Call {
         let (tx, rx) = bounded(16);
         let inbox = Inbox {
             peer: route.peer.clone(),
-            id: id.clone(),
+            id: Arc::new(Mutex::new(id.clone())),
             tx,
             sender: route.sender.clone(),
             generation: route.generation.clone(),
@@ -214,6 +228,7 @@ impl Call {
                 end_reason: None,
                 route,
                 id,
+                redial: None,
                 recovery: Recovery::dialing(Instant::now()),
                 rx,
                 pending_dial: None,
@@ -223,6 +238,56 @@ impl Call {
                 next: Instant::now(),
             },
         )
+    }
+
+    pub fn mobile_viewer(route: Route, ended_stale: mpsc::Receiver<()>) -> (Inbox, Self) {
+        let (inbox, mut call) = Self::new(route, random_id(), Access::Ask);
+        call.redial = Some(Redial {
+            inbox_id: inbox.id.clone(),
+            ended_stale,
+        });
+        (inbox, call)
+    }
+
+    // A streaming paired host sends a recovery Dial after heartbeat expiry.
+    // An abandoned approval or short-code session just expires, with no Dial.
+    // Wait for the stale signal or one grace period plus scheduling slack.
+    fn retry_busy(&mut self, status: &Shared, stop: &AtomicBool, end: Instant) -> bool {
+        let Some(redial) = self.redial.take().filter(|_| self.recovery.round == 0) else {
+            return false;
+        };
+        let Some(start) = self.recovery.first_dial else {
+            return false;
+        };
+        status
+            .lock()
+            .unwrap()
+            .set(Phase::Connecting, "设备正忙，正在检查上一次连接");
+        let until = end.min(start + BUSY_RECHECK);
+        while !stop.load(Ordering::Acquire) {
+            let wait = until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100));
+            match redial.ended_stale.recv_timeout(wait) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => continue,
+                _ => break,
+            }
+        }
+        // Keep cancellation and the original deadline authoritative. The
+        // host's replay cache consumed the previous ID even on Busy.
+        let mut id = redial.inbox_id.lock().unwrap();
+        if stop.load(Ordering::Acquire) || Instant::now() + HOST_TEARDOWN >= end {
+            return false;
+        }
+        self.id = random_id();
+        id.clone_from(&self.id);
+        drop(id);
+        status
+            .lock()
+            .unwrap()
+            .set(Phase::Connecting, "正在重新联系设备");
+        true
     }
 
     // Resume can re-establish a screen, but clipboard consent belongs to
@@ -401,6 +466,11 @@ impl Call {
                 continue;
             }
             match msg.note {
+                Note::Busy if !options.host() && self.retry_busy(status, stop, end) => {
+                    // Allow the host to finish releasing its previous media
+                    // resources before starting a completely new approval.
+                    dial = Instant::now() + HOST_TEARDOWN;
+                }
                 Note::Busy => return Err("设备忙，请稍后再试".into()),
                 Note::Dial if options.host() => return Ok(None),
                 Note::Offer(invite) if !options.host() => {
@@ -536,7 +606,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let remote = Mutex::default();
         let mut end = Letter {
-            call: inbox.id.clone(),
+            call: inbox.id.lock().unwrap().clone(),
             round: 0,
             note: Note::End,
             hints: Hints {
@@ -572,6 +642,116 @@ mod tests {
         assert_eq!(*remote.lock().unwrap(), Some(EndReason::Declined));
     }
 
+    fn arm_mobile_dial(inbox: &Inbox, call: &mut Call) -> mpsc::SyncSender<()> {
+        let (tx, ended_stale) = mpsc::sync_channel(1);
+        call.redial = Some(Redial {
+            inbox_id: inbox.id.clone(),
+            ended_stale,
+        });
+        tx
+    }
+
+    #[test]
+    fn mobile_busy_retries_early_on_stale_evidence_with_a_fresh_call_id() {
+        let (inbox, mut call, _) = offline_call();
+        let old = call.id.clone();
+        let start = call.recovery.first_dial;
+        let stop = AtomicBool::new(false);
+        let remote = Mutex::default();
+        let status = Shared::default();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert!(!call.retry_busy(&status, &stop, deadline)); // Desktop
+        drop(arm_mobile_dial(&inbox, &mut call));
+        assert!(!call.retry_busy(&status, &stop, deadline)); // Directory closed
+        let signal = arm_mobile_dial(&inbox, &mut call);
+        assert!(!call.retry_busy(&status, &stop, Instant::now())); // Expired
+        assert!(signal.try_send(()).is_err());
+        assert_eq!(call.id, old);
+
+        let signal = arm_mobile_dial(&inbox, &mut call);
+        signal.try_send(()).unwrap();
+        assert!(call.retry_busy(&status, &stop, deadline));
+        assert_ne!(call.id, old);
+        assert_eq!(call.recovery.first_dial, start);
+        assert!(!call.retry_busy(&status, &stop, deadline)); // At most once
+        let end = |id| {
+            inbox.deliver(
+                &inbox.generation,
+                &inbox.peer,
+                Letter {
+                    call: id,
+                    note: Note::End,
+                    round: 0,
+                    hints: Hints::default(),
+                },
+                &stop,
+                &remote,
+            )
+        };
+        assert!(end(old).is_some());
+        assert!(!stop.load(Ordering::Acquire));
+        assert!(end(call.id.clone()).is_none());
+        assert!(stop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn silent_host_expiry_permits_one_fresh_attempt_and_real_busy_still_wins() {
+        let (inbox, mut call, mut options) = offline_call();
+        let old = call.id.clone();
+        let start = Instant::now() - BUSY_RECHECK;
+        call.recovery = Recovery::dialing(start);
+        let _signal = arm_mobile_dial(&inbox, &mut call);
+        let stop = AtomicBool::new(false);
+        let status = Shared::default();
+        assert!(call.retry_busy(&status, &stop, start + FIRST_DIAL_WINDOW));
+        assert_ne!(call.id, old);
+        assert_eq!(call.recovery.first_dial, Some(start));
+
+        inbox
+            .tx
+            .try_send(Letter {
+                call: call.id.clone(),
+                round: 0,
+                note: Note::Busy,
+                hints: Hints::default(),
+            })
+            .unwrap();
+        assert_eq!(
+            call.prepare(&mut options, &status, &stop).err().as_deref(),
+            Some("设备忙，请稍后再试")
+        );
+    }
+
+    #[test]
+    fn cancellation_and_decline_never_issue_another_call() {
+        let (inbox, mut call, _) = offline_call();
+        let old = call.id.clone();
+        let status = Shared::default();
+        let start = Instant::now() - BUSY_RECHECK;
+        call.recovery = Recovery::dialing(start);
+        let deadline = start + FIRST_DIAL_WINDOW;
+        let _signal = arm_mobile_dial(&inbox, &mut call);
+        assert!(!call.retry_busy(&status, &AtomicBool::new(true), deadline));
+        let stop = AtomicBool::new(false);
+        let remote = Mutex::default();
+        let _signal = arm_mobile_dial(&inbox, &mut call);
+        let end = Letter {
+            call: old.clone(),
+            note: Note::End,
+            round: 0,
+            hints: Hints {
+                ended: Some(EndReason::Declined),
+                ..Default::default()
+            },
+        };
+        assert!(inbox
+            .deliver(&inbox.generation, &inbox.peer, end, &stop, &remote)
+            .is_none());
+        assert!(!call.retry_busy(&status, &stop, deadline));
+        assert_eq!(call.id, old);
+        assert_eq!(*remote.lock().unwrap(), Some(EndReason::Declined));
+    }
+
     #[test]
     fn retries_ignore_stale_or_future_offers_and_do_not_inherit_clipboard() {
         let (inbox, mut call, mut options) = offline_call();
@@ -581,7 +761,7 @@ mod tests {
             inbox
                 .tx
                 .try_send(Letter {
-                    call: inbox.id.clone(),
+                    call: inbox.id.lock().unwrap().clone(),
                     round,
                     note: Note::Offer(token.into()),
                     hints: Hints {
@@ -672,7 +852,7 @@ mod tests {
             inbox
                 .tx
                 .try_send(Letter {
-                    call: inbox.id.clone(),
+                    call: inbox.id.lock().unwrap().clone(),
                     round: attempts + 1,
                     note: Note::Dial,
                     hints: Hints::default(),
@@ -694,7 +874,7 @@ mod tests {
             call.advance().unwrap();
         }
         let dial = Letter {
-            call: inbox.id.clone(),
+            call: inbox.id.lock().unwrap().clone(),
             round: 4,
             note: Note::Dial,
             hints: Hints::default(),

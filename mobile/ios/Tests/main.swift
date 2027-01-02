@@ -16,19 +16,7 @@ try verify(shortcut[0], #"{"Key":[227,true]}"#)
 try verify(shortcut[1], #"{"Key":[6,true]}"#)
 try verify(shortcut[2], #"{"Key":[6,false]}"#)
 try verify(shortcut[3], #"{"Key":[227,false]}"#)
-let input = String(repeating: "雪🌈", count: 200)
-let chunks = Control.committedText(input)
-let restored = chunks.map { item -> String in
-    guard case .text(let value) = item else { fatalError() }
-    precondition(!value.isEmpty && value.utf8.count <= 255)
-    return value
-}.joined()
-precondition(restored == input)
-let mixed = Control.committedText("中文\r\n\t\u{1B}")
-precondition(mixed.count == 5)
-try verify(mixed[0], #"{"Text":"中文"}"#)
-try verify(mixed[1], #"{"Key":[40,true]}"#)
-try verify(mixed[4], #"{"Key":[43,false]}"#)
+try verify(.text("中文"), #"{"Text":"中文"}"#)
 print("Control encoding checks passed")
 
 let video = CGRect(x: 0, y: 300, width: 400, height: 200)
@@ -80,6 +68,21 @@ precondition((try? many.adding(verified: String(repeating: "b", count: 64), name
 let renamed = try many.adding(verified: id, name: "家里")
 precondition(renamed.names.count == 128 && renamed.names[id] == "家里")
 precondition(renamed.removing(id)?.names.count == 127)
+let initialRoute = server + "/d/" + id
+let rotatedRoute = server + "/d/" + String(repeating: "b", count: 64)
+let enrolled = try first.bound(to: initialRoute, origin: server)
+let rotated = try enrolled.bound(to: rotatedRoute, origin: server)
+precondition(rotated.server == rotatedRoute && rotated.names == first.names && rotated.seed == first.seed)
+precondition((try? enrolled.bound(to: server, origin: server)) == nil)
+let other = "wss://other.invalid"
+precondition((try? enrolled.bound(to: other + "/d/" + id, origin: server)) == nil)
+precondition((try? enrolled.bound(to: other + "/d/" + id, origin: other)) == nil)
+let kept = try rotated.adding(verified: id, name: "", defaultName: "电脑 1234")
+precondition(kept.names == first.names)
+let named = try kept.adding(verified: id, name: "书房", defaultName: "电脑 1234")
+precondition(named.names[id] == "书房")
+let fresh = try draft.adding(verified: id, name: "", defaultName: "电脑 1234")
+precondition(fresh.names[id] == "电脑 1234")
 print("Pairing profile checks passed")
 
 func damage(_ bytes: Data) -> DamagedPairing {

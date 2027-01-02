@@ -61,6 +61,7 @@ use mock::{AppHandle, Manager, State, Input, clipboard, desktop, native, vault};
     main = head + main.replace("#[tauri::command]", "") + (HERE / "scenario.rs").read_text()
     if mobile:
         shutil.copy(HERE / "mobile.rs", src)
+        shutil.copy(HERE / "mobile_restart.rs", src)
         main = replace_once(
             main, "mod first_share;", "mod first_share;\nmod mobile;")
         main = replace_once(main, "fn main() -> Result<(), String> {",

@@ -97,9 +97,10 @@ IRIS_CAPTURE_API void iris_capture_timing(void* handle, IrisStageTiming* result)
 
 IRIS_CAPTURE_API void iris_capture_stop(void* handle);
 
-/* A positive status is a hint to re-enumerate, never permission to capture a
- * new default screen. Zero means healthy/starting. All errors return -1. */
-enum { IRIS_CAPTURE_LAYOUT_CHANGED = 1 };
+/* Zero means healthy/starting. All capture errors return -1. A layout
+ * change never authorizes a new default screen. A stalled Wayland paste
+ * gates input until the host confirms release, leaving video available. */
+enum { IRIS_CAPTURE_LAYOUT_CHANGED = 1, IRIS_CAPTURE_INPUT_BLOCKED = 2 };
 IRIS_CAPTURE_API int iris_capture_status(void* handle);
 
 #if defined(__linux__) && !defined(__ANDROID__)

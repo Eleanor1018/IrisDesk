@@ -21,12 +21,20 @@ IrisDirectory *iris_mobile_directory(const uint8_t *seed, const char *server,
 /* >=16384 bytes. JSON {connected:bool,online:[id,...]} */
 int iris_mobile_snapshot(const IrisDirectory *, char *out, size_t capacity);
 void iris_mobile_sign_out(IrisDirectory *);
+/* IRIS1- requires this authenticated entry point and a stable device seed.
+ * Pass a public WSS origin or this identity's own saved /d/ route. */
 IrisMobile *iris_mobile_pair(const uint8_t *seed, const char *server,
                              const char *invite, int hardware, int relay);
+/* IRIS1- streaming only. Returns the viewer's private directory endpoint.
+ * Store in Keychain with the same seed, never log or display. Use 256 bytes.
+ * Returns UTF-8 length excluding NUL, or -1 while unavailable. */
+int iris_mobile_desk_endpoint(const IrisMobile *, char *out, size_t capacity);
 IrisMobile *iris_mobile_dial(const IrisDirectory *, const char *peer,
                              int hardware, int relay);
 /* Poll into >=2048 bytes. JSON object {phase,checkCode,message,control,route,peerId,rtt,epoch}.
- * phase is connecting, waiting (show 6-digit checkCode), granted, streaming, ended, error.
+ * phase is connecting, waiting, granted, streaming, ended, error.
+ * While waiting, show the six-digit checkCode if present. An empty code
+ * means the host is preparing capture and has not issued a media grant.
  * Returns byte count excluding NUL, or -1. */
 int iris_mobile_status(const IrisMobile *, char *json, size_t capacity);
 /* Poll from render thread at display cadence. Newest frame only, contiguous NV12
@@ -50,6 +58,10 @@ int iris_mobile_surface_at(const IrisMobile *, uint32_t epoch, int redraw,
                            IrisMobileFrame, void *);
 int iris_mobile_presented_at(const IrisMobile *, uint32_t epoch);
 int iris_mobile_input_at(const IrisMobile *, uint32_t epoch, const char *action_json);
+/* Queue one complete, length-delimited UTF-8 commit, including tabs and newlines.
+ * -1 unauthorized, -2 stale epoch, -3 busy, -4 too long, -5 unsupported text.
+ * No part is queued on error. Release, revocation and reconnect cancel pending text. */
+int iris_mobile_text_at(const IrisMobile *, uint32_t epoch, const uint8_t *text, size_t size);
 /* Stop may race polling. Close once off main thread after all users have stopped. */
 void iris_mobile_stop(const IrisMobile *);
 void iris_mobile_close(IrisMobile *);

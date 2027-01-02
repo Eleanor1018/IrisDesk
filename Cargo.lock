@@ -2380,7 +2380,6 @@ dependencies = [
 name = "iris-mobile"
 version = "0.1.0"
 dependencies = [
- "crossbeam-channel",
  "iris-directory",
  "iris-link",
  "iris-protocol",
@@ -2388,6 +2387,7 @@ dependencies = [
  "libc",
  "rand 0.9.5",
  "serde_json",
+ "unicode-segmentation",
  "zeroize",
 ]
 

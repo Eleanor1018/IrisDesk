@@ -18,6 +18,10 @@
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>IrisDeskServiceAuthority</key>
+    <string>$(IRIS_DESK_AUTHORITY)</string>
+    <key>UIApplicationSupportsIndirectInputEvents</key>
+    <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>通过一次性邀请连接同一局域网内的电脑，查看或操作已授权的桌面。</string>
     <key>UIApplicationSceneManifest</key>

@@ -245,6 +245,11 @@ func main() {
 			PermissionHandler:     permission,
 		}}
 	}
+	lifetime := 2 * time.Minute
+	if os.Getenv("IRIS_SLOW_APPROVAL") == "1" {
+		// A deliberate 183s approval cannot use the normal 120s relay.
+		lifetime = 5 * time.Minute
+	}
 	server, err := turn.NewServer(turn.ServerConfig{
 		PacketConnConfigs: packets,
 		Realm:             realm,
@@ -260,9 +265,9 @@ func main() {
 			RelayAddressGenerator: generator{pool: p},
 			PermissionHandler:     permission,
 		}},
-		AllocationLifetime: 2 * time.Minute,
-		PermissionTimeout:  2 * time.Minute,
-		ChannelBindTimeout: 2 * time.Minute,
+		AllocationLifetime: lifetime,
+		PermissionTimeout:  lifetime,
+		ChannelBindTimeout: lifetime,
 	})
 	if err != nil {
 		panic(err)
@@ -270,10 +275,10 @@ func main() {
 	fmt.Printf("PORT %d\n", listener.Addr().(*net.TCPAddr).Port)
 	select {
 	case <-stop:
-	case <-time.After(3 * time.Minute):
+	case <-time.After(lifetime + time.Minute):
 	}
 	// Never credit Server.Close with client cleanup. Let in-flight deallocations
-	// drain briefly, well below the two-minute allocation lifetime.
+	// drain briefly, well below the allocation lifetime.
 	until := time.Now().Add(1500 * time.Millisecond)
 	checkRelease := os.Getenv("IRIS_CHECK_RELEASE") == "1"
 	for {

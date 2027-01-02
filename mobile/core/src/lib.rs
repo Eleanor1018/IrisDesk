@@ -1,10 +1,13 @@
 //! Native mobile controller. One worker owns the transport. The platform
 //! pulls the latest NV12 frame and acknowledges presentation separately.
 #![deny(unsafe_op_in_unsafe_fn)]
+mod desk;
+pub use desk::iris_mobile_desk_endpoint;
 mod directory;
 pub use directory::*;
+mod input;
+pub use input::iris_mobile_text_at;
 mod session;
-use crossbeam_channel::{bounded, Sender};
 use iris_link::{
     model::{Options, Phase, Quality, Role, Shared},
     native::Frame,
@@ -18,7 +21,7 @@ use std::{
     ffi::{c_char, c_void, CStr},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::JoinHandle,
 };
@@ -26,9 +29,11 @@ use std::{
 #[derive(Default)]
 struct State {
     status: Shared,
+    input: Mutex<input::Queue>,
     display: Mutex<Display>,
     remote_end: Mutex<Option<EndReason>>,
     stop: AtomicBool,
+    desk_endpoint: OnceLock<Zeroizing<String>>,
 }
 
 // Frame handoff and its presentation token change atomically on reconnect.
@@ -69,6 +74,7 @@ impl State {
                 "正在重新连接"
             },
         );
+        self.input.lock().unwrap().clear();
         status.peer_id.clear();
         status.route.clear();
         status.rtt = 0;
@@ -81,8 +87,25 @@ impl State {
 
 pub struct IrisMobile {
     state: Arc<State>,
-    input: Sender<(u32, Action)>,
     worker: JoinHandle<()>,
+}
+
+// A desktop can report a generic failure before sending its grant. The
+// protocol does not expose whether capture, permissions or input failed.
+fn remote_failure(pairing: bool, phase: Phase) -> &'static str {
+    if pairing && matches!(phase, Phase::Waiting | Phase::Approval) {
+        "电脑未能开始共享。请在电脑上检查录屏和控制权限，再用新的验证码连接。"
+    } else {
+        "对方的会话发生错误"
+    }
+}
+
+fn end_message(reason: EndReason, pairing: bool, phase: Phase) -> &'static str {
+    match reason {
+        EndReason::Declined => "对方拒绝了连接请求",
+        EndReason::Stopped => "对方已结束会话",
+        EndReason::Failed => remote_failure(pairing, phase),
+    }
 }
 
 fn open(
@@ -97,22 +120,24 @@ fn open(
         options.validate()?;
         None
     };
+    let desk = desk::Dial::take(&mut options)?;
+    let pairing = desk.is_some();
     state.begin(1);
     let client = state.clone();
-    let (input, rx) = bounded(256);
     let worker = std::thread::Builder::new()
         .name("iris-mobile".into())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                session::run(&client, options, rx, seed, call)
+                session::run(&client, options, seed, call, desk)
             }))
             .unwrap_or_else(|_| Err("会话异常结束".into()));
             let mut s = client.status.lock().unwrap_or_else(|e| e.into_inner());
             let reason = *client.remote_end.lock().unwrap_or_else(|e| e.into_inner());
             match reason {
-                Some(EndReason::Declined) => s.set(Phase::Error, "对方拒绝了连接请求"),
-                Some(EndReason::Stopped) => s.set(Phase::Error, "对方已结束会话"),
-                Some(EndReason::Failed) => s.set(Phase::Error, "对方的会话发生错误"),
+                Some(reason) => {
+                    let message = end_message(reason, pairing, s.phase);
+                    s.set(Phase::Error, message);
+                }
                 None => match result {
                     Err(e) if !client.stop.load(Ordering::Acquire) => s.set(Phase::Error, &e),
                     _ => s.set(Phase::Idle, ""),
@@ -124,11 +149,7 @@ fn open(
             d.redraw = None;
         })
         .map_err(|_| "无法启动会话")?;
-    Ok(IrisMobile {
-        state,
-        input,
-        worker,
-    })
+    Ok(IrisMobile { state, worker })
 }
 
 unsafe fn string(p: *const c_char, max: usize) -> Option<String> {
@@ -217,7 +238,18 @@ pub unsafe extern "C" fn iris_mobile_status(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .epoch;
-    let text = json!({"epoch":epoch,"phase":phase,"message":s.message,"control":s.control_granted,
+    // A directory End sets stop before the worker has finished closing
+    // the transport. A concurrent input failure must see the remote reason.
+    let mut message = s.message.as_str();
+    let mut phase = phase;
+    if s.phase == Phase::Streaming && h.state.stop.load(Ordering::Acquire) {
+        if let Some(reason) = *h.state.remote_end.lock().unwrap_or_else(|e| e.into_inner()) {
+            phase = "error";
+            message = end_message(reason, false, s.phase);
+        }
+    }
+    let text = json!({"epoch":epoch,"phase":phase,"message":message,
+        "control":s.control_granted && phase == "streaming",
         "checkCode":s.check_code,"route":s.route,"peerId":s.peer_id,"rtt":s.rtt})
     .to_string();
     unsafe { write_out(out, capacity, &text) }
@@ -342,34 +374,23 @@ pub unsafe extern "C" fn iris_mobile_input_at(
     action: *const c_char,
 ) -> i32 {
     let Some(h) = handle else { return -1 };
-    let Ok(status) = h.state.status.lock() else {
-        return -1;
-    };
-    if !h.state.display.lock().is_ok_and(|d| d.epoch == epoch) {
-        return -2;
-    }
-    if h.state.stop.load(Ordering::Acquire)
-        || status.phase != Phase::Streaming
-        || !status.control_granted
-    {
-        return -1;
-    }
-    drop(status);
     let Some(a) = unsafe { string(action, 2048) }
         .and_then(|s| serde_json::from_str(&s).ok())
         .filter(allowed)
     else {
         return -1;
     };
-    let motion = matches!(a, Action::Move(..));
-    if h.input.try_send((epoch, a)).is_err() {
-        // Never lose a key-up and keep injecting with an unknown modifier state.
-        if !motion {
-            h.state.stop.store(true, Ordering::Release);
+    h.enqueue(epoch, |queue| {
+        let motion = matches!(a, Action::Move(..));
+        if !queue.push(a) {
+            // Never lose a key-up and keep injecting with an unknown modifier state.
+            if !motion {
+                h.state.stop.store(true, Ordering::Release);
+            }
+            return Err(-1);
         }
-        return -1;
-    }
-    0
+        Ok(())
+    })
 }
 
 #[no_mangle]
@@ -393,6 +414,15 @@ pub unsafe extern "C" fn iris_mobile_close(handle: *mut IrisMobile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_initial_desktop_pairing_suggests_checking_host_permissions() {
+        for phase in [Phase::Waiting, Phase::Approval] {
+            assert!(remote_failure(true, phase).contains("新的验证码"));
+            assert!(!remote_failure(false, phase).contains("验证码"));
+        }
+        assert!(!remote_failure(true, Phase::Streaming).contains("验证码"));
+    }
+
     #[test]
     fn reject_oversize_text_and_invalid_button() {
         assert!(allowed(&Action::Text("字".repeat(85))));
@@ -427,12 +457,37 @@ mod epochs {
     }
 
     #[test]
+    fn a_directory_end_wins_over_input_while_transport_is_closing() {
+        let h = IrisMobile {
+            state: Arc::new(State::default()),
+            worker: std::thread::spawn(|| {}),
+        };
+        h.state.begin(1);
+        {
+            let mut s = h.state.status.lock().unwrap();
+            s.set(Phase::Streaming, "已连接");
+            s.control_granted = true;
+        }
+        *h.state.remote_end.lock().unwrap() = Some(EndReason::Stopped);
+        h.state.stop.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { iris_mobile_input_at(Some(&h), 1, c"\"Release\"".as_ptr()) },
+            -1
+        );
+        let mut bytes = [0u8; 2048];
+        let n = unsafe { iris_mobile_status(Some(&h), bytes.as_mut_ptr().cast(), bytes.len()) };
+        let value: serde_json::Value = serde_json::from_slice(&bytes[..n as usize]).unwrap();
+        assert_eq!(value["phase"], "error");
+        assert_eq!(value["control"], false);
+        assert_eq!(value["message"], "对方已结束会话");
+        h.worker.join().unwrap();
+    }
+
+    #[test]
     fn stale_ack_and_actions_cannot_escape_a_replaced_transport() {
         let state = Arc::new(State::default());
-        let (input, rx) = bounded(4);
         let handle = IrisMobile {
             state,
-            input,
             worker: std::thread::spawn(|| {}),
         };
         let h = Some(&handle);
@@ -467,8 +522,7 @@ mod epochs {
         }
         assert_eq!(unsafe { iris_mobile_input_at(h, 1, command) }, -2);
         assert_eq!(unsafe { iris_mobile_input_at(h, 2, command) }, 0);
-        assert_eq!(rx.try_recv(), Ok((2, Action::Release)));
-        assert!(rx.is_empty());
+        assert_eq!(handle.state.input.lock().unwrap().take(), [Action::Release]);
         handle.worker.join().unwrap();
     }
 }

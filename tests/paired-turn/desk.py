@@ -38,14 +38,18 @@ def identities():
         return source.read(64)
 
 
-def report(log, handover):
+def report(log, mode):
     # Don't forward native logging, errors, identifiers, credentials or invitations.
-    stages = (b"registered", b"wrong-code", b"approved-control", b"replay-denied",
-              b"reverse-view")
-    if handover:
-        stages += (b"restored", b"paired-redial", b"paired-recovered", b"revoked")
+    stages = (b"registered", b"wrong-code")
+    if mode == "mobile":
+        stages += (b"mobile-view", b"replay-denied", b"mobile-online", b"mobile-restarted",
+                   b"mobile-control", b"mobile-revoked")
     else:
-        stages += (b"paired-redial",)
+        stages += (b"approved-control", b"replay-denied", b"reverse-view")
+        if mode == "handover":
+            stages += (b"restored", b"paired-redial", b"paired-recovered", b"revoked")
+        else:
+            stages += (b"paired-redial",)
     stages += (b"complete",)
     passed = 0
     for line in log.splitlines():
@@ -57,23 +61,25 @@ def report(log, handover):
     return passed == len(stages)
 
 
-def exercise(binary, repo, temp, origin, seeds, mode, ca=None):
+def exercise(binary, repo, temp, origin, seeds, mode, ca=None, slow_approval=False):
     variable = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
     env = {variable: str(repo / "native/out"), "IRISDESK_DESK_ORIGIN": origin,
            "HOME": str(temp), "TMPDIR": str(temp), "RUST_BACKTRACE": "0", "PATH": os.defpath}
     if ca is not None:
         env["SSL_CERT_FILE"] = str(ca)
+        if slow_approval:
+            env["IRIS_SLOW_APPROVAL"] = "1"
     try:
         child = subprocess.run(
             [binary, "desk-" + mode], cwd=temp, input=seeds, env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240)
     except subprocess.TimeoutExpired as exc:
-        report(exc.stdout or b"", mode == "handover")
+        report(exc.stdout or b"", mode)
         return False
-    return report(child.stdout, mode == "handover") and not child.returncode
+    return report(child.stdout, mode) and not child.returncode
 
 
-async def loopback(repo, temp, target, handover):
+async def loopback(repo, temp, target, handover, mobile=False, slow_approval=False):
     import io
     import sqlite3
     import ssl
@@ -105,9 +111,9 @@ async def loopback(repo, temp, target, handover):
 
         async with await asyncio.start_unix_server(route("signal"), signal), \
                    await asyncio.start_unix_server(route("presence"), presence):
-            mode = "handover" if handover else "relay"
+            mode = "mobile" if mobile else ("handover" if handover else "relay")
             task = asyncio.create_task(asyncio.to_thread(
-                exercise, binary, repo, temp, origin, os.urandom(64), mode, ca))
+                exercise, binary, repo, temp, origin, os.urandom(64), mode, ca, slow_approval))
             if handover:
                 marker = temp / "cut-turn"
                 while not task.done() and not marker.exists():
@@ -133,10 +139,12 @@ async def loopback(repo, temp, target, handover):
 
                 listener = await stack.enter_async_context(await asyncio.start_server(front, verify.IP, 0))
             origin = f"wss://{verify.IP}:{verify.local_port(listener)}"
-            await asyncio.to_thread(build, repo, temp, target, None, True, local_desk_origin=origin)
+            await asyncio.to_thread(build, repo, temp, target, None, True,
+                                    local_desk_origin=origin, mobile=mobile)
             # The fixture normally prints the listener address at startup.
             with redirect_stdout(io.StringIO()):
-                ice = stack.enter_context(fixture.relay(argparse.Namespace(turn=True, check=False)))
+                options = argparse.Namespace(turn=True, check=False, slow_approval=slow_approval)
+                ice = stack.enter_context(fixture.relay(options))
             await verify.run(repo, temp, target, fixture, ice, network, ca=ca, client=client)
             counts = db.execute("SELECT COUNT(*), SUM(paired=1 AND banned=0) FROM devices").fetchone()
             if counts != (2, 2):
@@ -150,12 +158,20 @@ def main():
     action.add_argument("--loopback", action="store_true", help="local TLS gateway, TURN and fresh keys")
     action.add_argument("--build-only", action="store_true", help="offline build, no registration")
     action.add_argument("--live", action="store_true", help="register two test clients and run three sessions")
+    parser.add_argument("--slow-approval", action="store_true",
+                        help="wait 105s for approval and 78s for screen permission on macOS loopback")
+    parser.add_argument("--mobile", action="store_true",
+                        help="call the simulated desktop via the mobile C ABI (loopback only)")
     parser.add_argument("--mode", choices=("auto", "relay"), help="live route policy (default auto)")
     parser.add_argument("--handover", choices=("drop", "stall"),
                         help="interrupt all loopback routes during paired redial")
     parser.add_argument("--target-dir", type=Path)
     parser.add_argument("--no-build", action="store_true", help="use a matching prebuilt live fixture")
     args = parser.parse_args()
+    if args.slow_approval and (not args.mobile or sys.platform != "darwin"):
+        parser.error("--slow-approval requires --loopback --mobile on macOS")
+    if args.mobile and (not args.loopback or args.handover):
+        parser.error("--mobile requires --loopback without --handover")
     if args.loopback and args.mode:
         parser.error("--loopback always uses the isolated TURN relay")
     if args.handover and not args.loopback:
@@ -177,7 +193,7 @@ def main():
         temp = Path(work)
         target = (args.target_dir or temp / "target").resolve()
         if args.loopback:
-            asyncio.run(loopback(repo, temp, target, args.handover))
+            asyncio.run(loopback(repo, temp, target, args.handover, args.mobile, args.slow_approval))
             return
         if not args.no_build:
             build(repo, temp, target, None, args.mode == "relay", live=True)

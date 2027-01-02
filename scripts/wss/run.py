@@ -113,6 +113,9 @@ def relay(args):
     delay = getattr(args, "delay_allocate_ms", None)
     udp = single_pair or not args.turn
     env = {"COTURN_AUTH_SECRET": secret}
+    slow = getattr(args, "slow_approval", False)
+    if slow:
+        env["IRIS_SLOW_APPROVAL"] = "1"
     if check_release:
         env["IRIS_CHECK_RELEASE"] = "1"
     if delay:
@@ -138,7 +141,7 @@ def relay(args):
         else:
             print(f"Isolated TURN/TCP ready at {endpoint}", flush=True)
         yield {"CROSSDESK_ICE_SERVERS": json.dumps([{"urls": endpoints}]),
-               "COTURN_AUTH_SECRET": secret, "COTURN_CREDENTIAL_TTL_SECONDS": "120"}
+               "COTURN_AUTH_SECRET": secret, "COTURN_CREDENTIAL_TTL_SECONDS": "300" if slow else "120"}
     finally:
         terminate(proc)
         summary = proc.stdout.read().strip()

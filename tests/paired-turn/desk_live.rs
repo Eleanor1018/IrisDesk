@@ -6,7 +6,7 @@ use mock::{HELD_FRAMES, HOLD_PRESENTATION};
 use model::{Presence, Role};
 use std::{io::Read, path::Path};
 
-fn device(dir: &Path, seed: [u8; 32], mode: desk::Mode) -> AppHandle {
+pub(super) fn device(dir: &Path, seed: [u8; 32], mode: desk::Mode) -> AppHandle {
     let app = AppHandle::open_seeded(&dir.join("devices.sqlite"), seed);
     let controller = app.state::<Controller>();
     *controller.profile.lock().unwrap() = service::Profile::open(dir);
@@ -24,7 +24,7 @@ fn device(dir: &Path, seed: [u8; 32], mode: desk::Mode) -> AppHandle {
     app
 }
 
-fn close_device(app: &AppHandle) {
+pub(super) fn close_device(app: &AppHandle) {
     desk::configure_desk(app.clone(), desk::Mode::Lan);
     let controller = app.state::<Controller>();
     controller.shutdown(true);
@@ -47,7 +47,7 @@ fn reopen(app: AppHandle, dir: &Path, seed: [u8; 32]) -> AppHandle {
     app
 }
 
-fn published(s: &Status) -> bool {
+pub(super) fn published(s: &Status) -> bool {
     assert!(s.desk_error.is_empty() && s.service_error.is_empty());
     s.desk_connected
         && s.desk_number.len() == 9
@@ -148,10 +148,7 @@ fn recover(host: &AppHandle, viewer: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run(relay: bool, handover: bool) -> Result<(), String> {
-    let origin = desk::origin().ok_or("missing build origin")?;
-    assert!(!handover || relay && origin.starts_with("wss://127.0.0.1:"));
-    assert!(std::env::var("IRISDESK_DESK_ORIGIN").as_deref() == Ok(origin));
+pub(super) fn identities() -> Result<[[u8; 32]; 2], String> {
     let mut seeds = [[0u8; 32]; 2];
     for seed in &mut seeds {
         std::io::stdin()
@@ -159,6 +156,14 @@ pub fn run(relay: bool, handover: bool) -> Result<(), String> {
             .map_err(|_| "missing test identity")?;
     }
     assert!(seeds[0] != seeds[1]);
+    Ok(seeds)
+}
+
+pub fn run(relay: bool, handover: bool) -> Result<(), String> {
+    let origin = desk::origin().ok_or("missing build origin")?;
+    assert!(!handover || relay && origin.starts_with("wss://127.0.0.1:"));
+    assert!(std::env::var("IRISDESK_DESK_ORIGIN").as_deref() == Ok(origin));
+    let seeds = identities()?;
     let root = tempfile::tempdir().unwrap();
     let host = device(&root.path().join("host"), seeds[0], desk::Mode::Share);
     let viewer = device(&root.path().join("viewer"), seeds[1], desk::Mode::Viewer);

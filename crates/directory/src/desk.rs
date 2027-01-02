@@ -64,6 +64,44 @@ pub struct Reply {
     pub invite: String,
 }
 
+/// Pairs a dial with the exact authenticated WebSocket that introduced it.
+/// A later login (even with the same token) cannot confirm that invitation.
+pub struct TrackedDial {
+    request: String,
+    started: Instant,
+    pub reply: std_mpsc::Receiver<Result<Reply, String>>,
+    socket: mpsc::WeakSender<Command>,
+}
+
+impl TrackedDial {
+    /// A reconnect never restores the original dial's validity.
+    pub fn connected(&self) -> bool {
+        self.socket
+            .upgrade()
+            .is_some_and(|queue| !queue.is_closed())
+    }
+
+    /// Call only after presenting the first authenticated frame. Upgraded
+    /// gateways confirm both endpoints on this exact dial. Older gateways
+    /// can only prove transport liveness during their pairing window.
+    pub fn confirm(&self, peer: &str) -> Option<std_mpsc::Receiver<()>> {
+        if !valid_peer_id(peer) {
+            return None;
+        }
+        let (receipt, received) = std_mpsc::channel();
+        self.socket
+            .upgrade()?
+            .try_send(Command::Confirm {
+                request: self.request.clone(),
+                started: self.started,
+                peer: peer.to_owned(),
+                receipt,
+            })
+            .ok()?;
+        Some(received)
+    }
+}
+
 /// Dropping this handle without an offer sends a refusal to the waiting viewer.
 pub struct Incoming {
     pub peer: String,
@@ -88,7 +126,7 @@ struct Code {
 #[derive(Default)]
 struct State {
     number: String,
-    calls: Option<mpsc::Sender<Call>>,
+    calls: Option<mpsc::Sender<Command>>,
     failed: bool,
     enabled: bool,
     code: Option<Code>,
@@ -282,6 +320,12 @@ impl Desk {
         number: &str,
         pin: &str,
     ) -> Result<std_mpsc::Receiver<Result<Reply, String>>, String> {
+        Ok(self.dial_tracked(number, pin)?.reply)
+    }
+
+    /// Like dial, with a connection-bound confirmation for viewers that
+    /// want to save their private route after presentation.
+    pub fn dial_tracked(&self, number: &str, pin: &str) -> Result<TrackedDial, String> {
         let pin = pin.to_ascii_uppercase();
         if !valid_number(number) || !valid_pin(&pin) {
             return Err("请输入 9 位设备号和 10 位协助码".into());
@@ -292,18 +336,38 @@ impl Desk {
             return Err("不能连接本机".into());
         }
         let (reply, receive) = std_mpsc::channel();
+        let request = hex::encode(rand::random::<[u8; 16]>());
+        let started = Instant::now();
         calls
-            .try_send(Call {
-                stage: Stage::Resolve {
-                    number: number.into(),
-                    pin,
+            .try_send(Command::Dial(
+                request.clone(),
+                Call {
+                    stage: Stage::Resolve {
+                        number: number.into(),
+                        pin,
+                    },
+                    until: Instant::now() + RESOLVE,
+                    reply: Some(reply),
                 },
-                until: Instant::now() + RESOLVE,
-                reply: Some(reply),
-            })
+            ))
             .map_err(|_| OFFLINE)?;
-        Ok(receive)
+        Ok(TrackedDial {
+            request,
+            started,
+            reply: receive,
+            socket: calls.downgrade(),
+        })
     }
+}
+
+enum Command {
+    Dial(String, Call),
+    Confirm {
+        request: String,
+        started: Instant,
+        peer: String,
+        receipt: std_mpsc::Sender<()>,
+    },
 }
 
 enum Stage {
@@ -333,6 +397,11 @@ enum Event {
     Ready {
         number: String,
         token: String,
+        #[serde(default)]
+        pair_receipt: bool,
+    },
+    PairConfirmed {
+        request: String,
     },
     Published {
         digest: String,
@@ -390,7 +459,7 @@ struct Worker {
 }
 
 impl Worker {
-    async fn login(&self, base: &str) -> Option<(Socket, String)> {
+    async fn login(&self, base: &str) -> Option<(Socket, String, bool)> {
         let (mut socket, nonce) = socket::connect(&format!("{base}/desk-v1")).await?;
         let signature = self.key.desk_signature(&nonce)?;
         write(
@@ -398,7 +467,12 @@ impl Worker {
             json!({"type":"login","key":self.key.id(),"signature":signature}),
         )
         .await?;
-        let Event::Ready { number, token } = read(&mut socket).await? else {
+        let Event::Ready {
+            number,
+            token,
+            pair_receipt,
+        } = read(&mut socket).await?
+        else {
             return None;
         };
         if !valid_number(&number)
@@ -407,13 +481,15 @@ impl Worker {
         {
             return None;
         }
-        Some((socket, number))
+        Some((socket, number, pair_receipt))
     }
 
     async fn drive(&mut self, base: &str) {
         let mut failures = 0;
         loop {
-            if let Ok(Some((socket, number))) = timeout(RESOLVE, self.login(base)).await {
+            if let Ok(Some((socket, number, pair_receipt))) =
+                timeout(RESOLVE, self.login(base)).await
+            {
                 failures = 0;
                 let (calls, queue) = mpsc::channel(CAPACITY);
                 {
@@ -422,15 +498,21 @@ impl Worker {
                     state.calls = Some(calls);
                     state.failed = false;
                 }
-                self.pump(socket, queue).await;
+                self.pump(socket, queue, pair_receipt).await;
             }
             self.shared.backoff(failures).await;
             failures = (failures + 1).min(3);
         }
     }
 
-    async fn pump(&self, mut socket: Socket, mut queue: mpsc::Receiver<Call>) -> Option<()> {
+    async fn pump(
+        &self,
+        mut socket: Socket,
+        mut queue: mpsc::Receiver<Command>,
+        pair_receipt: bool,
+    ) -> Option<()> {
         let mut calls = HashMap::<String, Call>::new();
+        let mut confirmation: Option<(String, std_mpsc::Sender<()>)> = None;
         let mut answers = FuturesUnordered::new();
         let mut published = false;
         let mut publishing = None;
@@ -465,11 +547,30 @@ impl Worker {
                         ping = now;
                     }
                 }
-                call = queue.recv() => {
-                    let call = call?;
+                command = queue.recv() => {
+                    let (request, call) = match command? {
+                        Command::Dial(request, call) => (request, call),
+                        Command::Confirm { request, started, peer, receipt } => {
+                            if confirmation.is_some() { continue }
+                            let expected = if pair_receipt {
+                                write(&mut socket, json!({"type":"paired","peer":peer,"request":request})).await?;
+                                request
+                            } else {
+                                // A legacy gateway silently ignores confirmations
+                                // after 180s. Never save a route past that limit.
+                                if started.elapsed() >= Duration::from_secs(180) { continue }
+                                write(&mut socket, json!({"type":"paired","peer":peer})).await?;
+                                let nonce = hex::encode(rand::random::<[u8; 16]>());
+                                timeout(Duration::from_secs(3), socket.send(Message::Ping(nonce.as_bytes().to_vec().into())))
+                                    .await.ok()?.ok()?;
+                                nonce
+                            };
+                            confirmation = Some((expected, receipt));
+                            continue;
+                        }
+                    };
                     if calls.len() >= CAPACITY || call.until <= Instant::now() { continue }
                     let Stage::Resolve { number, pin } = &call.stage else { continue };
-                    let request = hex::encode(rand::random::<[u8;16]>());
                     write(&mut socket, json!({
                         "type":"resolve","number":number,"request":request,"digest":digest(number,pin)
                     })).await?;
@@ -477,12 +578,25 @@ impl Worker {
                 }
                 frame = socket.next() => {
                     let event = match frame?.ok()? {
-                        Message::Pong(_) => { pong = Instant::now(); continue }
+                        Message::Pong(payload) => {
+                            pong = Instant::now();
+                            if !pair_receipt {
+                                if let Some((_, tx)) = confirmation.take_if(|(id, _)| payload.as_ref() == id.as_bytes()) {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            continue;
+                        }
                         Message::Ping(_) => continue,
                         Message::Text(t) => serde_json::from_str::<Event>(&t).ok()?,
                         _ => return None,
                     };
                     match event {
+                        Event::PairConfirmed { request } if pair_receipt => {
+                            if let Some((_, tx)) = confirmation.take_if(|(id, _)| *id == request) {
+                                let _ = tx.send(());
+                            }
+                        }
                         Event::Published { digest } => {
                             if publishing.take()?.0 != digest { return None }
                             published = !digest.is_empty();
@@ -730,6 +844,15 @@ mod tests {
     }
 
     async fn login(listener: &TcpListener, id: u8, number: &str) -> Mock {
+        login_with_receipt(listener, id, number, false).await
+    }
+
+    async fn login_with_receipt(
+        listener: &TcpListener,
+        id: u8,
+        number: &str,
+        receipts: bool,
+    ) -> Mock {
         let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
         let mut socket = accept_async(stream).await.unwrap();
         let nonce = "fa".repeat(32);
@@ -738,11 +861,11 @@ mod tests {
         assert!(
             auth == json!({"type":"login","key":key(id).id(),"signature":key(id).desk_signature(&nonce)})
         );
-        send(
-            &mut socket,
-            json!({"type":"ready","number":number,"token":"bc".repeat(32)}),
-        )
-        .await;
+        let mut ready = json!({"type":"ready","number":number,"token":"bc".repeat(32)});
+        if receipts {
+            ready["pair_receipt"] = json!(true);
+        }
+        send(&mut socket, ready).await;
         socket
     }
 
@@ -855,6 +978,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_matching_durable_receipt_can_publish_the_route_when_negotiated() {
+        let (listener, base) = listen().await;
+        let viewer = Desk::start(base, key(2), |_| true, drop).unwrap();
+        let mut v = login_with_receipt(&listener, 2, VIEWER, true).await;
+        wait_for(|| viewer.snapshot().connected).await;
+        let tracked = viewer.dial_tracked(HOST, PIN).unwrap();
+        let request = read_json(&mut v).await["request"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let peer = key(1).id();
+        let receipt = tracked.confirm(&peer).unwrap();
+        assert_eq!(
+            read_json(&mut v).await,
+            json!({"type":"paired","peer":peer,"request":request})
+        );
+        v.send(Message::Pong(request.as_bytes().to_vec().into()))
+            .await
+            .unwrap();
+        send(&mut v, json!({"type":"pair_confirmed","request":"other"})).await;
+        let _barrier = viewer.dial(HOST, PIN).unwrap();
+        assert_eq!(read_json(&mut v).await["type"], "resolve");
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(std_mpsc::TryRecvError::Empty)
+        ));
+        send(&mut v, json!({"type":"pair_confirmed","request":request})).await;
+        receipt.recv_timeout(WAIT).unwrap();
+    }
+
+    #[tokio::test]
+    async fn tracked_pairing_never_survives_a_broken_or_replaced_socket() {
+        let (listener, base) = listen().await;
+        let viewer = Desk::start(base, key(2), |_| true, drop).unwrap();
+        let mut v = login(&listener, 2, VIEWER).await;
+        wait_for(|| viewer.snapshot().connected).await;
+        let tracked = viewer.dial_tracked(HOST, PIN).unwrap();
+        assert!(tracked.connected());
+        assert_eq!(read_json(&mut v).await["type"], "resolve");
+        let peer = key(1).id();
+        assert!(tracked.confirm("not a peer").is_none());
+        let receipt = tracked.confirm(&peer).unwrap();
+        assert_eq!(
+            read_json(&mut v).await,
+            json!({"type":"paired","peer":peer})
+        );
+        // The write succeeded, but this heartbeat isn't the matching pong.
+        v.send(Message::Pong(Vec::new().into())).await.unwrap();
+        drop(v);
+        assert_eq!(
+            receipt.recv_timeout(WAIT),
+            Err(std_mpsc::RecvTimeoutError::Disconnected)
+        );
+        wait_for(|| !viewer.snapshot().connected).await;
+        assert!(!tracked.connected());
+        assert!(tracked.confirm(&peer).is_none());
+        // Reconnecting with the same key, number and token still cannot
+        // transfer a pending confirmation from the previous socket.
+        let _next = login(&listener, 2, VIEWER).await;
+        wait_for(|| viewer.snapshot().connected).await;
+        assert!(!tracked.connected());
+        assert!(tracked.confirm(&peer).is_none());
+    }
+
+    #[tokio::test]
     async fn two_clients_exchange_a_complete_encrypted_invitation() {
         let (listener, base) = listen().await;
         let (tx, rx) = std_mpsc::channel();
@@ -875,7 +1063,9 @@ mod tests {
         let mut v = login(&listener, 2, VIEWER).await;
         wait_for(|| viewer.snapshot().connected).await;
         assert!(viewer.dial(VIEWER, PIN).is_err());
-        let response = viewer.dial(HOST, &snap.pin.to_ascii_lowercase()).unwrap();
+        let tracked = viewer
+            .dial_tracked(HOST, &snap.pin.to_ascii_lowercase())
+            .unwrap();
         let resolve = read_json(&mut v).await;
         let request = &resolve["request"];
         assert_eq!(request.as_str().unwrap().len(), 32);
@@ -906,9 +1096,23 @@ mod tests {
         assert!(!offer.to_string().contains("WAN1-"));
         offer["peer"] = json!(key(1).id());
         send(&mut v, offer).await;
-        let reply = response.recv_timeout(WAIT).unwrap().unwrap();
+        let reply = tracked.reply.recv_timeout(WAIT).unwrap().unwrap();
         assert_eq!(reply.peer, key(1).id());
         assert!(reply.invite == invite());
+
+        let receipt = tracked.confirm(&reply.peer).unwrap();
+        assert_eq!(
+            read_json(&mut v).await,
+            json!({"type":"paired","peer":reply.peer})
+        );
+        assert!(matches!(
+            timeout(WAIT, v.next()).await.unwrap(),
+            Some(Ok(Message::Ping(_)))
+        ));
+        assert_eq!(receipt.try_recv(), Err(std_mpsc::TryRecvError::Empty));
+        // Flush tungstenite's automatic pong after checking the receipt.
+        v.flush().await.unwrap();
+        receipt.recv_timeout(WAIT).unwrap();
 
         let rejected = viewer.dial(HOST, &snap.pin).unwrap();
         let retry = read_json(&mut v).await;

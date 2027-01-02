@@ -53,9 +53,19 @@ private final class DisplayClock: NSObject {
 
 @MainActor
 final class SessionController: ObservableObject {
-    @Published private(set) var phase: SessionPhase = .idle
+    @Published private(set) var phase: SessionPhase = .idle {
+        didSet {
+            guard (oldValue == .idle) != (phase == .idle) else { return }
+            // Keep the screen awake only for an active foreground attempt.
+            // Manual lock/backgrounding still stops the session.
+            UIApplication.shared.isIdleTimerDisabled = phase != .idle
+        }
+    }
+    @Published private(set) var preparingScreen = false
     @Published private(set) var checkCode = ""
     @Published private(set) var errorMessage = ""
+    @Published private(set) var storageWarning = ""
+    @Published var trackpad = false
     @Published private(set) var canControl = false
     @Published private(set) var epoch: UInt32 = 1
 
@@ -63,13 +73,34 @@ final class SessionController: ObservableObject {
     @Published private(set) var directoryMessage = ""
     @Published private var damagedPairing: DamagedPairing?
     var canResetPairing: Bool { active && phase == .idle && damagedPairing != nil }
-    var hasServer: Bool { profile != nil }
+    private static let bundledOrigin: String? = {
+        guard let host = Bundle.main.object(forInfoDictionaryKey: "IrisDeskServiceAuthority") as? String,
+              !host.isEmpty, !host.contains("/"), let base = ComputerDirectory.endpoint("wss://" + host),
+              DeskOrigin.base(base) == base else { return nil }
+        return base
+    }()
+    var hasServer: Bool { profile != nil || Self.bundledOrigin != nil }
+
+    func hasServer(forDeviceID device: Bool) -> Bool {
+        if device { return profile.flatMap { DeskOrigin.base($0.server) } != nil || Self.bundledOrigin != nil }
+        return DeskOrigin.legacyServer(profile?.server, bundled: Self.bundledOrigin) != nil
+    }
+
+    func retainedServer(_ address: String) -> String {
+        // A custom path can contain private credentials. Keep only a bare
+        // validated authority in memory, never persist a draft to defaults.
+        let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpoint = ComputerDirectory.endpoint(raw),
+              DeskOrigin.base(endpoint) == endpoint else { return "" }
+        return endpoint
+    }
+    private var enrollment: UUID?
 
     private var active = false
     private var storageReady = false
     private var generation = 0
     private var profile: PairingProfile?
-    private var pairing: (profile: PairingProfile, name: String)?
+    private var pairing: (profile: PairingProfile, name: String, origin: String?, defaultName: String?)?
     private var directory: ComputerDirectory?
     private var presence: Task<Void, Never>?
     private var lastOnline: Set<String>?
@@ -79,7 +110,12 @@ final class SessionController: ObservableObject {
     private weak var surface: VideoSurface?
     private var link: CADisplayLink?
     private var nextPoll: CFTimeInterval = 0
-    private var acknowledged = false
+    @Published private var acknowledged = false
+    var confirmingPairing: Bool { acknowledged && pairing?.origin != nil }
+
+    func clearAttemptError() {
+        if phase == .idle && !errorMessage.isEmpty { errorMessage = "" }
+    }
 
     func foreground(_ value: Bool) {
         guard active != value else { return }
@@ -112,12 +148,13 @@ final class SessionController: ObservableObject {
             switch result {
             case .success(let next):
                 self.storageReady = true
+                self.storageWarning = ""
                 self.install(next)
             case .failure(let error):
                 // A failed read must never be treated as an empty keychain.
                 if case .save = operation { self.storageReady = true }
                 self.damagedPairing = error as? DamagedPairing
-                self.errorMessage = error.localizedDescription
+                self.storageWarning = error.localizedDescription
             }
         }
     }
@@ -179,6 +216,15 @@ final class SessionController: ObservableObject {
         let code = invite.trimmingCharacters(in: .whitespacesAndNewlines)
         let address = server.trimmingCharacters(in: .whitespacesAndNewlines)
         let alias = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if code.hasPrefix("IRIS1-") {
+            guard case .device(let number, let pin) = DeskEntry.parse(code),
+                  DeskEntry.code(id: number, pin: pin) == code else {
+                errorMessage = "请检查设备 ID 和验证码。"
+                return
+            }
+            startDesk(code: code, number: number, server: address, alias: alias)
+            return
+        }
         let wan = code.hasPrefix("WAN1-")
         guard !code.isEmpty, !code.utf8.contains(0) else {
             errorMessage = "请检查共享码。"
@@ -186,9 +232,9 @@ final class SessionController: ObservableObject {
         }
         var url = ""
         if wan {
-            let requested = address.isEmpty ? profile?.server ?? "" : address
-            guard let endpoint = ComputerDirectory.endpoint(requested) else {
-                errorMessage = "请先在设置中填写有效的服务器地址。"
+            let requested = address.isEmpty ? profile?.server : ComputerDirectory.endpoint(address)
+            guard let endpoint = DeskOrigin.legacyServer(requested, bundled: Self.bundledOrigin) else {
+                errorMessage = "请在设置中填写共享码对应的信令服务器地址。"
                 return
             }
             url = endpoint
@@ -202,7 +248,7 @@ final class SessionController: ObservableObject {
                 opened = identity.seed.withUnsafeBytes {
                     iris_mobile_pair($0.bindMemory(to: UInt8.self).baseAddress, url, code, 1, 0)
                 }
-                if opened != nil { pairing = (identity, alias) }
+                if opened != nil { pairing = (identity, alias, nil, nil) }
             } catch {
                 errorMessage = error.localizedDescription
                 return
@@ -215,6 +261,47 @@ final class SessionController: ObservableObject {
             return
         }
         begin(handle)
+    }
+
+    private func startDesk(code: String, number: String, server: String, alias: String) {
+        guard storageReady else {
+            if storageWarning.isEmpty { errorMessage = "配对信息暂不可用，请稍后再试。" }
+            return
+        }
+        let saved = profile.flatMap { DeskOrigin.base($0.server) }
+        let requested = server.isEmpty ? saved ?? Self.bundledOrigin ?? "" : server
+        guard !requested.dropFirst(6).dropLast(requested.hasSuffix("/") ? 1 : 0).contains("/"),
+              let origin = ComputerDirectory.endpoint(requested), DeskOrigin.base(origin) == origin else {
+            errorMessage = "请在设置中填写服务器的 WSS 基础地址。"
+            return
+        }
+        guard alias.isEmpty || PairingProfile.validName(alias) else {
+            errorMessage = "请检查电脑名称。"
+            return
+        }
+        let attempt = UUID()
+        enrollment = attempt
+        errorMessage = ""
+        phase = .connecting
+        PairingStore.prepareDesk(origin: origin, existing: profile) { [weak self] result in
+            guard let self, self.enrollment == attempt else { return }
+            self.enrollment = nil
+            guard self.active, UIApplication.shared.applicationState == .active else {
+                self.stop()
+                return
+            }
+            do {
+                let identity = try result.get()
+                let opened = identity.seed.withUnsafeBytes {
+                    iris_mobile_pair($0.bindMemory(to: UInt8.self).baseAddress, identity.server, code, 1, 0)
+                }
+                guard let opened else { return self.fail("请检查设备 ID、验证码和服务器。") }
+                self.pairing = (identity, alias, origin, "电脑 " + number.suffix(4))
+                self.begin(opened)
+            } catch {
+                self.fail(error.localizedDescription)
+            }
+        }
     }
 
     private func begin(_ handle: OpaquePointer) {
@@ -237,12 +324,14 @@ final class SessionController: ObservableObject {
     }
 
     func stop() {
+        enrollment = nil
         link?.invalidate()
         link = nil
         peer = nil
         pairing = nil
         resetMedia()
         epoch = 1
+        trackpad = false
         phase = .idle
         if active { pollDirectory() }
     }
@@ -254,6 +343,7 @@ final class SessionController: ObservableObject {
         renderer = nil
         canControl = false
         acknowledged = false
+        preparingScreen = false
         checkCode = ""
         nextPoll = 0
     }
@@ -270,6 +360,10 @@ final class SessionController: ObservableObject {
             phase = .connecting
         }
         if checkCode != status.checkCode { checkCode = status.checkCode }
+        // The worker clears the comparison code on PreparingScreen. The
+        // renderer is created only on a subsequent verified grant.
+        let preparing = status.phase == .waiting && status.checkCode.isEmpty
+        if preparingScreen != preparing { preparingScreen = preparing }
         switch status.phase {
         case .connecting, .waiting:
             break
@@ -284,10 +378,19 @@ final class SessionController: ObservableObject {
             if let request = pairing {
                 pairing = nil
                 do {
-                    let next = try request.profile.adding(verified: status.peerId, name: request.name)
+                    var identity = request.profile
+                    if let origin = request.origin {
+                        var buffer = [CChar](repeating: 0, count: 256)
+                        guard let peer, iris_mobile_desk_endpoint(peer.handle, &buffer, buffer.count) > 0 else {
+                            throw PairingError("未取得本机设备凭据，未保存配对。")
+                        }
+                        identity = try identity.bound(to: String(cString: buffer), origin: origin)
+                    }
+                    let next = try identity.adding(verified: status.peerId, name: request.name,
+                                                   defaultName: request.defaultName)
                     store(.save(next))
                 } catch {
-                    errorMessage = error.localizedDescription
+                    storageWarning = error.localizedDescription
                 }
             }
             if phase != .streaming { phase = .streaming }
@@ -341,15 +444,44 @@ final class SessionController: ObservableObject {
             phase = .connecting
         default:
             if case .move = action { return }
+            // The worker may have published a terminal reason or a
+            // revocation between display polls. Preserve that transition.
+            if let latest = try? Status.read(peer.handle),
+               latest.phase != .streaming || latest.epoch != epoch || !latest.control {
+                do { try update(latest) }
+                catch { fail("无法读取会话状态或初始化 Metal。") }
+                return
+            }
             fail("远程输入中断，已停止连接。")
         }
     }
 
     func suspendInput() { send(.release) }
-    func move(_ point: CGPoint) { send(.move(point)) }
-    func button(_ point: CGPoint, button: UInt8, down: Bool) { send(.button(point, button, down)) }
-    func scroll(x: Int32, y: Int32) { send(.scroll(x, y)) }
-    func sendText(_ text: String) { Control.committedText(text).forEach(send) }
+
+    // A retired recognizer must never pick up a new peer, even if the next
+    // call also starts at epoch 1. This includes its final Release.
+    func sendPointer(_ actions: [Control], from view: VideoSurface, epoch: UInt32) {
+        guard self.epoch == epoch, surface === view else { return }
+        actions.forEach(send)
+    }
+
+    // Keep the editable draft on a rejected commit. A full paste queue
+    // must not tear down the video or leave half a key chord on the host.
+    func sendText(_ text: String) -> String? {
+        guard phase == .streaming, canControl, let peer,
+              UIApplication.shared.applicationState == .active else { return "当前无法输入。" }
+        var utf8 = text
+        let result = utf8.withUTF8 { bytes in
+            iris_mobile_text_at(peer.handle, epoch, bytes.baseAddress, bytes.count)
+        }
+        switch result {
+        case 0: return nil
+        case -3: return "正在发送上一段文字，请稍后重试。"
+        case -4: return "文字过长，请分段发送。"
+        case -5: return "文字包含不支持的字符，请修改后重试。"
+        default: return "当前无法输入，请检查连接和控制权限。"
+        }
+    }
     func shortcut(_ code: UInt16, command: Bool = false) {
         Control.shortcut(code, command: command).forEach(send)
     }

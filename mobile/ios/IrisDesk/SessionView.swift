@@ -45,7 +45,6 @@ struct SessionView: View {
                                 inputBridge.discard()
                             }
                             inputResetToken &+= 1
-                            session.suspendInput()
                         }
                         lastWindowSize = newSize
                     }
@@ -56,7 +55,9 @@ struct SessionView: View {
                 topBar
                 RemoteVideoSurfaceView(
                     session: session,
-                    canControl: session.canControl,
+                    canControl: session.canControl && scenePhase == .active,
+                    trackpad: session.trackpad,
+                    acceptsHardwareKeys: !showInputBar,
                     zoomResetToken: zoomResetToken,
                     inputResetToken: inputResetToken,
                     onZoomScaleChange: { zoomScale = $0 }
@@ -66,7 +67,7 @@ struct SessionView: View {
                     if session.phase == .presenting {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small).tint(Color.white)
-                            Text("等待首帧")
+                            Text(session.confirmingPairing ? "正在确认配对" : "等待首帧")
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(Color.white.opacity(0.92))
                         }
@@ -98,92 +99,144 @@ struct SessionView: View {
                 inputResetToken &+= 1
             }
         }
-        .onDisappear {
-            inputBridge.discard()
-            session.suspendInput()
-        }
+        .onDisappear { inputBridge.discard() }
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                inputBridge.discard()
-                session.stop()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "xmark").font(.caption.weight(.bold))
-                    Text("断开").font(.subheadline.weight(.semibold))
-                }
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
-                .padding(.horizontal, 12)
-                .frame(minHeight: 34)
-                .background(Color.red.opacity(0.22))
-                .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("断开连接")
-
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(session.canControl ? IrisPalette.accent : Color.secondary)
-                    .frame(width: 7, height: 7)
-                Text(session.canControl ? "可控制" : "仅观看")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(session.canControl ? Color.white : Color.secondary)
-            }
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 30)
-            .background(Color.white.opacity(0.08))
-            .clipShape(Capsule())
-            .accessibilityElement(children: .combine)
-
-            Spacer(minLength: 4)
-
-            if zoomScale > 1.01 {
-                Button {
-                    zoomResetToken &+= 1
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.right.and.arrow.up.left").font(.caption2.weight(.semibold))
-                        Text(String(format: "%.1f×", zoomScale)).font(.caption.weight(.semibold)).monospacedDigit()
-                    }
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 34)
-                    .background(Color.white.opacity(0.12))
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重置缩放")
-                .accessibilityValue(String(format: "%.1f倍", zoomScale))
-            }
-
-            Button {
-                if showInputBar { inputBridge.discard() }
-                showInputBar.toggle()
-            } label: {
-                Image(systemName: showInputBar ? "keyboard.chevron.compact.down" : "keyboard")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(Color.white)
-                    .frame(width: 40, height: 34)
-                    .background(showInputBar && session.canControl ? IrisPalette.accent : Color.white.opacity(0.12))
-                    .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(!session.canControl)
-            .opacity(session.canControl ? 1 : 0.35)
-            .accessibilityLabel(showInputBar ? "隐藏输入栏" : "显示输入栏")
+        ViewThatFits(in: .horizontal) {
+            topBarRow(compact: false)
+            topBarRow(compact: true)
+            stackedTopBar
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.vertical, 1)
         .background(Color(white: 0.08))
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.white.opacity(0.09)).frame(height: 0.5)
         }
+    }
+
+    private func topBarRow(compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 10) {
+            disconnectButton(compact: compact)
+            TouchModeMenu(canControl: session.canControl, trackpad: $session.trackpad)
+                .frame(minHeight: 44)
+            Spacer(minLength: compact ? 0 : 4)
+            trailingControls(compact: compact)
+        }
+    }
+
+    private var stackedTopBar: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                disconnectButton(compact: true)
+                Spacer(minLength: 4)
+                trailingControls(compact: true)
+            }
+            TouchModeMenu(canControl: session.canControl, trackpad: $session.trackpad)
+                .frame(minHeight: 44)
+        }
+    }
+
+    @ViewBuilder
+    private func trailingControls(compact: Bool) -> some View {
+        if zoomScale > 1.01 {
+            zoomResetButton(compact: compact)
+        }
+        inputBarButton
+    }
+
+    private func disconnectButton(compact: Bool) -> some View {
+        Button {
+            inputBridge.discard()
+            session.stop()
+        } label: {
+            topBarPill(
+                background: Color.red.opacity(0.22),
+                horizontalPadding: compact ? 8 : 12,
+                minWidth: compact ? 40 : nil
+            ) {
+                HStack(spacing: 5) {
+                    Image(systemName: "xmark")
+                        .font(compact ? .subheadline.weight(.bold) : .caption.weight(.bold))
+                    if !compact {
+                        Text("断开")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(Color(red: 1.0, green: 0.45, blue: 0.45))
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("断开连接")
+        .accessibilityHint("结束当前远程会话")
+    }
+
+    private func zoomResetButton(compact: Bool) -> some View {
+        Button {
+            zoomResetToken &+= 1
+        } label: {
+            topBarPill(
+                background: Color.white.opacity(0.12),
+                horizontalPadding: compact ? 8 : 10,
+                minWidth: compact ? 40 : nil
+            ) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(compact ? .caption.weight(.semibold) : .caption2.weight(.semibold))
+                    if !compact {
+                        Text(String(format: "%.1f×", zoomScale))
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                    }
+                }
+                .foregroundStyle(Color.white)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("重置缩放")
+        .accessibilityValue(String(format: "%.1f倍", zoomScale))
+        .accessibilityHint("恢复画面原始大小")
+    }
+
+    private var inputBarButton: some View {
+        Button {
+            if showInputBar { inputBridge.discard() }
+            showInputBar.toggle()
+        } label: {
+            topBarPill(
+                background: showInputBar && session.canControl ? IrisPalette.accent : Color.white.opacity(0.12),
+                horizontalPadding: 8,
+                minWidth: 40
+            ) {
+                Image(systemName: showInputBar ? "keyboard.chevron.compact.down" : "keyboard")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.white)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!session.canControl)
+        .opacity(session.canControl ? 1 : 0.35)
+        .accessibilityLabel(showInputBar ? "隐藏输入栏" : "显示输入栏")
+        .accessibilityHint(session.canControl ? "切换键盘输入栏" : "仅观看模式下不可用")
+    }
+
+    private func topBarPill<Content: View>(
+        background: Color,
+        horizontalPadding: CGFloat,
+        minWidth: CGFloat? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, 6)
+            .frame(minWidth: minWidth, minHeight: 34)
+            .background(background)
+            .clipShape(Capsule())
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
     }
 
     private var inputBar: some View {
@@ -209,6 +262,13 @@ struct SessionView: View {
                     }
                 }
                 .padding(.horizontal, 12)
+            }
+
+            if let warning = inputBridge.warning {
+                Text(warning)
+                    .font(.footnote)
+                    .foregroundStyle(.yellow)
+                    .padding(.horizontal, 12)
             }
 
             HStack(spacing: 8) {
@@ -250,41 +310,48 @@ struct SessionView: View {
 @MainActor
 private final class InputBarBridge: ObservableObject {
     @Published private(set) var canSend = false
+    @Published private(set) var warning: String?
     weak var textField: UITextField?
     private var generation = 0
 
     func syncState(canControl: Bool) {
         let ready = canControl && textField?.markedTextRange == nil && !(textField?.text ?? "").isEmpty
-        guard ready != canSend else { return }
+        // Cancel older callbacks even when composition returns to the
+        // current published state before the main actor gets a turn.
         generation &+= 1
+        guard ready != canSend || warning != nil else { return }
         let expected = generation
         Task { @MainActor [weak self] in
             guard let self, self.generation == expected else { return }
-            self.canSend = ready
+            if self.canSend != ready { self.canSend = ready }
+            if self.warning != nil { self.warning = nil }
         }
     }
 
     func clearSendState() {
-        generation &+= 1
-        guard canSend else { return }
-        let expected = generation
-        Task { @MainActor [weak self] in
-            guard let self, self.generation == expected else { return }
-            self.canSend = false
-        }
+        syncState(canControl: false)
     }
 
-    func submit(canControl: Bool, send: (String) -> Void) {
+    func submit(canControl: Bool, send: (String) -> String?) {
         guard canControl, let field = textField, field.markedTextRange == nil,
               let text = field.text, !text.isEmpty else { return }
+        // Return can submit before the pending editing callback has
+        // enabled the button. A rejection must survive that callback.
         generation &+= 1
+        if let message = send(text) {
+            if !canSend { canSend = true }
+            warning = message
+            UIAccessibility.post(notification: .announcement, argument: message)
+            return
+        }
         field.text = ""
         canSend = false
-        send(text)
+        warning = nil
     }
 
     func discard() {
         generation &+= 1
+        if warning != nil { warning = nil }
         if let field = textField {
             field.unmarkText()
             field.text = ""
@@ -297,7 +364,7 @@ private final class InputBarBridge: ObservableObject {
 private struct CommitTextField: UIViewRepresentable {
     let bridge: InputBarBridge
     let canControl: Bool
-    let onSubmit: (String) -> Void
+    let onSubmit: (String) -> String?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(bridge: bridge, canControl: canControl, onSubmit: onSubmit)
@@ -358,9 +425,9 @@ private struct CommitTextField: UIViewRepresentable {
     final class Coordinator: NSObject, UITextFieldDelegate {
         let bridge: InputBarBridge
         var canControl: Bool
-        var onSubmit: (String) -> Void
+        var onSubmit: (String) -> String?
 
-        init(bridge: InputBarBridge, canControl: Bool, onSubmit: @escaping (String) -> Void) {
+        init(bridge: InputBarBridge, canControl: Bool, onSubmit: @escaping (String) -> String?) {
             self.bridge = bridge
             self.canControl = canControl
             self.onSubmit = onSubmit

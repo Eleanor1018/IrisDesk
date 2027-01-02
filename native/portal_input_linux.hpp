@@ -3,6 +3,7 @@
 #include "viewer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -62,19 +63,56 @@ class PortalQueue {
   };
   std::mutex mutex_;
   std::deque<Item> queue_;
+  // Text expands into one portal event per scalar, while a mobile paste can
+  // contain up to 16 KiB. Keep an independent budget for real key releases.
+  size_t text_count_ = 0;
+  std::optional<Clock::time_point> text_progress_;
+  std::atomic<bool> blocked_{false};
+
+  void clear() {
+    queue_.clear();
+    text_count_ = 0;
+    text_progress_.reset();
+  }
+
+  void block() {
+    clear();
+    blocked_ = true;
+    // Fail closed for input only. The next session tick also waits on a
+    // release receipt and informs the viewer that control was revoked.
+    queue_.push_back({{IRIS_EVENT_RELEASE_ALL, 0, 0, 0, 0}, Clock::now(), nullptr});
+  }
 
 public:
+  bool blocked() const { return blocked_; }
+
+  bool pending() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !queue_.empty();
+  }
+
   bool push(PortalEvent event, Clock::time_point now = Clock::now()) {
     if (!event.valid())
       return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (blocked_)
+      return true; // Ignore packets already in flight after local revocation.
     if (event.kind == IRIS_EVENT_RELEASE_ALL)
-      queue_.clear(); // Do not replay pending input after loss of viewer focus.
+      clear(); // Do not replay pending input after loss of viewer focus.
     if (event.kind == IRIS_EVENT_MOTION && !queue_.empty() &&
         queue_.back().event.kind == IRIS_EVENT_MOTION)
       queue_.pop_back();
-    if (queue_.size() >= 512)
-      return false;
+    if (event.kind == IRIS_EVENT_TEXT) {
+      if (text_count_ >= 16 * 1024) {
+        block();
+        return true;
+      }
+      ++text_count_;
+    } else if (queue_.size() - text_count_ >= 512) {
+      // A tab/newline-only paste consists entirely of key events.
+      block();
+      return true;
+    }
     queue_.push_back({event, now, nullptr});
     return true;
   }
@@ -86,27 +124,44 @@ public:
     auto done = std::make_unique<std::promise<bool>>();
     auto receipt = done->get_future();
     std::lock_guard<std::mutex> lock(mutex_);
-    queue_.clear();
+    clear();
     queue_.push_back({{IRIS_EVENT_RELEASE_ALL, 0, 0, 0, 0}, Clock::now(), std::move(done)});
     return receipt;
   }
 
-  template <class Sink> bool drain(Sink &sink) {
-    const auto end = Clock::now() + std::chrono::milliseconds(5);
+  template <class Sink, class Now = decltype(&Clock::now)>
+  bool drain(Sink &sink, Now now = &Clock::now) {
+    const auto end = now() + std::chrono::milliseconds(5);
     do {
       std::unique_lock<std::mutex> lock(mutex_);
       if (queue_.empty())
         break;
+      // Only consecutive text scalars can share progress. A stalled
+      // dispatch must not buy a fresh second when it eventually returns,
+      // and real keys, clicks and scrolls always keep their own deadline.
+      const auto start = now();
+      const auto &front = queue_.front();
+      auto since = front.queued;
+      if (front.event.kind == IRIS_EVENT_TEXT && text_progress_)
+        since = std::max(since, *text_progress_);
+      if (front.event.kind != IRIS_EVENT_RELEASE_ALL &&
+          start - since > std::chrono::seconds(1))
+        block();
       auto item = std::move(queue_.front());
       queue_.pop_front();
+      text_progress_.reset();
+      if (item.event.kind == IRIS_EVENT_TEXT) {
+        --text_count_;
+        if (!queue_.empty() && queue_.front().event.kind == IRIS_EVENT_TEXT)
+          text_progress_ = start;
+      }
       lock.unlock();
-      const bool ok = Clock::now() - item.queued <= std::chrono::seconds(1) &&
-                      sink.dispatch(item.event);
+      const bool ok = sink.dispatch(item.event);
       if (item.receipt)
         item.receipt->set_value(ok);
       if (!ok)
         return false;
-    } while (Clock::now() < end);
+    } while (now() < end);
     return true;
   }
 };

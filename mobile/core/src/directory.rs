@@ -2,9 +2,9 @@
 //! handle owns one authenticated registration and at most one outgoing call.
 use super::{start, string, viewer, write_out, IrisMobile, Seed, State};
 use iris_directory::{Directory, Note};
-use iris_link::model::Access;
 use iris_protocol::DeviceKey;
-use iris_session::call::{random_id, Call, Inbox, Route};
+use iris_session::call::{Call, Inbox, Route};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::{
     ffi::c_char,
     ptr::null_mut,
@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 
 struct Active {
     inbox: Inbox,
+    ended_stale: SyncSender<()>,
     state: Weak<State>,
 }
 
@@ -22,6 +23,16 @@ pub struct IrisDirectory {
     generation: Arc<()>,
     seed: Seed,
     active: Arc<Mutex<Option<Active>>>,
+}
+
+// Only stale offers and recovery attempts may elicit End. A new incoming
+// call is never accepted on a viewer. Do not answer terminal or wake notes.
+fn unmatched(note: &Note, round: u32) -> Option<Note> {
+    match note {
+        Note::Dial if round == 0 => Some(Note::Busy),
+        Note::Dial | Note::Offer(_) => Some(Note::End),
+        _ => None,
+    }
 }
 
 impl IrisDirectory {
@@ -39,7 +50,11 @@ impl IrisDirectory {
             move |from, mut letter| {
                 let guard = sink.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(active) = guard.as_ref() {
-                    if let Some(state) = active.state.upgrade() {
+                    if let Some(state) = active
+                        .state
+                        .upgrade()
+                        .filter(|s| !s.stop.load(Ordering::Acquire))
+                    {
                         let Some(unmatched) = active.inbox.deliver(
                             &source,
                             from,
@@ -52,14 +67,17 @@ impl IrisDirectory {
                         letter = unmatched;
                     }
                 }
-                drop(guard);
-                // A phone is a viewer only. End unsolicited new dials
-                // promptly without opening a session or sending an offer.
-                if letter.note == Note::Dial && letter.round == 0 {
-                    if let Some(sender) = out.get() {
-                        letter.note = Note::Busy;
-                        letter.hints = Default::default();
-                        sender.send(from, letter);
+                if let (Some(sender), Some(reply)) =
+                    (out.get(), unmatched(&letter.note, letter.round))
+                {
+                    let stale = reply == Note::End;
+                    letter.note = reply;
+                    letter.round = 0;
+                    letter.hints = Default::default();
+                    if sender.send(from, letter) && stale {
+                        if let Some(active) = guard.as_ref().filter(|a| a.inbox.peer == from) {
+                            let _ = active.ended_stale.try_send(());
+                        }
                     }
                 }
             },
@@ -88,9 +106,11 @@ impl IrisDirectory {
         {
             return Err("请先结束当前会话".into());
         }
-        let (inbox, call) = Call::new(route, random_id(), Access::Ask);
+        let (ended_stale, rx) = sync_channel(1);
+        let (inbox, call) = Call::mobile_viewer(route, rx);
         *slot = Some(Active {
             inbox,
+            ended_stale,
             state: Arc::downgrade(state),
         });
         Ok(call)
@@ -178,11 +198,15 @@ pub unsafe extern "C" fn iris_mobile_pair(
     hardware: i32,
     relay: i32,
 ) -> *mut IrisMobile {
-    let (Some(seed), Some(server), Some(invite)) = (
-        seed,
-        unsafe { string(server, 250) }.and_then(|s| iris_directory::endpoint(&s).ok()),
-        unsafe { string(invite, 256) },
-    ) else {
+    let (Some(seed), Some(server), Some(invite)) = (seed, unsafe { string(server, 250) }, unsafe {
+        string(invite, 256)
+    }) else {
+        return null_mut();
+    };
+    if invite.starts_with("IRIS1-") && !crate::desk::valid_path(&server) {
+        return null_mut();
+    }
+    let Ok(server) = iris_directory::endpoint(&server) else {
         return null_mut();
     };
     start(
@@ -212,4 +236,26 @@ pub unsafe extern "C" fn iris_mobile_dial(
         relay,
     );
     start(options, Some(dir.seed.clone()), Some(dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_stale_offers_or_recovery_dials_receive_end() {
+        assert!(unmatched(&Note::Dial, 0) == Some(Note::Busy));
+        assert!(unmatched(&Note::Dial, 1) == Some(Note::End));
+        for round in [0, 1, u32::MAX] {
+            assert!(unmatched(&Note::Offer("stale".into()), round) == Some(Note::End));
+            for terminal in [
+                Note::End,
+                Note::Busy,
+                Note::Wake("peer".into()),
+                Note::WakeResult(true),
+            ] {
+                assert!(unmatched(&terminal, round).is_none());
+            }
+        }
+    }
 }
