@@ -216,7 +216,23 @@ fn approve_mobile(
     assert!(phone.route().is_none());
     assert_eq!(phone.text(1), -1);
     assert_eq!(iris_mobile_presented_at(phone.get(), 1), -1);
+    #[cfg(target_os = "macos")]
+    let permission = {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        *native::PERMISSION.lock().unwrap() = Some(rx);
+        tx
+    };
     approve(host.snapshot().approval_id, control, false, host.state())?;
+    #[cfg(target_os = "macos")]
+    {
+        until("approved before recording permission", || {
+            let s = phone.status();
+            s["phase"] == "waiting" && s["checkCode"] == "" && s["control"] == false
+        });
+        assert!(!phone.present(1));
+        assert_eq!(phone.text(1), -1);
+        permission.send(true).unwrap();
+    }
     until("first decoded frame", || {
         let s = phone.status();
         assert!(s["control"] == false && phone.route().is_none());
@@ -341,6 +357,23 @@ fn short_code() -> Result<(), String> {
         ]);
         phone.check_input(&probe());
         println!("DESK mobile-control");
+        let bus = &host.state::<Controller>().tools;
+        bus.revoke(
+            &bus.snapshot().unwrap().token,
+            protocol::Permission::Control,
+        )?;
+        until("viewer and host agree on view-only", || {
+            let h = host.snapshot();
+            let s = phone.status();
+            h.phase == Phase::Streaming
+                && !h.control_granted
+                && INPUTS.load(SeqCst) == 0
+                && s["phase"] == "streaming"
+                && s["control"] == false
+        });
+        assert_eq!(phone.text(1), -1);
+        assert!(RECEIVED.lock().unwrap().is_empty());
+        println!("DESK mobile-revoked");
     }
     until("mobile control stopped", || host.finished());
     assert_eq!(CAPTURES.load(SeqCst), 0);

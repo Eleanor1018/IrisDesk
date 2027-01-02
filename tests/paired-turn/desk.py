@@ -42,7 +42,7 @@ def report(log, mode):
     # Don't forward native logging, errors, identifiers, credentials or invitations.
     stages = (b"registered", b"wrong-code")
     if mode == "mobile":
-        stages += (b"mobile-view", b"replay-denied", b"mobile-online", b"mobile-control")
+        stages += (b"mobile-view", b"replay-denied", b"mobile-online", b"mobile-control", b"mobile-revoked")
     else:
         stages += (b"approved-control", b"replay-denied", b"reverse-view")
         if mode == "handover":
