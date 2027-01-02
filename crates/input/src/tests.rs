@@ -309,3 +309,19 @@ fn ime_commits_cannot_synthesize_shortcuts_or_control_characters() {
     assert!(input.held.is_empty());
     assert_eq!(trace.borrow().text, "你好 👩🏻‍💻");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn quartz_rejects_the_whole_oversized_commit_before_touching_modifiers() {
+    let (mut input, trace) = fixture();
+    input.key(224, true).unwrap();
+    assert!(!input
+        .text(&format!("prefix a{}", "\u{301}".repeat(20)))
+        .unwrap());
+    assert!(trace.borrow().text.is_empty());
+    assert_eq!(input.held.len(), 1);
+    let allowed = format!("a{}", "\u{301}".repeat(19));
+    assert!(input.text(&allowed).unwrap());
+    assert_eq!(trace.borrow().text, allowed);
+    assert!(input.held.is_empty());
+}

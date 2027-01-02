@@ -184,8 +184,9 @@ impl Input {
         RECEIVED.lock().unwrap().push(action);
         Ok(())
     }
-    pub fn text(&mut self, t: &str) -> Result<(), String> {
-        self.record(Action::Text(t.into()))
+    pub fn text(&mut self, t: &str) -> Result<bool, String> {
+        self.record(Action::Text(t.into()))?;
+        Ok(true)
     }
     pub fn key(&mut self, k: u16, d: bool) -> Result<(), String> {
         self.record(Action::Key(k, d))

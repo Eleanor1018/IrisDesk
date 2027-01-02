@@ -1047,7 +1047,14 @@ impl Session<'_> {
             Action::Button(x, y, b, d) => input.button(x, y, b, d),
             Action::Wheel(x, y) => input.scroll(x, y),
             Action::Key(code, d) => input.key(code, d),
-            Action::Text(text) => input.text(&text),
+            Action::Text(text) => {
+                if !input.text(&text)? {
+                    if let Some(tools) = self.tools.as_mut() {
+                        tools.warn("此电脑不支持输入该字符，未发送这段文字".into());
+                    }
+                }
+                Ok(())
+            }
         }
     }
     fn prepare_dialog(&mut self) -> Result<(), String> {
