@@ -309,8 +309,10 @@ private final class InputBarBridge: ObservableObject {
 
     func syncState(canControl: Bool) {
         let ready = canControl && textField?.markedTextRange == nil && !(textField?.text ?? "").isEmpty
-        guard ready != canSend else { return }
+        // Cancel older callbacks even when composition returns to the
+        // current published state before the main actor gets a turn.
         generation &+= 1
+        guard ready != canSend else { return }
         let expected = generation
         Task { @MainActor [weak self] in
             guard let self, self.generation == expected else { return }
@@ -319,13 +321,7 @@ private final class InputBarBridge: ObservableObject {
     }
 
     func clearSendState() {
-        generation &+= 1
-        guard canSend else { return }
-        let expected = generation
-        Task { @MainActor [weak self] in
-            guard let self, self.generation == expected else { return }
-            self.canSend = false
-        }
+        syncState(canControl: false)
     }
 
     func submit(canControl: Bool, send: (String) -> Void) {
