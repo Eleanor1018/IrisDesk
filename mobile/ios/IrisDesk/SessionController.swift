@@ -430,7 +430,23 @@ final class SessionController: ObservableObject {
         actions.forEach(send)
     }
 
-    func sendText(_ text: String) { Control.committedText(text).forEach(send) }
+    // Keep the editable draft on a rejected commit. A full paste queue
+    // must not tear down the video or leave half a key chord on the host.
+    func sendText(_ text: String) -> String? {
+        guard phase == .streaming, canControl, let peer,
+              UIApplication.shared.applicationState == .active else { return "当前无法输入。" }
+        var utf8 = text
+        let result = utf8.withUTF8 { bytes in
+            iris_mobile_text_at(peer.handle, epoch, bytes.baseAddress, bytes.count)
+        }
+        switch result {
+        case 0: return nil
+        case -3: return "正在发送上一段文字，请稍后重试。"
+        case -4: return "文字过长，请分段发送。"
+        case -5: return "文字包含不支持的字符，请修改后重试。"
+        default: return "当前无法输入，请检查连接和控制权限。"
+        }
+    }
     func shortcut(_ code: UInt16, command: Bool = false) {
         Control.shortcut(code, command: command).forEach(send)
     }
