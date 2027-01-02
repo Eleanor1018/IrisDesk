@@ -53,7 +53,15 @@ private final class DisplayClock: NSObject {
 
 @MainActor
 final class SessionController: ObservableObject {
-    @Published private(set) var phase: SessionPhase = .idle
+    @Published private(set) var phase: SessionPhase = .idle {
+        didSet {
+            guard (oldValue == .idle) != (phase == .idle) else { return }
+            // Keep the screen awake only for an active foreground attempt.
+            // Manual lock/backgrounding still stops the session.
+            UIApplication.shared.isIdleTimerDisabled = phase != .idle
+        }
+    }
+    @Published private(set) var preparingScreen = false
     @Published private(set) var checkCode = ""
     @Published private(set) var errorMessage = ""
     @Published private(set) var storageWarning = ""
@@ -72,6 +80,20 @@ final class SessionController: ObservableObject {
         return base
     }()
     var hasServer: Bool { profile != nil || Self.bundledOrigin != nil }
+
+    func hasServer(forDeviceID device: Bool) -> Bool {
+        if device { return profile.flatMap { DeskOrigin.base($0.server) } != nil || Self.bundledOrigin != nil }
+        return DeskOrigin.legacyServer(profile?.server, bundled: Self.bundledOrigin) != nil
+    }
+
+    func retainedServer(_ address: String) -> String {
+        // A custom path can contain private credentials. Keep only a bare
+        // validated authority in memory, never persist a draft to defaults.
+        let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpoint = ComputerDirectory.endpoint(raw),
+              DeskOrigin.base(endpoint) == endpoint else { return "" }
+        return endpoint
+    }
     private var enrollment: UUID?
 
     private var active = false
@@ -210,9 +232,9 @@ final class SessionController: ObservableObject {
         }
         var url = ""
         if wan {
-            let requested = address.isEmpty ? profile?.server ?? Self.bundledOrigin ?? "" : address
-            guard let endpoint = ComputerDirectory.endpoint(requested) else {
-                errorMessage = "请先在设置中填写有效的服务器地址。"
+            let requested = address.isEmpty ? profile?.server : ComputerDirectory.endpoint(address)
+            guard let endpoint = DeskOrigin.legacyServer(requested, bundled: Self.bundledOrigin) else {
+                errorMessage = "请在设置中填写共享码对应的信令服务器地址。"
                 return
             }
             url = endpoint
@@ -321,6 +343,7 @@ final class SessionController: ObservableObject {
         renderer = nil
         canControl = false
         acknowledged = false
+        preparingScreen = false
         checkCode = ""
         nextPoll = 0
     }
@@ -337,6 +360,10 @@ final class SessionController: ObservableObject {
             phase = .connecting
         }
         if checkCode != status.checkCode { checkCode = status.checkCode }
+        // The worker clears the comparison code on PreparingScreen. The
+        // renderer is created only on a subsequent verified grant.
+        let preparing = status.phase == .waiting && status.checkCode.isEmpty
+        if preparingScreen != preparing { preparingScreen = preparing }
         switch status.phase {
         case .connecting, .waiting:
             break
@@ -417,6 +444,14 @@ final class SessionController: ObservableObject {
             phase = .connecting
         default:
             if case .move = action { return }
+            // The worker may have published a terminal reason or a
+            // revocation between display polls. Preserve that transition.
+            if let latest = try? Status.read(peer.handle),
+               latest.phase != .streaming || latest.epoch != epoch || !latest.control {
+                do { try update(latest) }
+                catch { fail("无法读取会话状态或初始化 Metal。") }
+                return
+            }
             fail("远程输入中断，已停止连接。")
         }
     }

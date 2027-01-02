@@ -53,8 +53,8 @@ struct IrisDeskApp: App {
                 case .inactive:
                     session.suspendInput()
                 case .background:
-                    draft = ConnectionDraft()
-                    server = ""
+                    draft = draft.background
+                    server = session.retainedServer(server)
                     session.foreground(false)
                 @unknown default:
                     break
@@ -197,7 +197,7 @@ private struct ConnectView: View {
     }
 
     private var connection: some View {
-        let needsServer = draft.remote && !session.hasServer &&
+        let needsServer = draft.remote && !session.hasServer(forDeviceID: draft.deviceMode) &&
             server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return ConnectionForm(draft: $draft, focus: $focus, connect: submit,
                               settings: { showSettings = true },
@@ -298,9 +298,9 @@ private struct ConnectingView: View {
             ScrollView {
                 VStack(spacing: 24) {
                     ProgressView()
-                    Text(session.checkCode.isEmpty ? "正在连接…" : "请核对电脑上的数字")
+                    Text(statusText)
                         .font(.headline)
-                    if !session.checkCode.isEmpty {
+                    if !session.preparingScreen && !session.checkCode.isEmpty {
                         Text(session.checkCode)
                             .font(.largeTitle.monospacedDigit().weight(.semibold))
                             .lineLimit(1)
@@ -319,6 +319,16 @@ private struct ConnectingView: View {
                     Button("取消") { session.stop() }
                 }
             }
+            .onChange(of: session.preparingScreen) { preparing in
+                if preparing {
+                    UIAccessibility.post(notification: .announcement, argument: statusText)
+                }
+            }
         }
+    }
+
+    private var statusText: String {
+        if session.preparingScreen { return "电脑已批准，正在准备屏幕…" }
+        return session.checkCode.isEmpty ? "正在连接…" : "请核对电脑上的数字"
     }
 }

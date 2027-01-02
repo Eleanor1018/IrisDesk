@@ -164,9 +164,13 @@ struct ConnectionForm: View {
         Binding(
             get: { draft.id },
             set: { value in
-                if isConnectionPayload(value) || value.utf8.count > 32 {
+                if isConnectionPayload(value) {
                     focus = nil
                     draft.paste(value)
+                    return
+                }
+                guard value.utf8.count <= 32 else {
+                    draft.error = "设备 ID 应为 9 位数字。"
                     return
                 }
                 let adding = value.count > draft.id.count
@@ -215,9 +219,8 @@ struct ConnectionForm: View {
         Binding(
             get: { draft.name },
             set: { value in
-                if isConnectionPayload(value) {
-                    focus = nil
-                    draft.paste(value)
+                if DeskEntry.parse(value) != nil {
+                    draft.error = "请勿在备注中粘贴连接信息。"
                     return
                 }
                 draft.name = value
