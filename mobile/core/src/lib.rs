@@ -100,6 +100,14 @@ fn remote_failure(pairing: bool, phase: Phase) -> &'static str {
     }
 }
 
+fn end_message(reason: EndReason, pairing: bool, phase: Phase) -> &'static str {
+    match reason {
+        EndReason::Declined => "对方拒绝了连接请求",
+        EndReason::Stopped => "对方已结束会话",
+        EndReason::Failed => remote_failure(pairing, phase),
+    }
+}
+
 fn open(
     mut options: Options,
     seed: Option<Seed>,
@@ -126,10 +134,8 @@ fn open(
             let mut s = client.status.lock().unwrap_or_else(|e| e.into_inner());
             let reason = *client.remote_end.lock().unwrap_or_else(|e| e.into_inner());
             match reason {
-                Some(EndReason::Declined) => s.set(Phase::Error, "对方拒绝了连接请求"),
-                Some(EndReason::Stopped) => s.set(Phase::Error, "对方已结束会话"),
-                Some(EndReason::Failed) => {
-                    let message = remote_failure(pairing, s.phase);
+                Some(reason) => {
+                    let message = end_message(reason, pairing, s.phase);
                     s.set(Phase::Error, message);
                 }
                 None => match result {
@@ -232,7 +238,18 @@ pub unsafe extern "C" fn iris_mobile_status(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .epoch;
-    let text = json!({"epoch":epoch,"phase":phase,"message":s.message,"control":s.control_granted,
+    // A directory End sets stop before the worker has finished closing
+    // the transport. A concurrent input failure must see the remote reason.
+    let mut message = s.message.as_str();
+    let mut phase = phase;
+    if s.phase == Phase::Streaming && h.state.stop.load(Ordering::Acquire) {
+        if let Some(reason) = *h.state.remote_end.lock().unwrap_or_else(|e| e.into_inner()) {
+            phase = "error";
+            message = end_message(reason, false, s.phase);
+        }
+    }
+    let text = json!({"epoch":epoch,"phase":phase,"message":message,
+        "control":s.control_granted && phase == "streaming",
         "checkCode":s.check_code,"route":s.route,"peerId":s.peer_id,"rtt":s.rtt})
     .to_string();
     unsafe { write_out(out, capacity, &text) }
@@ -437,6 +454,33 @@ mod epochs {
         display.pending = Some(frame.clone());
         assert!(display.take(None).is_some());
         assert!(display.redraw.is_none());
+    }
+
+    #[test]
+    fn a_directory_end_wins_over_input_while_transport_is_closing() {
+        let h = IrisMobile {
+            state: Arc::new(State::default()),
+            worker: std::thread::spawn(|| {}),
+        };
+        h.state.begin(1);
+        {
+            let mut s = h.state.status.lock().unwrap();
+            s.set(Phase::Streaming, "已连接");
+            s.control_granted = true;
+        }
+        *h.state.remote_end.lock().unwrap() = Some(EndReason::Stopped);
+        h.state.stop.store(true, Ordering::Release);
+        assert_eq!(
+            unsafe { iris_mobile_input_at(Some(&h), 1, c"\"Release\"".as_ptr()) },
+            -1
+        );
+        let mut bytes = [0u8; 2048];
+        let n = unsafe { iris_mobile_status(Some(&h), bytes.as_mut_ptr().cast(), bytes.len()) };
+        let value: serde_json::Value = serde_json::from_slice(&bytes[..n as usize]).unwrap();
+        assert_eq!(value["phase"], "error");
+        assert_eq!(value["control"], false);
+        assert_eq!(value["message"], "对方已结束会话");
+        h.worker.join().unwrap();
     }
 
     #[test]
