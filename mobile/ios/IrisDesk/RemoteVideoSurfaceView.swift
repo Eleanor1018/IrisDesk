@@ -171,7 +171,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
         private let scrolling = UIPanGestureRecognizer()
         private var keyboardEnabled = false
         private let wheel = WheelGesture()
-        private var hold: Task<Void, Never>?
+        private var tapTimer: Task<Void, Never>?
         private var lastReportedZoom: CGFloat = 1.0
 
         init(session: SessionController, onZoomScaleChange: @escaping (CGFloat) -> Void) {
@@ -188,7 +188,10 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
                 guard let self else { return false }
                 return self.interactive && self.keyboardEnabled && self.scrollView?.isFirstResponder == true
             }
-            scrollView.hardware.send = { [weak self] in self?.dispatch($0) }
+            scrollView.hardware.send = { [weak self] actions in
+                guard let self else { return }
+                self.dispatch(self.pointer.finishTap() + actions)
+            }
             scrollView.onViewportResize = { [weak self] in
                 self?.cancelActiveInput(notifySession: true)
                 if let self { self.reportZoomScale(self.scrollView?.zoomScale ?? 1) }
@@ -206,7 +209,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             scrollView.addSubview(cursor)
             single.onMultipleContacts = { [weak self] in
                 guard let self, !self.pointer.hasPhysicalContact else { return }
-                self.hold?.cancel()
+                self.tapTimer?.cancel()
                 self.dispatch(self.pointer.cancel())
             }
             single.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -265,8 +268,8 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
 
         func cancelActiveInput(notifySession: Bool) {
             scrollView?.hardware.cancel()
-            hold?.cancel()
-            hold = nil
+            tapTimer?.cancel()
+            tapTimer = nil
             var events = pointer.cancel()
             if notifySession { events.append(.release) }
             dispatch(events)
@@ -334,11 +337,13 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             switch physical.state {
             case .began:
                 focusVideo()
-                hold?.cancel()
-                dispatch(pointer.contact(at: location, video: video, button: physical.button))
+                tapTimer?.cancel()
+                dispatch(pointer.contact(at: location, video: video, button: physical.button,
+                                         pencilTime: physical.isPencil ? physical.time : nil,
+                                         zoom: scrollView.zoomScale))
             case .changed, .ended:
                 dispatch(pointer.contactMoved(to: location, video: video))
-                if physical.state == .ended && pointer.hasPhysicalContact { dispatch(pointer.cancel()) }
+                if physical.state == .ended { dispatch(pointer.contactEnded(time: physical.time)) }
             case .cancelled, .failed:
                 if pointer.hasPhysicalContact { dispatch(pointer.cancel()) }
             default: break
@@ -351,7 +356,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             switch scrolling.state {
             case .began, .changed, .ended:
                 if scrolling.state == .began {
-                    hold?.cancel()
+                    tapTimer?.cancel()
                     dispatch(pointer.beginScroll(at: scrolling.location(in: surface),
                                                  video: surface.contentRect, physical: true))
                 }
@@ -368,17 +373,20 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             guard let surface, let scrollView else { return }
             let point = scrollView.convert(single.point, to: surface)
             guard interactive, !scrollView.isZooming else {
-                hold?.cancel()
+                tapTimer?.cancel()
                 dispatch(pointer.cancel())
                 return
             }
             switch single.state {
             case .began:
-                guard pointer.begin(at: point, time: single.time, video: surface.contentRect,
-                                    viewport: scrollView.convert(scrollView.bounds, to: surface),
-                                    zoom: scrollView.zoomScale) else { return }
+                let start = pointer.begin(at: point, time: single.time, video: surface.contentRect,
+                                          viewport: scrollView.convert(scrollView.bounds, to: surface),
+                                          zoom: scrollView.zoomScale)
+                if !start.actions.isEmpty { dispatch(start.actions) }
+                guard start.accepted else { return }
+                tapTimer?.cancel()
                 focusVideo()
-                hold = Task { @MainActor [weak self] in
+                tapTimer = Task { @MainActor [weak self] in
                     do { try await Task.sleep(nanoseconds: 450_000_000) } catch { return }
                     guard !Task.isCancelled, let self, self.interactive else { return }
                     self.dispatch(self.pointer.hold())
@@ -386,10 +394,17 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             case .changed:
                 dispatch(pointer.move(to: point))
             case .ended:
-                hold?.cancel()
+                tapTimer?.cancel()
                 dispatch(pointer.end(at: point, time: single.time))
+                if pointer.awaitingRelease {
+                    tapTimer = Task { @MainActor [weak self] in
+                        do { try await Task.sleep(for: .seconds(PointerInput.tapWindow)) } catch { return }
+                        guard !Task.isCancelled, let self else { return }
+                        self.dispatch(self.pointer.finishTap())
+                    }
+                }
             case .cancelled, .failed:
-                hold?.cancel()
+                tapTimer?.cancel()
                 dispatch(pointer.cancel())
             default:
                 break
@@ -406,7 +421,7 @@ struct RemoteVideoSurfaceView: UIViewRepresentable {
             switch wheel.state {
             case .began, .changed:
                 if wheel.state == .began {
-                    hold?.cancel()
+                    tapTimer?.cancel()
                     let point = scrollView.convert(wheel.origin, to: surface)
                     dispatch(pointer.beginScroll(at: point, video: surface.contentRect))
                 }
@@ -471,6 +486,7 @@ private final class SingleContact: UIGestureRecognizer {
     private(set) var point = CGPoint.zero
     private(set) var time: TimeInterval = 0
     private(set) var button: UInt8 = 1
+    private(set) var isPencil = false
 
     private func sample(_ touch: UITouch, state: UIGestureRecognizer.State) {
         point = touch.location(in: view)
@@ -485,6 +501,7 @@ private final class SingleContact: UIGestureRecognizer {
             return
         }
         button = 1
+        isPencil = touch.type == .pencil
         if touch.type == .indirectPointer {
             if event.buttonMask.contains(.secondary) { button = 2 }
             else if event.buttonMask.contains(UIEvent.ButtonMask(rawValue: 4)) { button = 3 }

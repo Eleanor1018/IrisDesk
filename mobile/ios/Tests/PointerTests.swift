@@ -11,7 +11,9 @@ enum PointerTests {
         let moved = CGPoint(x: 0.6, y: 0.6)
         var pad = PointerInput(epoch: 7)
         func begin(_ point: CGPoint, _ time: Double) -> Bool {
-            pad.begin(at: point, time: time, video: video, viewport: viewport, zoom: 1)
+            let result = pad.begin(at: point, time: time, video: video, viewport: viewport, zoom: 1)
+            precondition(result.actions.isEmpty)
+            return result.accepted
         }
         func expect(_ actions: [Control], _ expected: [Control], line: UInt = #line) throws {
             let actual = try actions.map { try $0.encode() }
@@ -37,10 +39,12 @@ enum PointerTests {
         try expect(pad.move(to: next), [.move(moved)])
         try expect(pad.end(at: next, time: 1.1), [])
         precondition(begin(start, 2))
-        try expect(pad.end(at: start, time: 2.1), [.move(moved), .button(moved, 1, true), .button(moved, 1, false)])
+        try expect(pad.end(at: start, time: 2.1), [.move(moved), .button(moved, 1, true)])
+        precondition(pad.awaitingRelease)
         precondition(begin(start, 2.25))
+        try expect(pad.finishTap(), []) // Timer from the first tap must not interrupt the drag.
         let drag = CGPoint(x: 0.7, y: 0.7)
-        try expect(pad.move(to: next), [.move(moved), .button(moved, 1, true), .move(drag)])
+        try expect(pad.move(to: next), [.move(drag)])
         try expect(pad.hold(), [])
         try expect(pad.end(at: next, time: 3), [.button(drag, 1, false)])
         try expect(pad.cancel(), [])
@@ -67,7 +71,7 @@ enum PointerTests {
         precondition(begin(start, 7))
         _ = pad.end(at: start, time: 7.1)
         precondition(begin(start, 7.2))
-        try expect(pad.hold(), [.move(edge), .button(edge, 1, true)])
+        try expect(pad.hold(), [])
         try expect(pad.cancel(), [.button(edge, 1, false)])
         try expect(pad.cancel(), [])
         precondition(begin(start, 8))
@@ -90,12 +94,16 @@ enum PointerTests {
         _ = pad.configure(trackpad: true, canControl: true, epoch: 9)
         precondition(begin(start, 11))
         _ = pad.end(at: start, time: 11.03)
-        precondition(begin(start, 11.4))
+        let late = pad.begin(at: start, time: 11.4, video: video, viewport: viewport, zoom: 1)
+        precondition(late.accepted)
+        try expect(late.actions, [.button(center, 1, false)])
         try expect(pad.move(to: next), [.move(moved)])
         _ = pad.end(at: next, time: 11.6)
         precondition(begin(start, 12))
         _ = pad.end(at: start, time: 12.1)
-        precondition(begin(CGPoint(x: 200, y: 400), 12.2))
+        let far = pad.begin(at: CGPoint(x: 200, y: 400), time: 12.2, video: video, viewport: viewport, zoom: 1)
+        precondition(far.accepted)
+        try expect(far.actions, [.button(moved, 1, false)])
         try expect(pad.move(to: CGPoint(x: 160, y: 380)), [.move(center)])
         _ = pad.cancel()
         precondition(begin(start, 13))
@@ -112,12 +120,51 @@ enum PointerTests {
         precondition(begin(start, 17))
         _ = pad.end(at: start, time: 17.1)
         precondition(begin(start, 17.25))
-        try expect(pad.hold(), [.move(center), .button(center, 1, true)])
+        try expect(pad.hold(), [])
         try expect(pad.beginScroll(at: start, video: video), [.button(center, 1, false), .move(center)])
         try expect(pad.scroll(by: CGPoint(x: 0, y: 14)), [.scroll(0, -1)])
         try expect(pad.cancel(), [])
         try expect(pad.end(at: start, time: 19), [])
         try expect(pad.hold(), [])
+
+        // Single release, genuine double click, and an interruption must
+        // each balance exactly the presses sent to the desktop.
+        let down = Control.button(center, 1, true), up = Control.button(center, 1, false)
+        precondition(begin(start, 20))
+        try expect(pad.end(at: start, time: 20.1), [.move(center), down])
+        try expect(pad.finishTap(), [up])
+        try expect(pad.finishTap(), [])
+        precondition(begin(start, 21))
+        try expect(pad.end(at: start, time: 21.1), [.move(center), down])
+        precondition(begin(start, 21.2))
+        try expect(pad.end(at: start, time: 21.3), [up, down, up])
+        try expect(pad.finishTap(), [])
+        precondition(begin(start, 22))
+        _ = pad.end(at: start, time: 22.1)
+        let outside = pad.begin(at: .zero, time: 22.2, video: video, viewport: viewport, zoom: 1)
+        precondition(!outside.accepted)
+        try expect(outside.actions, [up])
+        try expect(pad.cancel(), [])
+
+        // Nearby direct taps reuse the same desktop point. A different
+        // target, an intervening cancel or a zoomed gap must stay distinct.
+        _ = pad.configure(trackpad: false, canControl: true, epoch: 10)
+        func direct(_ point: CGPoint, _ time: TimeInterval, zoom: CGFloat = 1) -> CGPoint {
+            let result = pad.begin(at: point, time: time, video: video, viewport: viewport, zoom: zoom)
+            precondition(result.accepted && result.actions.isEmpty)
+            precondition(pad.end(at: point, time: time + 0.05).count == 3)
+            return pad.cursor
+        }
+        let wobble = CGPoint(x: 102, y: 350)
+        precondition(direct(start, 23) == origin)
+        precondition(direct(wobble, 23.25) == origin)
+        precondition(direct(next, 23.45) == absolute)
+        precondition(direct(start, 24) == origin)
+        precondition(direct(wobble, 24.5) != origin)
+        _ = pad.cancel()
+        precondition(direct(start, 24.6) == origin)
+        precondition(direct(start, 25, zoom: 4) == origin)
+        precondition(direct(CGPoint(x: 103, y: 350), 25.2, zoom: 4) != origin)
 
         let a = CGPoint(x: 100, y: 400), b = CGPoint(x: 300, y: 400)
         let lag = CGPoint(x: 118, y: 400)
@@ -154,6 +201,23 @@ enum PointerTests {
                        [.button(origin, button, false), .move(absolute)])
             try expect(pen.cancel(), [])
         }
+        // A hover in between Pencil taps must not disarm the double click.
+        let penDown: [Control] = [.move(origin), .button(origin, 1, true)]
+        try expect(pen.contact(at: start, video: video, button: 1, pencilTime: 30), penDown)
+        try expect(pen.contactEnded(time: 30.05), [.button(origin, 1, false)])
+        _ = pen.hover(at: wobble, video: video)
+        try expect(pen.contact(at: wobble, video: video, button: 1, pencilTime: 30.25), penDown)
+        try expect(pen.contactMoved(to: wobble, video: video), [])
+        try expect(pen.contactEnded(time: 30.3), [.button(origin, 1, false)])
+        _ = pen.contact(at: wobble, video: video, button: 1)
+        precondition(pen.cursor != origin) // Mouse still hits exactly where it was pressed.
+        _ = pen.contactEnded(time: 30.4)
+        _ = pen.contact(at: start, video: video, button: 1, pencilTime: 31)
+        try expect(pen.contactMoved(to: next, video: video), [.move(absolute)])
+        try expect(pen.contactEnded(time: 31.1), [.button(absolute, 1, false)])
+        _ = pen.contact(at: wobble, video: video, button: 1, pencilTime: 31.2)
+        precondition(pen.cursor != origin)
+        _ = pen.cancel()
         _ = pen.contact(at: start, video: video, button: 1)
         try expect(pen.configure(trackpad: true, canControl: true, epoch: 13), [])
         try expect(pen.contactMoved(to: next, video: video), [])
