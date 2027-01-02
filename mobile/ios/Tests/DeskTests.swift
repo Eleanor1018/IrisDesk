@@ -19,6 +19,9 @@ enum DeskTests {
         precondition(DeskEntry.parse("x" + code) == nil)
         for old in ["iris-lan-v1.abcabc123", "WAN1-123456789-ABCDEFGH.abc123"] {
             precondition(DeskEntry.parse("连接：\(old)！") == .legacy(old))
+            for suffix in [".", "...", "。", "！"] {
+                precondition(DeskEntry.parse("连接：" + old + suffix) == .legacy(old))
+            }
             precondition(DeskEntry.parse(code + " " + old) == nil)
         }
         let root = "wss://example.invalid:8443"
@@ -28,6 +31,9 @@ enum DeskTests {
         for invalid in [root + "/custom", route + "/other", route + "0", "ws://host", "wss://a@b"] {
             precondition(DeskOrigin.base(invalid) == nil)
         }
+        precondition(DeskOrigin.legacyServer(root, bundled: root) == nil)
+        precondition(DeskOrigin.legacyServer(root, bundled: nil) == root)
+        precondition(DeskOrigin.legacyServer(route, bundled: root) == route)
         var draft = ConnectionDraft()
         draft.paste("连接信息 IRIS1-012345678-ABCD234567 谢谢")
         precondition(draft.code == "IRIS1-012345678-ABCD234567" && draft.remote)
@@ -35,7 +41,15 @@ enum DeskTests {
         var retry = draft.retry
         precondition(retry == ConnectionDraft(id: "012345678", name: "书房"))
         precondition(retry.code == nil && retry.pin.isEmpty && retry.invite.isEmpty)
-        retry.pin = "ABCD234568"
+        precondition(draft.background == retry)
+        precondition(ConnectionDraft(id: "123 456", pin: "ABCD").background == ConnectionDraft(id: "123 456"))
+        precondition(ConnectionDraft(id: code).background.id.isEmpty)
+        retry.id = "012 345 678"
+        retry.paste("IRIS1-012345678-ABCD234568")
+        precondition(retry.name == "书房")
+        var other = retry
+        other.paste("IRIS1-112345678-ABCD234568")
+        precondition(other.name.isEmpty)
         precondition(retry.code == "IRIS1-012345678-ABCD234568")
         precondition(retry.retry == draft.retry)
         draft.id = "01234567X"
@@ -50,6 +64,9 @@ enum DeskTests {
         precondition(draft.remote && !draft.deviceMode && draft.code != nil)
         precondition(draft.retry.code == nil && !draft.retry.deviceMode)
         precondition(draft.retry.invite.isEmpty && draft.retry.pin.isEmpty)
+        draft.name = "iris1"
+        precondition(draft.retry.retry.name == "iris1")
+        precondition(draft.background == ConnectionDraft(deviceMode: false, name: "iris1"))
         print("Desk entry and endpoint boundaries passed")
     }
 }

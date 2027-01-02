@@ -9,7 +9,7 @@ enum DeskEntry: Equatable {
     private static let separators = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: "-－—"))
 
-    private static func compact(_ raw: String) -> String {
+    fileprivate static func compact(_ raw: String) -> String {
         raw.components(separatedBy: separators).joined()
     }
 
@@ -31,7 +31,7 @@ enum DeskEntry: Equatable {
     }
 
     private static let invitation = try! NSRegularExpression(pattern:
-        #"(?<![A-Za-z0-9_])(?:[Ii][Rr][Ii][Ss]1[\s－—-]+([0-9]{3}[\s－—-]?[0-9]{3}[\s－—-]?[0-9]{3})[\s－—-]+([2-9A-HJ-NP-Za-hj-np-z]{5}[\s－—-]?[2-9A-HJ-NP-Za-hj-np-z]{5})(?![A-Za-z0-9_])|(?:WAN1-|iris-lan-v1\.)[A-Za-z0-9+/=._-]{8,})"#)
+        #"(?<![A-Za-z0-9_])(?:[Ii][Rr][Ii][Ss]1[\s－—-]+([0-9]{3}[\s－—-]?[0-9]{3}[\s－—-]?[0-9]{3})[\s－—-]+([2-9A-HJ-NP-Za-hj-np-z]{5}[\s－—-]?[2-9A-HJ-NP-Za-hj-np-z]{5})(?![A-Za-z0-9_])|(?:WAN1-|iris-lan-v1\.)[A-Za-z0-9+/=._-]{7,}[A-Za-z0-9+/=_-])"#)
 
     static func parse(_ raw: String) -> Self? {
         guard raw.utf8.count <= 16_384, !raw.utf8.contains(0) else { return nil }
@@ -53,6 +53,13 @@ enum DeskOrigin {
               !authority.contains(where: { "@?#%\\".contains($0) || $0.isWhitespace }) else { return nil }
         let root = "wss://" + authority
         return endpoint == root || isRoute(endpoint, for: root) ? root : nil
+    }
+
+    // The built-in gateway accepts device registration at the root, but
+    // legacy WAN invitations require a saved route or explicit signal server.
+    static func legacyServer(_ endpoint: String?, bundled: String?) -> String? {
+        guard let endpoint, endpoint != bundled else { return nil }
+        return endpoint
     }
 
     static func isRoute(_ endpoint: String, for base: String) -> Bool {
@@ -87,11 +94,25 @@ struct ConnectionDraft: Equatable {
     var retry: Self {
         var next = Self(deviceMode: deviceMode)
         if deviceMode && DeskEntry.validID(id) { next.id = id }
-        if remote { next.name = name }
+        if remote || (!deviceMode && invite.isEmpty) { next.name = name }
+        return next
+    }
+
+    // Keep only non-secret form fields while switching apps. Never restore
+    // an unrecognized paste, PIN, or invitation from the background.
+    var background: Self {
+        var next = retry
+        if deviceMode {
+            let digits = DeskEntry.compact(id)
+            if digits.utf8.count <= 9 && digits.utf8.allSatisfy({ (48...57).contains($0) }) {
+                next.id = id
+            }
+        }
         return next
     }
 
     mutating func paste(_ text: String) {
+        let previous = self
         error = ""
         id = ""
         pin = ""
@@ -100,6 +121,9 @@ struct ConnectionDraft: Equatable {
         switch DeskEntry.parse(text) {
         case let .device(number, password):
             deviceMode = true
+            if previous.deviceMode && DeskEntry.compact(previous.id) == number {
+                name = previous.name
+            }
             id = number
             pin = password
         case let .legacy(token):
