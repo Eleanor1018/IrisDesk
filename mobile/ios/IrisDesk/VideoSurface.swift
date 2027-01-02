@@ -37,9 +37,18 @@ import QuartzCore
         let rawScale = window?.screen.scale ?? traitCollection.displayScale
         let scale: CGFloat = rawScale > 0 ? rawScale : 1
         if metalLayer.contentsScale != scale { metalLayer.contentsScale = scale }
-        let size = bounds.size
-        guard size.width > 0, size.height > 0 else { return }
-        let drawableSize = CGSize(width: max(1, (size.width * scale).rounded()), height: max(1, (size.height * scale).rounded()))
+        updateResolution()
+    }
+
+    // UIKit lays the layer out after its scroll view during keyboard and
+    // viewport changes. Both layouts must agree on the final pixel budget.
+    func updateResolution() {
+        let scroll = superview as? UIScrollView
+        guard scroll?.isZooming != true else { return }
+        let scale = metalLayer.contentsScale
+        let canvas = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+        guard canvas.width > 0, canvas.height > 0 else { return }
+        let drawableSize = VideoGeometry.drawableSize(canvas: canvas, video: videoSize, zoom: scroll?.zoomScale ?? 1)
         if metalLayer.drawableSize != drawableSize { metalLayer.drawableSize = drawableSize }
     }
 

@@ -113,17 +113,6 @@ final class SurfaceScrollView: UIScrollView {
     }
 }
 
-extension VideoSurface {
-    func updateResolution() {
-        guard let scroll = superview as? SurfaceScrollView, !scroll.isZooming else { return }
-        let scale = metalLayer.contentsScale
-        let canvas = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
-        guard canvas.width > 0, canvas.height > 0 else { return }
-        let size = VideoGeometry.drawableSize(canvas: canvas, video: videoSize, zoom: scroll.zoomScale)
-        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
-    }
-}
-
 struct RemoteVideoSurfaceView: UIViewRepresentable {
     let session: SessionController
     let canControl: Bool
